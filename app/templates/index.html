@@ -187,9 +187,9 @@
             </div>
             <div class="form-check my-3">
               <input id="auto-repair" type="checkbox" class="form-check-input" v-model="formData.auto_repair">
-              <label for="auto-repair" class="form-check-label">分享失效时自动搜索并替换为验证通过的同名资源</label>
+              <label for="auto-repair" class="form-check-label">每次定时运行时查找最新有效分享</label>
             </div>
-            <p class="text-muted">找不到可靠匹配时保留原订阅，下次运行重试；不会因网络异常或 Cookie 失效换源。</p>
+            <p class="text-muted">按任务的运行星期执行。按发布时间优先验证最新分享，找不到有效分享时使用原链接。</p>
             <div class="form-group">
               <label for="discovery-savepath">热门订阅的夸克网盘保存目录</label>
               <input id="discovery-savepath" class="form-control" v-model="formData.discovery.savepath" placeholder="/cartoon">

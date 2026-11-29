@@ -1757,7 +1757,7 @@ class Quark:
                 print("索引未找到可验证资源，继续查询网页来源")
         if latest:
             latest_candidates.sort(key=candidate_timestamp, reverse=True)
-            print(f"手动运行：已获取 {len(latest_candidates)} 条候选，按来源发布时间由新到旧验证；未标注时间的候选排在后面")
+            print(f"已获取 {len(latest_candidates)} 条候选，按来源发布时间由新到旧验证，未标注时间的候选排在后面")
             result = self._find_verified_resource(
                 task, latest_candidates, seen, aliases, visited=visited, max_checked=32,
                 required_episodes=required_episodes, repair_context=repair_context, description_only=True)
@@ -2165,15 +2165,15 @@ class Quark:
         except (requests.RequestException, ValueError, TypeError) as exc:
             if not latest:
                 raise
-            print(f"手动运行：最新资源查询暂不可用，保留原链接（{type(exc).__name__}）")
+            print(f"最新资源查询暂不可用，保留原链接（{type(exc).__name__}）")
             return None
         if not result["success"]:
-            print(f"手动运行：未找到最新有效链接，保留原链接；{result['error']}" if latest else f"自动换源未完成：{result['error']}")
+            print(f"未找到最新有效链接，保留原链接。{result['error']}" if latest else f"自动换源未完成：{result['error']}")
             return None
         candidate = result["candidate"]
         if latest and self.extract_url(task["shareurl"])[:3] == self.extract_url(candidate["shareurl"])[:3]:
             task.pop("shareurl_ban", None)
-            print("手动运行：最新搜索结果仍为原分享，已重新验证有效，继续运行")
+            print("最新搜索结果仍为原分享，已重新验证有效，继续运行")
             return candidate
         old_id = self.extract_url(task["shareurl"])[0]
         task["shareurl"] = candidate["shareurl"]
@@ -2328,7 +2328,7 @@ class Quark:
             print("任务不在运行周期内，跳过；失效分享将在任务运行日复查并自动换源")
             return
         apply_media_rename_defaults(task)
-        replacement = self.repair_share(task, reason="手动运行，查找最新有效资源", latest=True) if latest else None
+        replacement = self.repair_share(task, reason="查找最新有效资源", latest=True) if latest else None
         report_progress("verify", task=task.get("taskname", ""), source="搜索结果" if replacement else "当前分享")
         # Recheck historical bans: older versions also banned temporary login errors.
         repaired = latest
@@ -2720,7 +2720,7 @@ def retry_pending_subscriptions(account, config_path):
     return promoted
 
 
-def do_save(account, tasklist=[], latest=False):
+def do_save(account, tasklist=[], latest=False, *, scheduled=False):
     print(f"🧩 载入插件")
     plugins, CONFIG_DATA["plugins"], task_plugins_config = Config.load_plugins(
         CONFIG_DATA.get("plugins", {})
@@ -2762,7 +2762,8 @@ def do_save(account, tasklist=[], latest=False):
         if not task_is_due(task):
             print("任务不在运行周期内，跳过" + ("；已失效分享待换源，等待任务运行日" if task.get("shareurl_ban") else ""))
         else:
-            is_new_tree = account.do_save_task(task, **({"latest": True} if latest else {}))
+            refresh = latest or (scheduled and task.get("auto_repair", CONFIG_DATA.get("auto_repair", True)))
+            is_new_tree = account.do_save_task(task, latest=refresh)
 
             # 补充任务的插件配置
             def merge_dicts(a, b):
@@ -2913,7 +2914,8 @@ def main():
             latest_cookies = Config.get_cookies(CONFIG_DATA.get("cookie")) or []
             if (latest_cookies and isinstance(latest_cookies[0], str)
                     and latest_cookies[0].strip() == cookies[0].strip()):
-                do_save(accounts[0], CONFIG_DATA.get("tasklist", []), **({"latest": True} if os.environ.get("QAS_MANUAL_RUN") == "1" else {}))
+                run_options = {"latest": True} if os.environ.get("QAS_MANUAL_RUN") == "1" else {"scheduled": True}
+                do_save(accounts[0], CONFIG_DATA.get("tasklist", []), **run_options)
             else:
                 print("运行期间 Cookie 已修改，本轮停止转存，下次运行将重新验证账号")
         print()

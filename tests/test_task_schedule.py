@@ -2,6 +2,7 @@ import contextlib
 from copy import deepcopy
 from datetime import datetime
 import io
+import os
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -58,6 +59,65 @@ class TaskScheduleTests(unittest.TestCase):
         listing.assert_not_called()
         self.assertEqual(self.task, before)
         self.assertIn("待换源", self.output.getvalue())
+
+    def test_scheduled_config_run_refreshes_each_friday_and_falls_back_to_last_saved_source(self):
+        task = deepcopy(self.task)
+        del task["shareurl_ban"]
+        task["startfid"] = "old-file-boundary"
+        candidate = {"shareurl": "https://pan.quark.cn/s/newshare", "pwd_id": "newshare",
+                     "pdir_fid": "0", "stoken": "new-token"}
+        tree = Tree()
+        tree.create_node("/cartoon", "root")
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            config_path = str(Path(directory) / "config.json")
+            qas.Config.write_json(config_path, {"tasklist": [task], "cookie": "fixture"})
+            stack.enter_context(patch.dict(os.environ, {}, clear=True))
+            stack.enter_context(patch.object(qas.sys, "argv", ["quark_auto_save.py", config_path]))
+            stack.enter_context(patch.object(qas, "verify_account", side_effect=lambda account: setattr(account, "is_active", True)))
+            stack.enter_context(patch.object(qas, "do_sign"))
+            stack.enter_context(patch.object(qas.Config, "load_plugins", return_value=({}, {}, {})))
+            stack.enter_context(patch.object(qas.Quark, "update_savepath_fid"))
+            stack.enter_context(patch.object(qas.Quark, "do_rename"))
+            find = stack.enter_context(patch.object(qas.Quark, "find_valid_resource", side_effect=[
+                {"success": True, "candidate": candidate}, {"success": False, "error": "未找到"}]))
+            token = stack.enter_context(patch.object(qas.Quark, "get_stoken",
+                return_value={"status": 200, "data": {"stoken": "current-token"}}))
+            transfer = stack.enter_context(patch.object(qas.Quark, "dir_check_and_save", return_value=tree))
+            qas.main()  # Wednesday.
+            find.assert_not_called()
+            token.assert_not_called()
+            transfer.assert_not_called()
+            self.clock.now.return_value = datetime(2026, 11, 13, 8)
+            qas.main()
+            find.assert_called_once()
+            self.assertTrue(find.call_args.kwargs["latest"])
+            token.assert_not_called()
+            self.assertEqual(transfer.call_args.args[1:3], ("newshare", "new-token"))
+            saved = qas.Config.read_json(config_path)["tasklist"][0]
+            self.assertEqual(saved["shareurl"], candidate["shareurl"])
+            self.assertNotIn("startfid", saved)
+            self.clock.now.return_value = datetime(2026, 11, 13, 16)
+            qas.main()  # A second scheduled invocation the same day.
+            self.assertEqual(find.call_count, 2)
+            self.assertTrue(find.call_args.kwargs["latest"])
+            token.assert_called_once_with("newshare", "")
+            self.assertEqual(transfer.call_args.args[1:3], ("newshare", "current-token"))
+            self.assertEqual(qas.Config.read_json(config_path)["tasklist"][0], saved)
+
+    def test_scheduled_refresh_respects_global_setting_and_individual_overrides(self):
+        self.clock.now.return_value = datetime(2026, 11, 13, 8)
+        tasks = [deepcopy(self.task) for _ in range(3)]
+        tasks[1]["auto_repair"] = False
+        tasks[2]["auto_repair"] = True
+        for global_setting in (True, False):
+            with self.subTest(global_setting=global_setting), \
+                    patch.dict(qas.CONFIG_DATA, {"auto_repair": global_setting}), \
+                    patch.object(qas.Config, "load_plugins", return_value=({}, {}, {})), \
+                    patch.object(self.account, "update_savepath_fid"), \
+                    patch.object(self.account, "do_save_task", return_value=False) as save:
+                qas.do_save(self.account, tasks, scheduled=True)
+                self.assertEqual([bool(call.kwargs.get("latest")) for call in save.call_args_list],
+                                 [global_setting, False, True])
 
     def test_friday_rechecks_expired_share_replaces_and_continues_transfer_and_download(self):
         tree = Tree()

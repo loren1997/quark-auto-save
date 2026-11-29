@@ -228,7 +228,8 @@ class PendingSubscriptionTests(unittest.TestCase):
                     latest["plugins"]["aria2"]["dir"] = "/updated-downloads"
                     qas.Config.write_json(self.path, latest)
                     return {"success": False, "error": "暂未找到资源"}
-                def transfer(account, tasks):
+                def transfer(account, tasks, *, scheduled):
+                    self.assertTrue(scheduled)
                     self.assertIs(account, self.account)
                     self.assertEqual(qas.CONFIG_DATA["plugins"]["aria2"]["dir"], "/updated-downloads")
                     self.assertEqual(len(tasks), 0 if delete_first else 1)

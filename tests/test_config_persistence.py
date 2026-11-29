@@ -191,7 +191,8 @@ class ConfigPersistenceTests(unittest.TestCase):
         initial = {"cookie": ["test-cookie"], "tasklist": [task()], "plugins": {"media": {"server": "old", "token": "old-token"}}}
         Config.write_json(self.path, initial)
 
-        def concurrent_change(account, tasks):
+        def concurrent_change(account, tasks, *, scheduled):
+            self.assertTrue(scheduled)
             with Config.locked(self.path):
                 user_config = Config.read_json(self.path)
                 user_config["tasklist"].append(task("用户新订阅"))

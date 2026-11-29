@@ -75,7 +75,7 @@ class ManualRefreshTests(unittest.TestCase):
             self.account.do_save_task(self.task, latest=True)
         self.assertEqual(self.task, before)
 
-    def test_scheduled_valid_original_does_not_search(self):
+    def test_direct_save_without_latest_uses_valid_original(self):
         with patch.object(self.account, "find_valid_resource") as find, \
                 patch.object(self.account, "get_stoken", return_value=self.token):
             self.account.do_save_task(self.task)
