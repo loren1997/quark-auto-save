@@ -21,6 +21,7 @@ class BackgroundCalendarTests(unittest.TestCase):
         discovery._requested_week = None
         discovery._retry_at = 0
         discovery._aliases.clear()
+        discovery._alias_attempts.clear()
         discovery._bilibili_media.clear()
         self.release = Event()
         clock = patch.object(discovery, "datetime")
@@ -256,19 +257,39 @@ class BackgroundCalendarTests(unittest.TestCase):
         self.assertFalse(subscription["refreshing"])
         self.assertEqual(subscription["days"][0]["anime"][0]["id"], "bangumi:2")
 
-    def test_background_alias_batch_has_ten_total_requests_and_shared_deadline(self):
+    def test_background_finishes_all_alias_batches_without_refetching_schedule(self):
+        second_batch = Event()
+        batch_mock = patch.object(discovery, "_fetch_many", wraps=discovery._fetch_many)
+        batches = batch_mock.start()
+        self.addCleanup(batch_mock.stop)
         def many(url, **kwargs):
             if "/akas" in url:
-                return []
+                key = int(url.split("/")[-2])
+                if key == 55:
+                    second_batch.set()
+                    self.assertTrue(self.release.wait(3))
+                return [] if key == 110 else [{"name": f"周历片名{key}", "country": {"code": "CN"}}]
             if "/schedule?" in url and "2026-11-02" in url:
                 return [self.episode(1, show_id=i, kind="Animation" if i > 50 else "Scripted") for i in range(1, 111)]
             return []
         self.fetch.side_effect = many
         discovery.get_calendar(background=True)
+        self.assertTrue(second_batch.wait(3))
+        interim = discovery.get_calendar(background=True)
+        self.assertTrue(interim["refreshing"])
+        self.assertTrue(all(any(it["title"].startswith("周历片名") for it in interim["days"][0][category])
+                            for category in ("donghua", "tv")))
+        self.release.set()
         self.assertTrue(discovery._refresh_done.wait(3))
         aliases = [call for call in self.fetch.call_args_list if "/akas" in call.args[0]]
-        self.assertEqual(len(aliases), 10)
-        self.assertEqual(len({call.kwargs["deadline"] for call in aliases}), 1)
+        self.assertEqual(len(aliases), 110)
+        self.assertEqual(len({call.args[0] for call in aliases}), 110)
+        scopes = [call for call in batches.call_args_list if any("/akas" in url for url in call.args[0].values())]
+        self.assertEqual([len(call.args[0]) for call in scopes], [8] * 13 + [6])
+        self.assertTrue(all(call.kwargs["deadline"] for call in scopes))
+        schedule = [c.args[0] for c in self.fetch.call_args_list if "/schedule" in c.args[0]]
+        self.assertEqual(len(schedule), len(set(schedule)))
+        self.assertEqual(len(discovery._aliases), 109)
         self.assertFalse(discovery._cache["warnings"])
         self.assertTrue(any("尚无可用中文名" in note for note in discovery._cache["notes"]))
 

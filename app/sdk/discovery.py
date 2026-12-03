@@ -1,17 +1,23 @@
 """Public metadata for the weekly discovery panel; no share links are invented."""
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import closing
 from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
+from itertools import zip_longest
 from math import isfinite
+from pathlib import Path
 from threading import Event, Lock, Thread
 from time import monotonic
 import logging
+import json
 import re
+import sqlite3
 import unicodedata
 from urllib.parse import urlsplit
 
 import requests
+from .tvmaze_titles import TVMAZE_ZH_TITLES
 
 
 CHINA_TZ = timezone(timedelta(hours=8))
@@ -24,6 +30,8 @@ _cache = None
 _expires = 0
 _lock = Lock()
 _aliases = {}
+_alias_attempts = {}
+_alias_db = None
 _bilibili_media = {}
 _source_data = {}
 _snapshot_week = None
@@ -149,12 +157,59 @@ def _prefer_official_bilibili(days, warnings, fetch=True, deadline=None):
                for _, _, season, identity in pairs)
 
 
+def _is_zh_title(name):
+    return (isinstance(name, str) and 0 < len(name.strip()) <= 200
+            and bool(re.search(r"[\u4e00-\u9fff]", name)) and not re.search(r"[\u3040-\u30ff]", name))
+
+
 def _chinese_aliases(entries):
-    return list(dict.fromkeys(item["name"] for item in entries if isinstance(item, dict)
-                              and isinstance(item.get("name"), str)
-                              and re.search(r"[\u4e00-\u9fff]", item["name"])
-                              and (not item.get("country") or isinstance(item["country"], dict)
-                                   and item["country"].get("code") == "CN")))
+    # Prefer the mainland title even when an unqualified or regional AKA is listed first.
+    order = {"CN": 0, "TW": 1, "HK": 1, "MO": 1, "": 2}
+    ranked = []
+    for item in entries:
+        if not isinstance(item, dict) or not _is_zh_title(item.get("name")):
+            continue
+        country = item.get("country") or {}
+        code = country.get("code", "") if isinstance(country, dict) else None
+        if code in order:
+            ranked.append((order[code], item["name"].strip()))
+    return list(dict.fromkeys(name for _, name in sorted(ranked, key=lambda value: value[0])))[:12]
+
+
+def configure_tv_alias_cache(config_path):
+    """Load public titles once at service startup, outside the calendar request path."""
+    global _alias_db
+    _alias_db = Path(config_path).resolve().with_name("tvmaze_titles.sqlite3")
+    try:
+        with closing(sqlite3.connect(_alias_db, timeout=1)) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS aliases (show_id INTEGER PRIMARY KEY, names TEXT NOT NULL)")
+            for key, raw in db.execute("SELECT show_id, names FROM aliases"):
+                try:
+                    names = json.loads(raw)
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(names, list) and names and all(_is_zh_title(name) for name in names):
+                    _aliases[key] = names[:12]
+    except (sqlite3.Error, OSError) as exc:
+        logging.warning("TVmaze 中文片名缓存读取失败 (%s)", type(exc).__name__)
+
+
+def _remember_tv_aliases(found):
+    _aliases.update(found)
+    if not _alias_db or not found:
+        return
+    try:
+        with closing(sqlite3.connect(_alias_db, timeout=1)) as db, db:
+            db.executemany("INSERT OR REPLACE INTO aliases VALUES (?,?)",
+                           [(key, json.dumps(names, ensure_ascii=False)) for key, names in found.items()])
+    except (sqlite3.Error, OSError) as exc:
+        logging.warning("TVmaze 中文片名缓存保存失败 (%s)", type(exc).__name__)
+
+
+def _tv_names(key, original=None):
+    return list(dict.fromkeys(name for name in
+                              (TVMAZE_ZH_TITLES.get(key), *_aliases.get(key, ()), original)
+                              if _is_zh_title(name)))
 
 
 def get_search_aliases(entry):
@@ -194,16 +249,20 @@ def get_search_aliases(entry):
     elif (match := re.fullmatch(r"tvmaze:(\d+):s(\d+|unknown)", key)):
         show_id, season = int(match[1]), match[2]
         try:
-            if show_id not in _aliases:
+            if not _tv_names(show_id) and monotonic() >= _alias_attempts.get(show_id, (0, 0))[1]:
                 entries = _get_json(f"https://api.tvmaze.com/shows/{show_id}/akas", deadline=monotonic() + 10)
-                fallback = entry.get("series_title") or re.sub(r"\s*第\d+季$", "", entry.get("title") or "")
-                _aliases[show_id] = _chinese_aliases(entries) or [fallback]
+                names = _chinese_aliases(entries)
+                if names:
+                    _remember_tv_aliases({show_id: names})
+                else:
+                    _alias_attempts[show_id] = (monotonic(), monotonic() + 86400)
             numbered_season = season.isdigit() and int(season) > 1 and (
                 int(season) < 1900 or str(entry.get("search_title") or entry.get("title") or "").endswith(f"第{season}季"))
             suffix = f" 第{season}季" if numbered_season else ""
-            aliases.extend(name + suffix for name in _aliases[show_id])
+            aliases[:0] = [name + suffix for name in _tv_names(show_id)]
         except (requests.RequestException, ValueError) as exc:
             logging.warning("TVmaze aliases unavailable for %s: %s", key, exc)
+        aliases.append(entry.get("original_title"))
     return list(dict.fromkeys(value.strip() for value in aliases
                               if isinstance(value, str) and value.strip() and len(value) <= 200))[:8]
 
@@ -284,7 +343,8 @@ def _bilibili_items(groups, days):
             })
 
 
-def _tv_items(results, days, warnings, resource_id=None, stale_keys=(), fetch_aliases=True, alias_limit=None, deadline=None):
+def _tv_items(results, days, warnings, resource_id=None, stale_keys=(), fetch_aliases=True, alias_limit=None,
+              deadline=None, attempted=None):
     shows, episodes, stale_episodes = {}, {}, set()
     day_dates = {day["date"] for day in days}
     for key, entries in results.items():
@@ -312,32 +372,53 @@ def _tv_items(results, days, warnings, resource_id=None, stale_keys=(), fetch_al
     dramas = sorted((key for key in shows if shows[key]["type"] == "Scripted"),
                     key=lambda key: (-_number(shows[key].get("weight")), key))
     popular = dramas[:TV_LIMIT]
-    alias_pending = [key for key in popular if key not in _aliases][:10]
     if len(dramas) > TV_LIMIT:
         warnings.append(f"电视剧 TVmaze 来源本周超过 {TV_LIMIT} 部，已展示热度最高的 {TV_LIMIT} 部")
     animations = sorted((key for key in shows if shows[key]["type"] == "Animation"
                          and shows[key].get("language") in (None, "Chinese", "Mandarin", "Cantonese")),
                         key=lambda key: (-_number(shows[key].get("weight")), key))
-    popular += animations[:DONGHUA_LIMIT]
-    alias_pending += [key for key in animations[:DONGHUA_LIMIT] if key not in _aliases]
-    if alias_limit is not None:
-        alias_pending = alias_pending[:alias_limit]
     if len(animations) > DONGHUA_LIMIT:
         warnings.append(f"国漫 TVmaze 来源本周超过 {DONGHUA_LIMIT} 部，已展示热度最高的 {DONGHUA_LIMIT} 部")
+    animations = animations[:DONGHUA_LIMIT]
+    now = monotonic()
+    def known(key):
+        show = shows[key]
+        return _tv_names(key, show["name"] if show.get("language") in
+                         (None, "Chinese", "Mandarin", "Cantonese") else None)
+
+    def pending(group):
+        return sorted((key for key in group if (attempted is None or key not in attempted)
+                       and not known(key) and now >= _alias_attempts.get(key, (0, 0))[1]),
+                      key=lambda key: _alias_attempts.get(key, (0, 0))[0])
+
+    # Both lists are already ordered by popularity. Rotate prior failures behind untried titles.
+    # Each category gets a turn even when all higher-ranked dramas lack translations.
+    alias_pending = [key for pair in zip_longest(pending(animations), pending(popular)[:10])
+                     for key in pair if key is not None][:alias_limit]
+    popular += animations
     aliases, failures = _fetch_many({
         key: f"https://api.tvmaze.com/shows/{key}/akas" for key in alias_pending
     }, deadline=deadline) if fetch_aliases else ({}, {})
-    for key, entries in aliases.items():
-        _aliases[key] = _chinese_aliases(entries) or [shows[key]["name"]]
-    if failures:
-        warnings.append(f"{len(failures)} 部作品的中文别名暂不可用，已保留原名")
+    if attempted is not None and fetch_aliases:
+        attempted.update(alias_pending)
+    found = {key: names for key, entries in aliases.items() if (names := _chinese_aliases(entries))}
+    for key in aliases.keys() - found.keys():
+        _alias_attempts[key] = (now, now + 86400)
+    for key in failures:
+        _alias_attempts[key] = (now, 0)
+    _remember_tv_aliases(found)
+    failed = len(failures) if attempted is None else sum(
+        _alias_attempts.get(key, (0, None))[1] == 0 and key not in _aliases for key in attempted)
+    if failed:
+        warnings.append(f"{failed} 部作品的中文别名暂不可用，已保留原名")
     for day in days:
         for key in popular:
             aired = episodes.get((day["date"], key))
             if not aired:
                 continue
             show = shows[key]
-            title = _aliases.get(key, [show["name"]])[0]
+            names = known(key)
+            title = names[0] if names else show["name"]
             rating = show.get("rating") or {}
             category = "donghua" if show["type"] == "Animation" else "tv"
             for season in sorted({value[0] for value in aired}, key=lambda value: value or 0):
@@ -351,8 +432,9 @@ def _tv_items(results, days, warnings, resource_id=None, stale_keys=(), fetch_al
                 day[category].append({
                     "id": f"tvmaze:{key}:s{season if season is not None else 'unknown'}",
                     "title": search_title, "search_title": search_title,
-                    "series_title": title, "official_site": show.get("officialSite"),
-                    "search_aliases": [name + suffix for name in _aliases.get(key, [])] if category == "donghua" else [],
+                    "series_title": title, "original_title": show["name"] + suffix, "has_chinese_title": bool(names),
+                    "official_site": show.get("officialSite"),
+                    "search_aliases": [name + suffix for name in names],
                     "source": "TVmaze", "source_url": f"https://www.tvmaze.com/shows/{key}",
                     "poster": _poster(show.get("image")), "heat": _number(show.get("weight")),
                     "heat_label": "TVmaze 热度（0–100）",
@@ -401,7 +483,8 @@ def _select_resource(calendar, resource_id):
     return calendar
 
 
-def _assemble_calendar(now, results, errors, stale_keys=(), resource_id=None, enrich=True, deadline=None, alias_limit=None):
+def _assemble_calendar(now, results, errors, stale_keys=(), resource_id=None, enrich=True, deadline=None, alias_limit=None,
+                       attempted=None):
     days = _days(now)
     source_names = {"anime": "Bangumi 周播表", "bilibili": "哔哩哔哩国创周历"}
     warnings = [f"{source_names.get(key, 'TVmaze ' + key)} 获取失败：{error}" for key, error in sorted(errors.items())]
@@ -412,7 +495,7 @@ def _assemble_calendar(now, results, errors, stale_keys=(), resource_id=None, en
             if source in stale_keys:
                 for item in day[category]:
                     item["stale"] = True
-    _tv_items(results, days, warnings, resource_id, stale_keys, enrich, alias_limit, deadline)
+    _tv_items(results, days, warnings, resource_id, stale_keys, enrich, alias_limit, deadline, attempted)
     if stale_keys:
         warnings.append("部分来源沿用本周上次成功数据，已标注缓存；排期可能已变更")
     identity_pending = _prefer_official_bilibili(days, warnings, fetch=enrich, deadline=deadline) if resource_id is None else False
@@ -425,17 +508,19 @@ def _assemble_calendar(now, results, errors, stale_keys=(), resource_id=None, en
             day[category].sort(key=lambda item: (-item["heat"], item["title"]))
     tv_items = {item["id"]: item for day in days for category in ("donghua", "tv") for item in day[category]
                 if item["source"] == "TVmaze"}
-    untranslated = sum(not re.search(r"[\u4e00-\u9fff]", item["series_title"]) for item in tv_items.values())
+    untranslated = sum(not item["has_chinese_title"] for item in tv_items.values())
     notes = ["动漫：Bangumi 当季周播表，已排除首播日期在未来的作品；不保证本周每一部都更新。",
              "国漫：哔哩哔哩官方国创日历与 TVmaze 中国网络/电视播出排期，按本周真实日期归日；覆盖范围以来源收录为准。",
              f"电视剧：TVmaze 中国播出数据，本周热度前 {TV_LIMIT} 部，按实际集日期归日、按 TVmaze 热度排序。",
              "热度口径按条目标注，按来源分组、组内热度降序；不同来源数值不直接比较。TVmaze 数据按 CC BY-SA 4.0 使用。"]
     if untranslated:
-        notes.append(f"{untranslated} 部作品尚无可用中文名，先显示原名；订阅会按需查询官方别名，不影响浏览。")
+        notes.append(f"{untranslated} 部 TVmaze 作品尚无可用中文名，暂显示原名。")
     calendar = {"week_start": _week(now), "week_end": days[-1]["date"], "timezone": "Asia/Shanghai",
                 "updated_at": now.isoformat(), "cached": False, "refreshing": False, "stale": bool(stale_keys),
                 "days": days, "warnings": warnings, "notes": notes}
-    alias_pending = any(int(key.split(":")[1]) not in _aliases for key in tv_items)
+    alias_pending = any(not item["has_chinese_title"]
+                        and monotonic() >= _alias_attempts.get(int(key.split(":")[1]), (0, 0))[1]
+                        for key, item in tv_items.items())
     return _select_resource(calendar, resource_id), identity_pending or alias_pending
 
 
@@ -460,10 +545,24 @@ def _refresh_calendar(now, old_sources, done, background):
 
     try:
         _fetch_many(_calendar_urls(now), deadline=monotonic() + 30 if background else None, on_result=publish)
-        # 主数据已可浏览，别名和身份补充共用额外 10 秒；不阻塞 API。
-        calendar, pending = _assemble_calendar(
-            now, results, errors, stale_keys, deadline=monotonic() + 10 if background else None,
-            alias_limit=10 if background else None)
+        # Reuse the same schedule and publish translated cards as each background batch finishes.
+        attempted = set()
+        until = monotonic() + 120
+        while True:
+            before = len(attempted)
+            calendar, pending = _assemble_calendar(
+                now, results, errors, stale_keys, deadline=min(until, monotonic() + 16) if background else None,
+                alias_limit=8 if background else None, attempted=attempted)
+            if not background or not pending or len(attempted) == before or monotonic() >= until:
+                break
+            if not any(item["source"] == "TVmaze" and not item["has_chinese_title"]
+                       and int(item["id"].split(":")[1]) not in attempted
+                       for day in calendar["days"] for category in ("donghua", "tv") for item in day[category]):
+                break
+            with _lock:
+                if _requested_week != week_start:
+                    return
+                _preview = dict(calendar, refreshing=True)
         with _lock:
             if _requested_week == week_start:
                 _cache, _source_data, _snapshot_week = calendar, results, week_start

@@ -16,6 +16,7 @@ from run_progress import report_progress
 
 def main():
     web.CONFIG_PATH = sys.argv[1]
+    web.configure_tv_alias_cache(web.CONFIG_PATH)
     payload = json.loads(os.environ.get("QAS_RUN_PAYLOAD", "{}"))
     report_progress("start", task=payload.get("discovery_id", "热门订阅"))
     print("正在读取热门周历，查找作品及可用分享", flush=True)

@@ -15,7 +15,7 @@ from flask import (
 )
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
-from sdk.discovery import get_calendar, get_search_aliases
+from sdk.discovery import configure_tv_alias_cache, get_calendar, get_search_aliases
 from sdk.common import normalize_share_url
 from copy import deepcopy
 from datetime import datetime, timedelta
@@ -612,9 +612,8 @@ def subscribe_discovery_payload(payload):
                   if item["id"] == payload["id"]), None)
     if entry is None:
         return jsonify(success=False, message="该资源不在本周列表中，请刷新后重试"), 404
-    title = entry["search_title"]
-    if re.fullmatch(r"\d{4}", str(entry.get("year", ""))):
-        title += f" ({entry['year']})"
+    year_suffix = f" ({entry['year']})" if re.fullmatch(r"\d{4}", str(entry.get("year", ""))) else ""
+    title = entry["search_title"] + year_suffix
     from run_progress import report_progress
     report_progress("task", task=title)
     existing = existing_subscription(current.get("tasklist", []), entry["id"], title)
@@ -632,8 +631,15 @@ def subscribe_discovery_payload(payload):
     cookie = cookies[0] if isinstance(cookies, list) and cookies else cookies
     if not isinstance(cookie, str) or not cookie.strip() or cookie.startswith("Your "):
         return jsonify(success=False, message="请先在系统配置中保存有效的夸克 Cookie"), 400
-    task = {"taskname": title, "resource_type": entry["resource_type"]}
     aliases = get_search_aliases(entry)
+    if entry["id"].startswith("tvmaze:") and aliases and aliases[0] != entry["search_title"]:
+        # A subscription can resolve the official Chinese name after the card snapshot.
+        title = aliases[0] + year_suffix
+        report_progress("task", task=title)
+        existing = existing_subscription(current.get("tasklist", []), entry["id"], title)
+        if existing:
+            return jsonify(success=True, existing=True, data=existing, message="已经订阅")
+    task = {"taskname": title, "resource_type": entry["resource_type"]}
     if aliases:
         task["search_aliases"] = aliases
     task.update({
@@ -1011,6 +1017,7 @@ def init():
     global config_data, task_plugins_config_default
     logging.info(">>> 初始化配置")
     os.makedirs(os.path.dirname(os.path.abspath(CONFIG_PATH)), exist_ok=True)
+    configure_tv_alias_cache(CONFIG_PATH)
     with Config.locked(CONFIG_PATH):
         # 检查配置文件是否存在
         new_config = not os.path.exists(CONFIG_PATH)

@@ -464,6 +464,37 @@ class AppIntegrationTests(unittest.TestCase):
         self.assertEqual(task["search_aliases"], ["国漫测试官方别名"])
         self.assertEqual(self.find.call_args.args[0]["search_aliases"], task["search_aliases"])
 
+    def test_tvmaze_chinese_card_subscribes_by_id_with_original_alias_and_season(self):
+        from datetime import datetime
+        from sdk import discovery
+
+        now = datetime(2026, 12, 1, tzinfo=discovery.CHINA_TZ)
+        schedule = [{"airdate": "2026-12-01", "season": 3, "number": 167, "_embedded": {
+            "show": {"id": 52178, "name": "Swallowed Star", "type": "Animation"}}}]
+        self.get_calendar.return_value = discovery._assemble_calendar(
+            now, {"web:2026-12-01": schedule}, {}, enrich=False)[0]
+        self.get_search_aliases.side_effect = discovery.get_search_aliases
+        card = self.client.get("/api/discovery").json["data"]["days"][1]["donghua"][0]
+        self.assertEqual((card["title"], card["id"]), ("吞噬星空 第3季", "tvmaze:52178:s3"))
+        task = self.subscribe(card["id"]).json["data"]
+        self.assertEqual((task["taskname"], task["resource_id"]), (card["title"], card["id"]))
+        self.assertIn("Swallowed Star 第3季", task["search_aliases"])
+        self.assertIn("S03E", task["replace"])
+        self.assertTrue(self.subscribe(card["id"]).json["existing"])
+        self.find.assert_called_once()
+
+    def test_tvmaze_subscription_localizes_a_preview_and_keeps_existing_tasks(self):
+        entry = dict(self.entry, id="tvmaze:99:s1", search_title="Original Name", year="2026")
+        self.calendar["days"][0]["tv"] = [entry]
+        self.get_search_aliases.return_value = ["已核实的中文剧名", "Original Name"]
+        task = self.subscribe(entry["id"]).json["data"]
+        self.assertEqual(task["taskname"], "已核实的中文剧名 (2026)")
+        self.config["tasklist"] = [dict(task, taskname="Original Name (2026)")]
+        self.write_config()
+        self.assertTrue(self.subscribe(entry["id"]).json["existing"])
+        self.assertEqual(self.saved_config()["tasklist"][0]["taskname"], "Original Name (2026)")
+        self.find.assert_called_once()
+
     def test_popular_subscription_matches_video_and_subtitles_only(self):
         response = self.subscribe()
         self.assertTrue(response.json["success"])

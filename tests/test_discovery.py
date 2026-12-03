@@ -1,5 +1,7 @@
 import unittest
 from datetime import datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, patch
 
 import requests
@@ -12,6 +14,7 @@ class CalendarTests(unittest.TestCase):
         discovery._cache = None
         discovery._expires = 0
         discovery._aliases.clear()
+        discovery._alias_attempts.clear()
         discovery._bilibili_media.clear()
         self.clock = patch.object(discovery, "datetime")
         clock = self.clock.start()
@@ -276,6 +279,78 @@ class CalendarTests(unittest.TestCase):
         self.assertIn("中文剧名", discovery.get_search_aliases(entry))
 
     @patch.object(discovery, "_get_json")
+    def test_ranked_chinese_titles_survive_restart_without_network(self, fetch):
+        fetch.return_value = [{"name": "本地譯名", "country": {"code": "TW"}},
+                              {"name": "未标地区"}, {"name": "大陆剧名", "country": {"code": "CN"}},
+                              {"name": "作品の名前"}, {"name": "日本漢字", "country": {"code": "JP"}}]
+        with TemporaryDirectory() as temp, patch.object(discovery, "_alias_db", None):
+            path = Path(temp, "config.json")
+            discovery.configure_tv_alias_cache(path)
+            entry = {"id": "tvmaze:42:s2", "title": "Romanized 第2季"}
+            expected = ["大陆剧名 第2季", "本地譯名 第2季", "未标地区 第2季", "Romanized 第2季"]
+            self.assertEqual(discovery.get_search_aliases(entry), expected)
+            discovery._aliases.clear()
+            discovery.configure_tv_alias_cache(path)
+            self.assertEqual(discovery.get_search_aliases(entry), expected)
+            self.assertEqual(fetch.call_count, 1)
+
+    @patch.object(discovery, "_get_json")
+    def test_preview_has_all_five_verified_series_without_per_card_requests(self, fetch):
+        now = discovery.datetime.now()
+        rows = [(52178, "Swallowed Star", 3, "吞噬星空 第3季"), (68583, "Shrouding the Heavens", 2, "遮天 第2季"),
+                (49652, "Yi Nian Yong Heng", 4, "一念永恒 第4季"), (67773, "Lian Qi Shi Wan Nian", 3, "炼气十万年 第3季"),
+                (93322, "GuAn", 1, "一斩苍穹")]
+        episodes = [{"airdate": "2026-11-02", "season": season, "number": 22,
+                     "show": {"id": key, "name": original, "type": "Animation"}}
+                    for key, original, season, _ in rows]
+        for enrich in (False, True):
+            calendar, pending = discovery._assemble_calendar(now, {"monday": episodes}, {}, enrich=enrich)
+            items = {it["id"]: it for it in calendar["days"][0]["donghua"]}
+            for key, original, season, expected in rows:
+                item = items[f"tvmaze:{key}:s{season}"]
+                self.assertEqual(item["title"], expected)
+                names = discovery.get_search_aliases(item)
+                self.assertEqual(names[0], expected)
+                self.assertIn(original + (f" 第{season}季" if season > 1 else ""), names)
+            self.assertFalse(pending)
+            fetch.assert_not_called()
+
+    @patch.object(discovery, "_get_json")
+    def test_bounded_alias_batch_serves_both_categories_and_skips_recent_empty_results(self, fetch):
+        now = discovery.datetime.now()
+        episodes = [{"airdate": "2026-11-02", "season": 1, "number": 2,
+                     "show": {"id": key, "name": f"Show {key}", "type": "Scripted" if key <= 12 else "Animation",
+                              "weight": 100-key}} for key in range(1, 25)]
+        fetch.return_value = []
+        for expected in ({1, 13}, {2, 14}):
+            fetch.reset_mock()
+            calendar, pending = discovery._assemble_calendar(now, {"monday": episodes}, {}, alias_limit=2)
+            self.assertTrue(pending)
+            self.assertEqual({int(call.args[0].split("/")[-2]) for call in fetch.call_args_list}, expected)
+            self.assertTrue(all(it["title"].startswith("Show ") for category in ("tv", "donghua")
+                                for it in calendar["days"][0][category]))
+        with patch.object(discovery, "monotonic", return_value=max(v[1] for v in discovery._alias_attempts.values()) + 1):
+            fetch.return_value = [{"name": "新增译名", "country": {"code": "CN"}}]
+            title = discovery.get_search_aliases({"id": "tvmaze:1:s1", "title": "Show 1"})[0]
+            self.assertEqual(title, "新增译名")
+
+    @patch.object(discovery, "_get_json")
+    def test_japanese_original_in_kanji_still_needs_a_chinese_title(self, fetch):
+        now = discovery.datetime.now()
+        episodes = [{"airdate": "2026-11-02", "season": 1, "number": 1,
+                     "show": {"id": 42, "name": "国盗物語", "type": "Scripted", "language": "Japanese"}}]
+        calendar, pending = discovery._assemble_calendar(now, {"monday": episodes}, {}, enrich=False)
+        self.assertTrue(pending)
+        self.assertFalse(calendar["days"][0]["tv"][0]["has_chinese_title"])
+        self.assertIn("1 部 TVmaze 作品尚无可用中文名，暂显示原名。", calendar["notes"])
+        fetch.assert_not_called()
+        fetch.return_value = [{"name": "窃国物语", "country": {"code": "CN"}}]
+        calendar, pending = discovery._assemble_calendar(now, {"monday": episodes}, {})
+        self.assertFalse(pending)
+        self.assertEqual(calendar["days"][0]["tv"][0]["title"], "窃国物语")
+        self.assertFalse(any("尚无可用中文名" in note for note in calendar["notes"]))
+
+    @patch.object(discovery, "_get_json")
     def test_tvmaze_animation_year_season_is_not_added_to_subscription_aliases(self, fetch):
         fetch.return_value = [{"name": "国漫译名", "country": {"code": "CN"}}]
         aliases = discovery.get_search_aliases({"id": "tvmaze:42:s2026", "title": "国漫年番", "series_title": "国漫年番"})
@@ -370,7 +445,7 @@ class CalendarTests(unittest.TestCase):
                 return [{"name": name, "country": {"code": "CN"}} for name in ("一念永恒", "一念永恒动画")]
             if "2026-11-02" in url:
                 return [{"airdate": "2026-11-02", "season": 4, "number": 19,
-                         "show": {"id": 49652, "name": "Yi Nian Yong Heng", "type": "Animation", "weight": 90}}]
+                         "show": {"id": 42, "name": "Yi Nian Yong Heng", "type": "Animation", "weight": 90}}]
             return []
         fetch.side_effect = sources
         item = discovery.get_calendar()["days"][0]["donghua"][0]
