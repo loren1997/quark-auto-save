@@ -24,7 +24,8 @@ import tempfile
 import threading
 from contextlib import contextmanager
 from copy import deepcopy
-from datetime import datetime
+from datetime import datetime, timezone
+from itertools import chain
 from natsort import natsorted
 from opencc import OpenCC
 from media_files import MEDIA_PATTERN, is_media_file, is_video_file, media_title
@@ -388,6 +389,10 @@ def _episode_repair_files(task, files, required_episodes):
         selected[item["fid"]] = episode
         numbers.add(episode)
     return selected
+
+
+def _last_video_episode(task, videos):
+    return max((n for v in videos if (n := _resource_episode_number(task, v["file_name"]))), default=0)
 
 
 def _resource_search_queries(title, aliases):
@@ -1770,13 +1775,14 @@ class Quark:
             archive_deadline = time.monotonic() + 75
 
             def archive_candidates():
-                nonlocal interrupted
+                nonlocal interrupted, archive_deadline
                 active_queries = list(web_queries)
                 refreshed_queries = set()
                 seasons = _resource_title_parts(title)[1] | _resource_rename_seasons(task)
                 season = next(iter(seasons)) if len(seasons) == 1 else None
                 season_hint = {"target_season": season} if season is not None and 0 <= season <= 99 else {}
                 retried_wait = False
+                extended = False
                 checked_start = len(visited)
                 # Filtered introductions do not consume the 24-share verification allowance.
                 for page in range(40):
@@ -1800,15 +1806,29 @@ class Quark:
                     checked_before = len(visited)
                     yield from rows
                     if latest:
-                        print(f"Telegram归档：本批介绍匹配 {matched}/{len(rows)} 条，汇总后按发布时间由新到旧验证")
+                        print(f"Telegram归档：本批介绍匹配 {matched}/{len(rows)} 条，汇总后按帖子发布或编辑时间验证")
                     else:
                         print(f"Telegram归档：本批介绍匹配 {matched}/{len(rows)} 条，新增校验 {len(visited) - checked_before} 条分享；重复或已排除的候选不重复校验")
                     wait = response.get("retry_after", 0)
+                    code = response.get("code")
+                    remaining = archive_deadline - time.monotonic()
+                    if (latest and not extended and response.get("partial") and code in (None, "BUDGET_EXHAUSTED")
+                            and 0 < response.get("pending_buttons", 0) <= 2 and remaining < 5 and page + 1 < 40):
+                        # Give the last bot replies one bounded window without restarting the search.
+                        archive_deadline += 20
+                        extended = True
+                        print("Telegram归档：还有少量资源按钮待处理，最多再等 20 秒")
+                    resume_batch = (code == "BUDGET_EXHAUSTED" and response.get("partial") and page + 1 < 40
+                                    and time.monotonic() + 2 < archive_deadline)
                     retry_now = (response.get("code") == "FLOOD_WAIT" and not retried_wait and 0 < wait <= 10
                                  and page + 1 < 40 and time.monotonic() + wait + 2 < archive_deadline)
                     for error in response.get("errors", []):
-                        if not retry_now or error.get("source") != "Telegram归档":
+                        if not (retry_now or resume_batch) or error.get("source") != "Telegram归档":
                             record_error(error.get("source"), error.get("message"))
+                    if resume_batch:
+                        print("Telegram归档：单批读取超时，从上一批的位置续查")
+                        active_queries.append(query)
+                        continue
                     if retry_now:
                         print(f"Telegram归档：等待 {wait} 秒冷却后继续当前查询")
                         time.sleep(wait)
@@ -1818,7 +1838,8 @@ class Quark:
                     if response.get("partial") and response.get("success") and not response.get("code"):
                         active_queries.append(query)
                     if response.get("code") or not response.get("success"):
-                        break
+                        interrupted = True
+                        return
                 if active_queries:
                     interrupted = True
                     print("Telegram归档：本轮候选筛选达到 40 批，未读取的候选将在下次运行继续查询")
@@ -1859,10 +1880,11 @@ class Quark:
                 print("索引未找到可验证资源，继续查询网页来源")
         if latest:
             latest_candidates.sort(key=candidate_timestamp, reverse=True)
-            print(f"已获取 {len(latest_candidates)} 条候选，按来源发布时间由新到旧验证，未标注时间的候选排在后面")
-            result = self._find_verified_resource(
-                task, latest_candidates, seen, aliases, visited=visited, max_checked=32,
-                required_episodes=required_episodes, repair_context=repair_context, description_only=True)
+            print(f"已获取 {len(latest_candidates)} 条候选，先复核原目录，再按来源时间由新到旧验证并比较同季视频进度")
+            if interrupted:
+                print("本轮搜索尚未读完，只在已返回的候选及原目录中选择")
+            result = self._find_described_video_resource(
+                task, latest_candidates, seen, aliases, visited, 32, required_episodes, latest=True)
             if result["success"]:
                 return result
             failures.append(result)
@@ -1882,7 +1904,7 @@ class Quark:
 
     def _video_leaf_folders(self, pwd_id, stoken, start_fid, scan, task, aliases=(), *, require_work=False):
         leaves, named_videos, visited = [], [], set()
-        deadline = time.monotonic() + 25
+        deadline = min(time.monotonic() + 25, scan.get("deadline", float("inf")))
         rank = _resource_directory_ranker(task, aliases)
 
         def read(fid, depth, first=False):
@@ -1994,15 +2016,32 @@ class Quark:
         visit(start_fid, data, len(path), score, required)
         if not scan.get("identity_conflict") and not scan.get("limited"):
             leaves.extend(named_videos)
+        if scan.get("latest") and len(leaves) > 1:
+            # For equally identified sibling editions, prefer the one containing the newer episode.
+            leaves.sort(key=lambda leaf: _last_video_episode(task, leaf[2]), reverse=True)
         return [(fid, videos) for score, fid, videos in sorted(leaves, key=lambda leaf: -leaf[0])]
 
     def _find_described_video_resource(self, task, candidates, seen, aliases, visited,
-                                       max_checked, required_episodes, from_history=False):
+                                       max_checked, required_episodes, from_history=False, *, latest=False):
         from app.sdk.common import share_location
+        from resource_search import candidate_timestamp
 
         visited = visited if visited is not None else set()
         checked, missing, found_results = 0, 0, False
         scan = {"limited": False}
+        best = furthest = baseline = None
+        best_stamp, best_episode, furthest_rank = -1, None, (0, -1)
+        deadline = time.monotonic() + 75 if latest else float("inf")
+        if latest and candidates and task.get("shareurl"):
+            # Reserve a comparison with the current directory even if its post dropped out of the index.
+            current = self.extract_url(task["shareurl"])[:3]
+            indexed = next((r for r in candidates if isinstance(r, dict) and isinstance(r.get("shareurl"), str)
+                            and r["shareurl"].startswith("https://pan.quark.cn/s/")
+                            and self.extract_url(r["shareurl"])[:3] == current
+                            and resource_description_matches(task, r, aliases)), None)
+            if indexed is None:
+                baseline = {"taskname": task["taskname"], "shareurl": task["shareurl"]}
+            candidates = chain([indexed or baseline], candidates)
         for candidate in candidates:
             found_results = True
             if not isinstance(candidate, dict) or not resource_description_matches(task, candidate, aliases):
@@ -2016,20 +2055,22 @@ class Quark:
             except (ValueError, TypeError):
                 continue
             needs_work = False
-            if from_history:
+            if from_history or candidate is baseline:
                 post = _resource_source_post(task, candidate, aliases)
                 needs_work = not post or share_location(post["shareurl"]) != share_location(shareurl)
             attempt = (pwd_id, pdir_fid, passcode, "history" if needs_work else "description")
             if not pwd_id or pwd_id in seen or attempt in visited or (pwd_id, pdir_fid, passcode) in visited:
                 continue
-            if checked >= max_checked:
+            if checked >= max_checked or (latest and time.monotonic() >= deadline):
                 scan["limited"] = True
                 break
             visited.add(attempt)
             checked += 1
             source = "Telegram归档" if candidate.get("source_type") == "telegram_web" else "夸克分享"
             report_progress("verify", task=task["taskname"], source=source, query=f"候选 {checked}：定位视频目录")
-            if needs_work:
+            if candidate is baseline:
+                print(f"{source}：复核原目录，从实际分享、目录或视频核对作品，作为进度对照")
+            elif needs_work:
                 print(f"{source}：验证历史候选 {checked}，从实际分享、目录或视频核对作品")
             else:
                 print(f"{source}：资源介绍片名匹配，验证候选 {checked} 的有效性并定位最内层视频目录")
@@ -2039,7 +2080,7 @@ class Quark:
                 if token.get("status") != 200 or not stoken:
                     print(f"{source}：跳过候选，{share_validation_error(token)}")
                     continue
-                candidate_scan = {"limited": False}
+                candidate_scan = {"limited": False, "deadline": deadline, "latest": latest}
                 leaves = self._video_leaf_folders(pwd_id, stoken, pdir_fid, candidate_scan, task, aliases,
                                                   require_work=needs_work)
                 scan["limited"] |= candidate_scan["limited"]
@@ -2057,16 +2098,43 @@ class Quark:
                         continue
                     leaf_url = urllib.parse.urlunsplit(parsed._replace(
                         fragment=f"/list/share/{fid}" if str(fid) != "0" else ""))
-                    Config.remember_resources(self.resource_history_path, [{"taskname": task["taskname"],
-                                              "shareurl": leaf_url, "search_aliases": aliases}])
                     basis = "已核对历史分享的作品信息" if needs_work else "按资源介绍匹配，不校验文件名片名"
                     print(f"{source}：已定位直接含 {len(videos)} 个视频的最内层目录；{basis}")
-                    return {"success": True, "candidate": {**candidate, "shareurl": leaf_url,
+                    verified = {**candidate, "shareurl": leaf_url,
                             "pwd_id": pwd_id, "passcode": passcode, "pdir_fid": fid, "stoken": stoken,
-                            "search_aliases": aliases, **({"episode_fids": episode_fids} if episode_fids is not None else {})}, "error": ""}
+                            "search_aliases": aliases, **({"episode_fids": episode_fids} if episode_fids is not None else {})}
+                    if not latest:
+                        best = verified
+                        break
+                    stamp = candidate_timestamp(candidate)
+                    episode = _last_video_episode(task, videos)
+                    when = datetime.fromtimestamp(stamp, timezone.utc).strftime("%Y-%m-%d %H:%M UTC") if stamp > 0 else "未知"
+                    progress = f"最高可确认第 {episode} 集" if episode else "无可确认的集号"
+                    print(f"{source}：候选 {checked} 验证通过，帖子时间 {when}，{progress}")
+                    if candidate is not baseline and (best is None or stamp > best_stamp):
+                        best, best_stamp, best_episode = verified, stamp, episode
+                    if episode and (episode, stamp) > furthest_rank:
+                        furthest, furthest_rank = verified, (episode, stamp)
+                    break  # The directory verifier orders eligible leaves by work/season evidence.
+                if best and not latest:
+                    break
             except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
                 scan["limited"] = True
                 print(f"候选目录验证暂未完成：{type(exc).__name__}")
+        if best:
+            if latest:
+                if best_episode:
+                    best = furthest
+                    print(f"本轮已核验的同季目录中，选用最高可确认第 {furthest_rank[0]} 集的资源；同集优先较新帖子")
+                elif best_stamp > 0:
+                    print("较新有效帖的视频无可确认集号，本轮按来源时间选择")
+                else:
+                    print("有效帖无可比较的集号和发布时间，本轮按来源返回顺序选择")
+                if scan["limited"]:
+                    print("部分候选或目录未完成验证，本次选择仅覆盖已核验的结果")
+            Config.remember_resources(self.resource_history_path, [{"taskname": task["taskname"],
+                                      "shareurl": best["shareurl"], "search_aliases": aliases}])
+            return {"success": True, "candidate": best, "error": ""}
         return {"success": False, "candidate": None, "code": "no_match" if found_results else "no_results",
                 "validation_limited": scan["limited"], "missing_in_candidates": missing,
                 "error": "目录读取达到上限或暂不可用，尚未完整确认视频目录" if scan["limited"] else
@@ -2368,7 +2436,7 @@ class Quark:
         candidate = result["candidate"]
         if latest and self.extract_url(task["shareurl"])[:3] == self.extract_url(candidate["shareurl"])[:3]:
             task.pop("shareurl_ban", None)
-            print("最新搜索结果仍为原分享，已重新验证有效，继续运行")
+            print("本轮已核验结果中选用原分享，继续运行")
             return candidate
         old_id = self.extract_url(task["shareurl"])[0]
         task["shareurl"] = candidate["shareurl"]

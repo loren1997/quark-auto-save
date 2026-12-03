@@ -181,6 +181,7 @@ def search_telegram_resources(query, config, health_path=None, limit=20, deadlin
         print(f"Telegram归档：{reason}", flush=True)
     return {"success": bool(result.get("success") or candidates), "data": candidates, "errors": errors,
             "partial": bool(result.get("partial")), "code": result.get("code"),
+            "pending_buttons": bot.get("pending", 0),
             "retry_after": data.get("retry_after") or 0,
             "message": "；".join(error["message"] for error in errors)}
 

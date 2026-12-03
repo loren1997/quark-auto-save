@@ -105,7 +105,8 @@ class ManualRefreshTests(unittest.TestCase):
         with patch.object(self.account, "get_stoken", side_effect=token) as tokens:
             result = self.account.find_valid_resource(self.task, {}, latest=True)
         self.assertEqual(result["candidate"]["pwd_id"], "validnew1234")
-        self.assertEqual([call.args[0] for call in tokens.call_args_list], ["invalidnew12", "validnew1234"])
+        self.assertEqual([call.args[0] for call in tokens.call_args_list],
+                         ["original1234", "invalidnew12", "validnew1234", "olderindex12"])
         self.assertTrue(all(call.kwargs["refresh"] for call in index.call_args_list + web.call_args_list))
 
     def test_latest_search_allows_current_and_previously_used_share_from_fresh_index(self):
@@ -188,6 +189,38 @@ class ManualRefreshTests(unittest.TestCase):
         sleep.assert_not_called()
         archive.assert_called_once()
 
+    def test_last_bot_reply_resumes_after_batch_timeout_with_a_bounded_extension(self):
+        now, deadlines = [100], []
+        def search(*args, **kwargs):
+            deadlines.append(kwargs["deadline"])
+            if len(deadlines) == 1:
+                now[0] += 25
+            elif len(deadlines) == 2:
+                now[0] = deadlines[0]
+            else:
+                return {"success": True, "data": [self.row("fromlastreply", "2026-12-03")]}
+            return {"success": True, "code": "BUDGET_EXHAUSTED", "partial": True, "pending_buttons": 1}
+        _, _, archive = self.search_setup([], archive=search)
+        with patch.object(qas.time, "monotonic", side_effect=lambda: now[0]), \
+                patch.object(self.account, "get_stoken", return_value=self.token):
+            result = self.account.find_valid_resource(self.task, {"source": {"telegram_web": {"enable": True}}}, latest=True)
+        self.assertEqual(result["candidate"]["pwd_id"], "fromlastreply")
+        self.assertEqual(deadlines, [175, 175, 195])
+        self.assertFalse(any("refresh" in call.kwargs for call in archive.call_args_list[1:]))
+
+    def test_unanswered_button_cannot_extend_the_search_repeatedly(self):
+        now, deadlines = [100], []
+        def search(*args, **kwargs):
+            deadlines.append(kwargs["deadline"])
+            now[0] = kwargs["deadline"]
+            return {"success": True, "code": "BUDGET_EXHAUSTED", "partial": True, "pending_buttons": 1}
+        self.search_setup([], archive=search)
+        with patch.object(qas.time, "monotonic", side_effect=lambda: now[0]):
+            result = self.account.find_valid_resource(self.task, {"source": {"telegram_web": {"enable": True}}}, latest=True)
+        self.assertFalse(result["success"])
+        self.assertFalse(result["search_complete"])
+        self.assertEqual(deadlines, [175, 195])
+
     def test_irrelevant_bulk_links_do_not_hide_a_newer_later_batch(self):
         junk = [{**self.row(f"other{i:08d}", "2026-11-20"), "taskname": "其他短剧"} for i in range(80)]
         _, _, archive = self.search_setup([], archive=[
@@ -198,8 +231,83 @@ class ManualRefreshTests(unittest.TestCase):
         with patch.object(self.account, "get_stoken", return_value=self.token) as token:
             result = self.account.find_valid_resource(self.task, {"source": {"telegram_web": {"enable": True}}}, latest=True)
         self.assertEqual(result["candidate"]["pwd_id"], "newarchive12")
-        token.assert_called_once_with("newarchive12", "")
+        self.assertEqual([call.args[0] for call in token.call_args_list], ["original1234", "newarchive12"])
         self.assertEqual(archive.call_count, 3)
+
+    def test_later_verified_share_with_newer_episode_beats_reposted_current_link(self):
+        self.task["taskname"] = "诛仙(2022)"
+        expired = [self.row(f"gone{n:08d}", 200 + n) for n in range(13)]
+        rows = [*expired, self.row("original1234", 190), self.row("replacement1", 180)]
+        self.search_setup(rows + rows)
+        def leaves(share, *args, **kwargs):
+            episodes = [15, 16, 17] if share == "original1234" else [18]
+            return [("0", [{"file_name": f"{n} 4K.mp4"} for n in episodes])]
+        def token(share, code):
+            return {"status": 404, "code": 41012} if share.startswith("gone") else self.token
+        with patch.object(self.account, "get_stoken", side_effect=token) as tokens, \
+                patch.object(self.account, "_video_leaf_folders", side_effect=leaves):
+            result = self.account.find_valid_resource(self.task, {}, latest=True)
+        self.assertEqual(result["candidate"]["pwd_id"], "replacement1")
+        self.assertEqual(tokens.call_count, 15)
+        self.assertIn("最高可确认第 18 集", self.output.getvalue())
+        self.assertNotIn("original-token", self.output.getvalue())
+
+    def test_current_absent_from_index_prevents_regression_only_if_independently_identified(self):
+        self.search_setup([self.row("replacement1", 190)])
+        for identified, expected in [(True, "original1234"), (False, "replacement1")]:
+            with self.subTest(identified=identified):
+                def leaves(share, *args, require_work=False):
+                    if share == "original1234":
+                        self.assertTrue(require_work)
+                        return [(0, [{"file_name": "18.mkv"}])] if identified else []
+                    return [(0, [{"file_name": "17.mkv"}])]
+                with patch.object(self.account, "get_stoken", return_value=self.token), \
+                        patch.object(self.account, "_video_leaf_folders", side_effect=leaves):
+                    result = self.account.find_valid_resource(self.task, {}, latest=True)
+                self.assertEqual(result["candidate"]["pwd_id"], expected)
+
+    def test_latest_opaque_video_names_remain_eligible_by_post_time(self):
+        self.search_setup([self.row("original1234", 180), self.row("replacement1", 190)])
+        def leaves(share, *args, **kwargs):
+            return [(0, [{"file_name": "opaque.mkv" if share == "replacement1" else "18.mkv"}])]
+        with patch.object(self.account, "get_stoken", return_value=self.token), \
+                patch.object(self.account, "_video_leaf_folders", side_effect=leaves):
+            result = self.account.find_valid_resource(self.task, {}, latest=True)
+        self.assertEqual(result["candidate"]["pwd_id"], "replacement1")
+
+    def test_unlisted_original_is_not_reported_as_newly_found_when_no_search_hit_validates(self):
+        self.search_setup([self.row("invalidnew12", 190)])
+        def token(share, code):
+            return self.token if share == "original1234" else {"status": 404, "code": 41012}
+        with patch.object(self.account, "get_stoken", side_effect=token):
+            result = self.account.find_valid_resource(self.task, {}, latest=True)
+        self.assertFalse(result["success"])
+
+    def test_same_progress_without_any_dates_keeps_verified_current_directory(self):
+        self.search_setup([self.row("replacement1", None)])
+        with patch.object(self.account, "get_stoken", return_value=self.token):
+            result = self.account.find_valid_resource(self.task, {}, latest=True)
+        self.assertEqual(result["candidate"]["pwd_id"], "original1234")
+
+    def test_latest_compares_equally_identified_sibling_editions_inside_one_share(self):
+        self.task["taskname"] = "诛仙(2022)"
+        self.search_setup([self.row("original1234", 190)])
+        older, newer = "a" * 32, "b" * 32
+        tree = {0: [{"fid": older, "file_name": "4K", "dir": True}, {"fid": newer, "file_name": "正片", "dir": True}],
+                older: [{"fid": "v", "file_name": "17 4K.mp4"}], newer: [{"fid": "w", "file_name": "18 4K.mp4"}]}
+        with patch.object(self.account, "get_stoken", return_value=self.token), \
+                patch.object(self.account, "_video_leaf_folders", wraps=qas.Quark._video_leaf_folders.__get__(self.account)), \
+                patch.object(self.account, "get_detail", side_effect=lambda share, token, fid, **kw: {"code": 0, "data": {"list": tree[fid]}}):
+            result = self.account.find_valid_resource(self.task, {}, latest=True)
+        self.assertEqual(result["candidate"]["pdir_fid"], newer)
+
+    def test_comparison_respects_verification_budget_and_reports_partial_result(self):
+        self.search_setup([self.row("original1234", 300), *(self.row(f"next{n:08d}", 299 - n) for n in range(40))])
+        with patch.object(self.account, "get_stoken", return_value=self.token) as tokens:
+            result = self.account.find_valid_resource(self.task, {}, latest=True)
+        self.assertEqual(tokens.call_count, 32)
+        self.assertEqual(result["candidate"]["pwd_id"], "original1234")
+        self.assertIn("仅覆盖已核验", self.output.getvalue())
 
 
 if __name__ == "__main__":

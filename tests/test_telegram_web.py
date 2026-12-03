@@ -517,7 +517,7 @@ global.response=async(method,params)=>method==='messages.search'
 const result=await run('作品',1);
 assert.equal(starts,0);assert.equal(result.results[0].url,'https://pan.quark.cn/s/NEW000111111');
 assert.equal(result.bot.channel_posts,1);assert.equal(result.bot.buttons,1);
-assert.equal(window.__qasArchiveReadState.buttonSchema,6);
+assert.equal(window.__qasArchiveReadState.buttonSchema,7);
 assert.equal(window.__qasArchiveReadState.searches.get('作品').id,0);
 assert.equal(calls.filter(c=>c.method==='messages.searchGlobal').length,1);
 """)
@@ -642,6 +642,31 @@ await run('作品',1);assert.equal(calls.filter(c=>c.method==='messages.search')
         self.run_bot_bridge(r"""
 channel.username='Oscar_4Kmovies';archived=false;
 await run();assert.ok(!calls.some(c=>c.method==='messages.search'));assert.equal(starts,0);
+""")
+
+    def test_channel_search_continues_to_edited_post_after_twenty_unrelated_hits(self):
+        self.run_bot_bridge(r"""
+channel.username='Oscar_4Kmovies';
+const original=response, offsets=[];
+const unrelated=id=>({...post,id,message:'另一部作品\n推荐：作品'});
+global.response=async(method,params)=>{
+ if(method==='messages.search'){
+   offsets.push(params.offset_id);
+   return {_: 'messages.channelMessages',count:23,messages:params.offset_id===0
+     ? Array.from({length:20},(_,i)=>unrelated(23-i))
+     : [unrelated(3),{...post,id:2,date:100,edit_date:900},unrelated(1)]};
+ }
+ if(method==='messages.searchGlobal')return {_: 'messages.messages',messages:[
+   {...message(peers[1],123,'作品 https://pan.quark.cn/s/OTHER0111111'),date:500,edit_date:800}]};
+ return original(method,params);
+};
+const first=await run();assert.equal(first.partial,true);assert.equal(first.bot.channel_posts,20);
+assert.equal(first.results[0].datetime,800);assert.equal(starts,0);
+const second=await run();assert.equal(second.partial,false);assert.equal(second.bot.channel_posts,3);
+assert.deepEqual(offsets,[0,4]);assert.equal(starts,1);
+assert.equal(second.results[0].url,'https://pan.quark.cn/s/NEW000111111');
+assert.equal(second.results[0].source_url,'https://t.me/Oscar_4Kmovies/2');
+assert.equal(second.results[0].datetime,900);
 """)
 
     def test_search_preview_missing_keyboard_reads_full_archived_post(self):
@@ -1146,6 +1171,30 @@ const third=await get(true);assert.equal(third.bot.pending,1);
 expectedPayload='get45';const last=await get(false);
 assert.equal(last.results[0].url,'https://pan.quark.cn/s/hit00000045');
 assert.equal(starts,5);
+""")
+
+    def test_refresh_updates_time_for_existing_bot_resource_without_duplicate_start(self):
+        self.run_bot_bridge(r"""
+const direct=message(peers[1],70,'作品 https://pan.quark.cn/s/abcdef111111');
+posts.push(direct);
+const first=await run('作品',1);assert.equal(first.partial,true);assert.equal(first.results[0].datetime,post.date);
+post.edit_date=10000;
+const second=await bridge({query:'作品',limit:10,timeout:2,refresh:true});
+assert.ok(second.results.some(hit=>hit.url.endsWith('NEW000111111')&&hit.datetime===10000));
+assert.equal(starts,1);
+""")
+
+    def test_refresh_rereads_completed_bot_reply_that_predates_a_post_edit(self):
+        self.run_bot_bridge(r"""
+posts.push(message(peers[1],70,'作品 https://pan.quark.cn/s/abcdef111111'));
+const now=Date.now();Date.now=()=>now-10000;
+const first=await run('作品',1);assert.equal(first.partial,true);assert.equal(starts,1);
+Date.now=()=>now;
+post.edit_date=Math.floor((now-2000)/1000);
+replyOverride=()=>[reply(102,'作品 ID 59171\nhttps://pan.quark.cn/s/revised111111')];
+const second=await bridge({query:'作品',limit:10,timeout:2,refresh:true});
+assert.ok(second.results.some(hit=>hit.url.endsWith('revised111111')&&hit.datetime===post.edit_date));
+assert.equal(starts,2);
 """)
 
     def test_account_switch_during_call_drops_payload(self):

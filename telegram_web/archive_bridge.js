@@ -19,9 +19,9 @@ async ({query, limit, timeout, refresh = false, target_season = null}) => {
     state.botJobs = new Map();
   }
   // Re-read posts skipped by the old button parser, retaining already-started bot requests.
-  if (state.buttonSchema !== 6) {
+  if (state.buttonSchema !== 7) {
     state.searches = new Map();
-    state.buttonSchema = 6;
+    state.buttonSchema = 7;
     for (const job of state.botJobs?.values() || []) {
       if (job.started) { delete job.replies; job.failed = false; job.polls = 0; job.waitUntil = Date.now() + 45000; }
     }
@@ -158,6 +158,7 @@ async ({query, limit, timeout, refresh = false, target_season = null}) => {
     return result;
   }
   const messageText = message => [String(message.message || ''), richContent(message).text].filter(Boolean).join('\n');
+  const postTime = post => Math.max(0, ...[post.date, post.edit_date].filter(Number.isSafeInteger));
   // Oscar search also matches the synopsis, hashtags and recommendations underneath a different work.
   function headingOf(text) {
     for (const line of text.split(/\r?\n/)) {
@@ -237,9 +238,9 @@ async ({query, limit, timeout, refresh = false, target_season = null}) => {
       const title = replyTitle || intro.split('\n').map(s => s.trim()).find(s => s && !/^https?:\/\//.test(s)) || entity.title || '';
       const content = priority && /https?:\/\/pan\.quark\.cn\/s\//i.test(intro) ? headingOf(text).split(/https?:\/\//i)[0] : intro;
       const candidate = {title: title.slice(0,240), url, content: content.slice(0,1600), source_type: 'telegram_web',
-        datetime: Number.isInteger(post.date) && post.date > 0 ? post.date : 0};
+        datetime: postTime(post)};
       // Another post can give the same URL its first correct title, season or publication date.
-      const evidence = JSON.stringify([key(post.peer_id), post.id, url, candidate.title, multiple, content !== intro]);
+      const evidence = JSON.stringify([key(post.peer_id), post.id, candidate.datetime, url, candidate.title, multiple, content !== intro]);
       if (search.urls.has(evidence)) {
         if (priority) bot.reply_duplicates++;
         continue;
@@ -286,6 +287,8 @@ async ({query, limit, timeout, refresh = false, target_season = null}) => {
     const item = search.botPending[0], entity = archive.peers.get(item.peerKey);
     if (!entity) { search.botPending.shift(); return; }
     let job = botJobs.get(item.payload);
+    // An already completed lookup can predate an edit that changes this button's download link.
+    if (job?.replies && item.post.date > Math.floor(job.created / 1000)) job = null;
     if (!job) {
       while (botJobs.size >= 100) botJobs.delete(botJobs.keys().next().value);
       job = {payload: item.payload, created: Date.now(), polls: 0};
@@ -407,12 +410,12 @@ async ({query, limit, timeout, refresh = false, target_season = null}) => {
       const resources = actions.map(button => ({button, payload: resourcePayload(button)})).filter(item => item.payload);
       const primary = resources.find(({button}) => /^[\s\p{P}\p{S}]*(?:点击)?获取资源/u.test(button.text?.text || button.text)) || resources[0];
       for (const {payload} of resources) {
-        if (payload && !search.botSeen.has(payload)) {
-          search.botSeen.add(payload); bot.buttons++;
-          search.botPending.push({payload, season, primary: payload === primary.payload,
-            post: {id: message.id, peer_id: message.peer_id, date: message.date,
-            message: messageText(message)}, peerKey: key(message.peer_id)});
-        }
+        const date = postTime(message), previous = search.botSeen.get(payload);
+        if (previous !== undefined && previous >= date) continue;
+        if (previous !== undefined) search.botPending = search.botPending.filter(item => item.payload !== payload);
+        search.botSeen.set(payload, date); bot.buttons++;
+        search.botPending.push({payload, season, primary: payload === primary.payload,
+          post: {id: message.id, peer_id: message.peer_id, date, message: messageText(message)}, peerKey: key(message.peer_id)});
       }
     }
   }
@@ -458,28 +461,40 @@ async ({query, limit, timeout, refresh = false, target_season = null}) => {
       const botPending = search?.botPending || [];
       search = {query, id: 0, peer: empty(), rate: 0, cursor: '', seen: 0, total: 0,
         done: false, exhausted: false, pending: [...botResults.values()], urls: new Set(botResults.keys()),
-        botPending, botSeen: new Set([...botPending, ...botResults.values()].map(item => item.payload)), botResults, used: Date.now()};
+        botPending, botSeen: new Map(), botResults, used: Date.now()};
+      for (const item of [...botResults.values(), ...botPending]) {
+        search.botSeen.set(item.payload, Math.max(search.botSeen.get(item.payload) || 0, item.post?.date ?? item.candidate.datetime));
+      }
       searches.set(searchKey, search);
     }
     const channel = [...archive.peers.values()].find(isOscarChannel);
     bot.channel_archived = channel ? 1 : 0;
     const channelKey = channel ? `c:${channel.input.channel_id}` : '';
-    if (channel && search.channelChecked !== channelKey) {
-      if (channel) {
-        try {
-          const response = await invoke('messages.search', {peer: channel.input, q: query,
-            filter: {_: 'inputMessagesFilterEmpty'}, min_date: 0, max_date: 0, offset_id: 0,
-            add_offset: 0, limit: 20, max_id: 0, min_id: 0, hash: '0'});
-          if (!Array.isArray(response.messages)) throw {type: 'BRIDGE_UNAVAILABLE'};
-          bot.channel_posts = response.messages.length;
-          const posts = response.messages.filter(message => key(message.peer_id) === `c:${channel.input.channel_id}`);
-          collectMessages(await messageDetails(posts, channel));
-        } catch (error) {
-          if (/FLOOD|ACCOUNT_CHANGED|AUTH_KEY|SESSION_|BUDGET_EXHAUSTED/.test(String(error?.type || ''))) throw error;
-          bot.failed++;
+    if (search.channelKey !== channelKey) {
+      search.channelKey = channelKey; search.channelOffset = 0; search.channelRead = 0;
+    }
+    // One channel page per batch leaves time for other archived chats and pending bot replies.
+    if (channel && search.channelOffset !== null) {
+      try {
+        const response = await invoke('messages.search', {peer: channel.input, q: query,
+          filter: {_: 'inputMessagesFilterEmpty'}, min_date: 0, max_date: 0, offset_id: search.channelOffset,
+          add_offset: 0, limit: 20, max_id: 0, min_id: 0, hash: '0'});
+        if (!Array.isArray(response.messages)) throw {type: 'BRIDGE_UNAVAILABLE'};
+        bot.channel_posts = response.messages.length;
+        const posts = response.messages.filter(message => key(message.peer_id) === channelKey);
+        collectMessages(await messageDetails(posts, channel));
+        search.channelRead += response.messages.length;
+        const more = response._ !== 'messages.messages' && response.messages.length > 0 &&
+          (Number.isInteger(response.count) ? search.channelRead < response.count : response.messages.length >= 20);
+        const next = posts.at(-1)?.id;
+        if (more && !(Number.isInteger(next) && next > 0 && (!search.channelOffset || next < search.channelOffset))) {
+          throw {type: 'PAGINATION_FAILED'};
         }
+        search.channelOffset = more ? next : null;
+      } catch (error) {
+        if (/FLOOD|ACCOUNT_CHANGED|AUTH_KEY|SESSION_|BUDGET_EXHAUSTED/.test(String(error?.type || ''))) throw error;
+        bot.failed++; search.channelOffset = null;
       }
-      search.channelChecked = channelKey;
     }
     // Search all archived dialogs independently of pending resource buttons.
     while (!search.exhausted && search.pending.length < limit && archive.peers.size) {
@@ -513,7 +528,7 @@ async ({query, limit, timeout, refresh = false, target_season = null}) => {
     drain();
     if (!archive.peers.size) search.exhausted = true;
     bot.pending = search.botPending.length;
-    search.done = search.exhausted && !search.pending.length && !bot.pending;
+    search.done = search.exhausted && (!channel || search.channelOffset === null) && !search.pending.length && !bot.pending;
     if (search.done) phase = 'complete';
     return {success: true, results, archived_count: archive.peers.size,
       partial: !search.done, progress: progress(), bot};
