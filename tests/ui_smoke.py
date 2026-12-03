@@ -25,13 +25,15 @@ def main():
             "poster": "", "heat": 100, "heat_label": "Bangumi 在看人数", "schedule_note": "周播表"}
     donghua = dict(item, id="bilibili:123", title="国漫周更测试", search_title="国漫周更测试",
                    source="Bilibili", heat_label="Bilibili 追番人数")
+    tv_animation = dict(item, id="tvmaze:77:s2", title="国漫第二季", search_title="国漫第二季", source="TVmaze")
+    drama = dict(item, id="tvmaze:88:s1", title="电视剧测试", search_title="电视剧测试", source="TVmaze")
     failed_item = dict(item, id="bangumi:456", title="失败番剧", search_title="失败番剧")
     calendar = {"week_start": "2026-11-02", "week_end": "2026-11-08", "cached": True,
                 "warnings": [], "notes": ["测试周播表"], "days": [
                     {"weekday": day, "label": f"星期{day}", "date": f"2026-11-{day + 1:02}",
-                      "donghua": [donghua] if day == 1 else [],
-                      "anime": [item] if day == 1 else [failed_item] if day == 3 else [],
-                      "tv": []} for day in range(1, 8)]}
+                      "donghua": [donghua, tv_animation] if day == 1 else [tv_animation] if day == 4 else [],
+                      "anime": [item, tv_animation] if day == 1 else [failed_item] if day == 3 else [],
+                      "tv": [drama] if day == 1 else []} for day in range(1, 8)]}
     calendar_state = {"refreshing": True, "stale": True, "note": "首个快照中的缓存排期"}
     calendar_requests = []
 
@@ -126,6 +128,7 @@ def main():
         config.update(webui={"username": "test", "password": "test-password"},
                       cookie=["TEST_COOKIE"], crontab="0 8 * * *")
         config.setdefault("plugins", {})["aria2"] = {"host_port": "", "secret": "", "dir": ""}
+        config["discovery"]["auto_download"] = False
         config["tasklist"] = [{"taskname": "已有任务", "shareurl": "", "savepath": "/测试",
                                "pattern": "", "replace": "", "runweek": list(range(1, 8))}]
         web.Config.write_json(web.CONFIG_PATH, config)
@@ -151,7 +154,14 @@ def main():
                 assert first_snapshot["refreshing"] and first_snapshot["stale"]
                 assert first_snapshot["days"][0]["donghua"]
                 page.get_by_role("button", name="周一", exact=True).click()
+                types = page.get_by_role("group", name="资源类型").get_by_role("button")
+                assert types.all_text_contents() == ["动漫", "电视剧"]
+                assert types.first.get_attribute("aria-pressed") == "true"
+                cards = page.locator("article:visible")
+                empty_day = page.locator("p:visible").filter(has_text="当天暂无已收录的更新")
                 page.get_by_role("heading", name="1. 国漫周更测试").wait_for()
+                assert set(cards.locator("h4").all_text_contents()) == {
+                    "1. 国漫周更测试", "1. 测试动漫", "1. 国漫第二季"}
                 page.get_by_text("首个快照中的缓存排期", exact=True).wait_for()
                 assert page.get_by_role("button", name="更新中…", exact=True).is_disabled()
                 assert calendar_requests[0] == {"background": True, "refresh": False}
@@ -200,7 +210,14 @@ def main():
                 page.evaluate("app.discoveryError = ''; app.loadDiscovery()")
                 page.wait_for_function("!app.discoveryLoading && !app.discoveryLoadError")
                 page.get_by_text("Bilibili · 1 部", exact=False).wait_for()
+                page.get_by_role("button", name="电视剧", exact=True).click()
+                assert cards.locator("h4").all_text_contents() == ["1. 电视剧测试"]
                 page.get_by_role("button", name="动漫", exact=True).click()
+                for weekday, title in (("周三", "1. 失败番剧"), ("周四", "1. 国漫第二季")):
+                    page.get_by_role("button", name=weekday, exact=True).click()
+                    assert cards.locator("h4").all_text_contents() == [title]
+                    assert not empty_day.count()
+                page.get_by_role("button", name="周一", exact=True).click()
                 page.get_by_role("heading", name="1. 测试动漫").wait_for()
                 assert page.get_by_role("group", name="更新星期").get_by_role("button").count() == 7
                 page.screenshot(path=str(output / "discovery-desktop.png"), full_page=True)
@@ -209,7 +226,7 @@ def main():
                 hold_list.set()
                 page.evaluate("void app.refreshRuns()")
                 assert list_started.wait(5)
-                page.get_by_role("button", name="一键订阅并转存").click()
+                cards.filter(has_text="测试动漫").get_by_role("button", name="一键订阅并转存").click()
                 page.wait_for_function("app.backgroundRun && !app.runRequestPending")
                 release_list.set()
                 page.wait_for_function("!app.runsLoading")
@@ -274,7 +291,7 @@ def main():
                 assert len(runs) == 2
                 page.get_by_role("link", name="热门追更").click()
                 page.get_by_role("button", name="周二", exact=True).click()
-                assert page.get_by_text("当天暂无已收录的更新", exact=False).first.is_visible()
+                assert empty_day.count() == 1 and not cards.count()
                 page.set_viewport_size({"width": 390, "height": 844})
                 page.get_by_role("button", name="周一", exact=True).click()
                 page.screenshot(path=str(output / "discovery-mobile.png"), full_page=True)
@@ -302,7 +319,7 @@ def main():
                 }""")
                 page.locator("a.nav-link").filter(has_text="任务列表").click()
                 page.locator(".task").filter(has_text="测试动漫").get_by_title(
-                    "运行此任务（失效时重试与自动换源）", exact=True
+                    "查找最新有效链接后运行；未找到则保留原链接", exact=True
                 ).click()
                 page.wait_for_function("app.backgroundRun && !app.runRequestPending")
                 assert len(runs) == 3
@@ -322,7 +339,7 @@ def main():
 
                 # Running everything passes no task overrides, preserving saved weekdays.
                 page.wait_for_function("!app.configModified")
-                page.locator('button[data-original-title="后台运行 CTRL+R"], button[title="后台运行 CTRL+R"]').click()
+                page.locator('button[data-original-title$="CTRL+R"], button[title$="CTRL+R"]').click()
                 page.wait_for_function("app.backgroundRun && !app.runRequestPending")
                 assert runs[-1] == {}
                 assert web.Config.read_json(web.CONFIG_PATH)["tasklist"][1]["runweek"] == scheduled_week
@@ -339,11 +356,10 @@ def main():
                 page.get_by_role("button", name="取消查找", exact=True).click()
                 page.wait_for_function("!app.pendingSubscriptions.length")
                 page.locator("a.nav-link").filter(has_text="热门追更").click()
-                page.get_by_role("button", name="国漫", exact=True).click()
                 page.get_by_role("button", name="周一", exact=True).click()
-                page.get_by_role("button", name="一键订阅并转存").click()
+                cards.filter(has_text="国漫周更测试").get_by_role("button", name="一键订阅并转存").click()
                 page.wait_for_function("app.backgroundRun && !app.runRequestPending")
-                page.get_by_role("button", name="动漫", exact=True).click()
+                assert runs[-1] == {"discovery_id": "bilibili:123"}
                 page.get_by_role("button", name="周三", exact=True).click()
                 page.get_by_role("button", name="加入订阅队列", exact=True).click()
                 page.wait_for_function("app.queuedRuns.length === 1 && !app.runRequestPending")
@@ -356,7 +372,7 @@ def main():
                 page.get_by_role("heading", name="订阅队列（1）", exact=True).wait_for()
                 assert not errors, errors
                 browser.close()
-            print("UI smoke passed: first cached calendar snapshot, background refresh, no polling away, explicit refresh, expandable warnings, preserved cards/errors, manual/all-run weekday contract, login, donghua/source groups, seven days, subscribe/run, dedup, mobile, background log, reload/reconnect/history/errors, enable existing Aria2 download/save/refresh/run, contextual search errors; no JS errors")
+            print("UI smoke passed: merged animation sources, separate TV dramas, weekday filtering and empty days, original subscription IDs, cached and refreshed calendars, subscription queue, task controls, mobile, run history and settings")
         finally:
             if errors:
                 print("Browser errors:", errors)

@@ -511,15 +511,14 @@
               <button v-for="(day, i) in weekdays" :key="i" type="button" class="btn" :class="discoveryDay === i + 1 ? 'btn-primary' : 'btn-outline-primary'" :aria-pressed="discoveryDay === i + 1" @click="discoveryDay = i + 1">{{ day }}</button>
             </div>
             <div class="btn-group ml-2" role="group" aria-label="资源类型">
-              <button type="button" class="btn" :class="discoveryKind === 'donghua' ? 'btn-dark' : 'btn-outline-dark'" @click="discoveryKind = 'donghua'">国漫</button>
-              <button type="button" class="btn" :class="discoveryKind === 'anime' ? 'btn-dark' : 'btn-outline-dark'" @click="discoveryKind = 'anime'">动漫</button>
-              <button type="button" class="btn" :class="discoveryKind === 'tv' ? 'btn-dark' : 'btn-outline-dark'" @click="discoveryKind = 'tv'">电视剧</button>
+              <button type="button" class="btn" :class="discoveryKind === 'anime' ? 'btn-dark' : 'btn-outline-dark'" :aria-pressed="discoveryKind === 'anime'" @click="discoveryKind = 'anime'">动漫</button>
+              <button type="button" class="btn" :class="discoveryKind === 'tv' ? 'btn-dark' : 'btn-outline-dark'" :aria-pressed="discoveryKind === 'tv'" @click="discoveryKind = 'tv'">电视剧</button>
             </div>
-            <div v-for="day in calendar.days" :key="day.weekday" v-show="day.weekday === discoveryDay">
-              <h3 class="h5 my-3">{{ day.label }} · {{ day.date }}</h3>
-              <p v-if="!discoveryLoading && !calendar.refreshing && !(day[discoveryKind] || []).length" class="text-muted">当天暂无已收录的更新；可到任务列表按名称搜索。</p>
-              <div v-for="group in discoveryGroups(day)" :key="group.source">
-                <h4 v-if="discoveryKind === 'donghua'" class="h6 text-muted">{{ group.source }} · {{ group.items.length }} 部 · 按本来源热度排序</h4>
+            <div v-if="selectedDiscoveryDay">
+              <h3 class="h5 my-3">{{ selectedDiscoveryDay.label }} · {{ selectedDiscoveryDay.date }}</h3>
+              <p v-if="!discoveryLoading && !calendar.refreshing && !discoveryGroups.length" class="text-muted">当天暂无已收录的更新；可到任务列表按名称搜索。</p>
+              <div v-for="group in discoveryGroups" :key="group.source">
+                <h4 v-if="discoveryKind === 'anime'" class="h6 text-muted">{{ group.source }} · {{ group.items.length }} 部 · 按本来源热度排序</h4>
                 <div class="row">
                 <div v-for="(item, rank) in group.items" :key="item.id" class="col-xl-4 col-lg-6 mb-3">
                   <article class="card h-100">
@@ -930,7 +929,7 @@
         discoveryFailedItem: null,
         discoveryShareUrl: '',
         discoveryDay: new Date(Date.now() + 8 * 3600000).getUTCDay() || 7,
-        discoveryKind: 'donghua',
+        discoveryKind: 'anime',
         subscribing: '',
         newTask: {
           taskname: "",
@@ -989,6 +988,23 @@
         },
       },
       computed: {
+        selectedDiscoveryDay() {
+          return this.calendar.days.find(day => day.weekday === this.discoveryDay);
+        },
+        discoveryGroups() {
+          const day = this.selectedDiscoveryDay;
+          if (!day) return [];
+          const items = this.discoveryKind === 'anime' ? [...(day.donghua || []), ...(day.anime || [])] : (day.tv || []);
+          const groups = new Map();
+          const seen = new Set();
+          for (const item of items) {
+            if (seen.has(item.id)) continue;
+            seen.add(item.id);
+            if (!groups.has(item.source)) groups.set(item.source, { source: item.source, items: [] });
+            groups.get(item.source).items.push(item);
+          }
+          return [...groups.values()];
+        },
         backgroundRun() {
           return this.runs.find(run => run.status === 'running') || this.queuedRuns[0];
         },
@@ -1168,15 +1184,6 @@
           } catch (error) {
             this.showToast(error.response?.data?.message || '取消查找失败，请重试', 'warning');
           }
-        },
-        discoveryGroups(day) {
-          const groups = [];
-          for (const item of day[this.discoveryKind] || []) {
-            let group = groups.find(group => group.source === item.source);
-            if (!group) groups.push(group = { source: item.source, items: [] });
-            group.items.push(item);
-          }
-          return groups;
         },
         async subscribeDiscovery(item, shareurl = '') {
           if (this.configModified) {

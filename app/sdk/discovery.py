@@ -509,8 +509,8 @@ def _assemble_calendar(now, results, errors, stale_keys=(), resource_id=None, en
     tv_items = {item["id"]: item for day in days for category in ("donghua", "tv") for item in day[category]
                 if item["source"] == "TVmaze"}
     untranslated = sum(not item["has_chinese_title"] for item in tv_items.values())
-    notes = ["动漫：Bangumi 当季周播表，已排除首播日期在未来的作品；不保证本周每一部都更新。",
-             "国漫：哔哩哔哩官方国创日历与 TVmaze 中国网络/电视播出排期，按本周真实日期归日；覆盖范围以来源收录为准。",
+    notes = ["动漫包含国漫和其他动画。国漫排期来自哔哩哔哩国创日历与 TVmaze 中国播出数据，按实际播出日期展示。",
+             "Bangumi 当季周播表已排除尚未首播的作品，周播表上的作品本周可能停播或调档。",
              f"电视剧：TVmaze 中国播出数据，本周热度前 {TV_LIMIT} 部，按实际集日期归日、按 TVmaze 热度排序。",
              "热度口径按条目标注，按来源分组、组内热度降序；不同来源数值不直接比较。TVmaze 数据按 CC BY-SA 4.0 使用。"]
     if untranslated:
