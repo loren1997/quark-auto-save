@@ -133,13 +133,17 @@ def share_validation_error(response):
     return reason + ("（" + "，".join(codes) + "）" if codes else "")
 
 
+def _resource_rename_seasons(task):
+    return {int(n) for n in re.findall(r"(?i)(?<![a-z])s(\d{1,2})e(?=\{)", task.get("replace") or "")}
+
+
 def resource_description_matches(task, candidate, aliases):
     """Match the title attached to this link; body mentions may refer to other works."""
     from app.sdk.common import share_introductions, share_location
 
     names = {_resource_title_parts(value)[0] for value in [task["taskname"], *aliases]} - {""}
     seasons = _resource_title_parts(task["taskname"])[1]
-    rename_seasons = {int(n) for n in re.findall(r"(?i)(?<![a-z])s(\d{1,2})e(?=\{)", task.get("replace") or "")}
+    rename_seasons = _resource_rename_seasons(task)
     title = str(candidate.get("taskname") or "")[:500].strip().splitlines()[:1]
     body = str(candidate.get("content") or "")
     if len(body) > 100_000:
@@ -166,6 +170,9 @@ def resource_description_matches(task, candidate, aliases):
                       "冒险", "喜剧", "科幻", "爱情", "悬疑", "武侠", "古装", "国产", "夸克", "夸克网盘"}
             tags = {_resource_title_parts(tag)[0] for tag in re.findall(r"#([^#\s]+)", line)} - genres - {""}
             return bool(tags) and tags <= names
+        # Telegram resource cards append the display status and a bot resource ID to the title.
+        line = re.sub(r"(?:\s+|\s*[·|]\s*)ID\s*[:#]?\s*\d{1,20}\s*$", "", line, flags=re.I)
+        line = re.sub(r"(?:\s+|\s*[·|]\s*)更新中\s*$", "", line)
         wrapped = re.match(r"^[《【]([^》】]{1,200})[》】]", line)
         label = wrapped[1] if wrapped else re.sub(r"(?:\s+0\d{1,2}|资源网页)$", "", line)
         heading = _resource_title_parts(label)[0]
@@ -275,8 +282,7 @@ def _resource_directory_ranker(task, aliases):
     names = {_resource_title_parts(value)[0] for value in [title, *aliases] if value}
     names.discard("")
     names |= {a + b for a in names for b in names if a != b}
-    seasons = _resource_title_parts(title)[1] or {
-        int(n) for n in re.findall(r"(?i)(?<![a-z])s(\d{1,2})e(?=\{)", task.get("replace", ""))}
+    seasons = _resource_title_parts(title)[1] or _resource_rename_seasons(task)
 
     def rank(label):
         label = unicodedata.normalize("NFKC", str(label or "")).strip()
@@ -329,7 +335,7 @@ def _resource_episode_number(task, filename):
     title = task.get("taskname", "")
     name, seasons, years = _resource_title_parts(title)
     season = next(iter(seasons)) if len(seasons) == 1 else (1 if not seasons and years else None)
-    rename_seasons = {int(value) for value in re.findall(r"(?i)(?<![a-z])s(\d{1,2})e(?=\{)", task.get("replace", ""))}
+    rename_seasons = _resource_rename_seasons(task)
     if len(rename_seasons) == 1:
         configured = next(iter(rename_seasons))
         if seasons and seasons != {configured}:
@@ -1767,6 +1773,10 @@ class Quark:
                 nonlocal interrupted
                 active_queries = list(web_queries)
                 refreshed_queries = set()
+                seasons = _resource_title_parts(title)[1] | _resource_rename_seasons(task)
+                season = next(iter(seasons)) if len(seasons) == 1 else None
+                season_hint = {"target_season": season} if season is not None and 0 <= season <= 99 else {}
+                retried_wait = False
                 checked_start = len(visited)
                 # Filtered introductions do not consume the 24-share verification allowance.
                 for page in range(40):
@@ -1782,10 +1792,9 @@ class Quark:
                     attempted.append(("telegram", query))
                     response = search_telegram_resources(query, config, health_path=self.search_health_path,
                                                          limit=40 if latest else min(6, allowance), deadline=archive_deadline,
+                                                         **season_hint,
                                                          **({"refresh": True} if latest and query not in refreshed_queries else {}))
                     refreshed_queries.add(query)
-                    for error in response.get("errors", []):
-                        record_error(error.get("source"), error.get("message"))
                     rows = response.get("data", [])
                     matched = sum(isinstance(row, dict) and resource_description_matches(task, row, aliases) for row in rows)
                     checked_before = len(visited)
@@ -1794,6 +1803,18 @@ class Quark:
                         print(f"Telegram归档：本批介绍匹配 {matched}/{len(rows)} 条，汇总后按发布时间由新到旧验证")
                     else:
                         print(f"Telegram归档：本批介绍匹配 {matched}/{len(rows)} 条，新增校验 {len(visited) - checked_before} 条分享；重复或已排除的候选不重复校验")
+                    wait = response.get("retry_after", 0)
+                    retry_now = (response.get("code") == "FLOOD_WAIT" and not retried_wait and 0 < wait <= 10
+                                 and page + 1 < 40 and time.monotonic() + wait + 2 < archive_deadline)
+                    for error in response.get("errors", []):
+                        if not retry_now or error.get("source") != "Telegram归档":
+                            record_error(error.get("source"), error.get("message"))
+                    if retry_now:
+                        print(f"Telegram归档：等待 {wait} 秒冷却后继续当前查询")
+                        time.sleep(wait)
+                        retried_wait = True
+                        active_queries.insert(0, query)
+                        continue
                     if response.get("partial") and response.get("success") and not response.get("code"):
                         active_queries.append(query)
                     if response.get("code") or not response.get("success"):
@@ -1898,7 +1919,7 @@ class Quark:
         def history_videos_match(videos):
             title = task["taskname"]
             _, seasons, _ = _resource_title_parts(title)
-            configured = {int(n) for n in re.findall(r"(?i)(?<![a-z])s(\d{1,2})e(?=\{)", task.get("replace", ""))}
+            configured = _resource_rename_seasons(task)
             if configured:
                 if len(configured) != 1 or (seasons and seasons != configured):
                     return False

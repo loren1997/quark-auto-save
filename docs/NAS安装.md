@@ -2,7 +2,9 @@
 
 本版在原项目基础上维护，保留上游许可证和插件。默认工作方式是：NAS 上运行订阅服务，定时将夸克分享转存到自己的夸克网盘。需要 NAS 本地文件时，可启用已有 Aria2 插件。
 
-**V3.13.15（2026-12-03）** 修复《诛仙》任务可能选错视频目录的问题。找不到合适的新分享时保留原任务，原链接的目录若明确属于其他作品，本轮跳过转存。升级命令见[更新、备份与回退](#6-更新备份与回退)。
+**V3.13.16（2026-12-03）** 修复归档直链和「获取资源」回复给出同一地址时，正确资源帖被提前去重的问题。主程序和 Telegram Web 需要一同更新。[更新、备份与回退](#6-更新备份与回退)
+
+任务名称或命名规则指定季度时，按片名搜索，并优先处理标题明确匹配该季度的资源按钮。运行日志分别显示含链接的回复数、与资源帖成功关联的回复数以及已记录的重复链接数。候选仍需通过夸克目录校验才会换源。
 
 V3.13.13 修复默认搜索入口和网站索引发现。请更新 `pansou`、`quark-auto-save`、`telegram-web` 三个服务。旧工厂公共地址 `https://so.252035.xyz`（未配置认证时）会迁移到本地 `http://pansou:8888`；自定义地址和认证设置保留，不向备用源转发主源令牌。
 
@@ -51,7 +53,7 @@ V3.11 支持 Telegram 账号和频道文件夹，热门周历先显示快照再�
 
 ### 与原作者版本并行安装（推荐）
 
-使用 [维护版 V3.13.15 发布包](https://github.com/loren1997/quark-auto-save/releases/tag/maintenance-v3.13.15) 中的 `quark-auto-save-nas-docker-v3.13.15.zip`。将其中三个文件放到独立目录，例如 `/root/quark-save-gpt`；复制 `.env.example` 为 `.env` 并设置管理密码，然后运行：
+使用 [维护版 V3.13.16 发布包](https://github.com/loren1997/quark-auto-save/releases/tag/maintenance-v3.13.16) 中的 `quark-auto-save-nas-docker-v3.13.16.zip`。将其中三个文件放到独立目录，例如 `/root/quark-save-gpt`；复制 `.env.example` 为 `.env` 并设置管理密码，然后运行：
 
 
 ```sh
@@ -225,16 +227,16 @@ V3.3 会迁移工厂默认设置：热门任务原 `/追更/片名` 改为 `/car
 
 ### 已安装并行发布包（`/root/quark-save-gpt`）
 
-以下命令将旧维护版更新到 **V3.13.15（2026-12-03）**。先检查 Compose 配置并拉取镜像，然后停止维护版、备份并重新启动。原有的 `.env`、Cookie、订阅、端口及 Telegram 浏览器会话卷均保留。
+以下命令将旧维护版更新到 **V3.13.16（2026-12-03）**。先检查 Compose 配置并拉取镜像，然后停止维护版、备份并重新启动。原有的 `.env`、Cookie、订阅、端口及 Telegram 浏览器会话卷均保留。
 
 ```sh
 (
 set -e
 cd /root/quark-save-gpt
-curl -fL --retry 2 https://github.com/loren1997/quark-auto-save/releases/download/maintenance-v3.13.15/compose.yaml -o compose.yaml.next
+curl -fL --retry 2 https://github.com/loren1997/quark-auto-save/releases/download/maintenance-v3.13.16/compose.yaml -o compose.yaml.next
 docker compose -p qas-maintained -f compose.yaml.next config --quiet
 docker compose -p qas-maintained -f compose.yaml.next pull
-backup="backup-v3.13.15-$(date +%Y%m%d-%H%M%S)"
+backup="backup-v3.13.16-$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$backup"
 docker compose -p qas-maintained stop quark-auto-save
 cp -a compose.yaml .env config "$backup/"

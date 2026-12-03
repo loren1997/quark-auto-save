@@ -104,7 +104,8 @@ class TelegramArchiveSearchIntegrationTests(unittest.TestCase):
 
     def test_resource_button_failure_is_logged_without_losing_candidates(self):
         self.browser.search.return_value.update(bot={"requests": 1, "links": 1, "pending": 0, "failed": 1,
-                                                    "reply_messages": 3, "reply_rich": 2, "reply_links": 1},
+                                                    "reply_messages": 3, "reply_rich": 2, "reply_links": 1,
+                                                    "reply_matched": 1, "reply_duplicates": 2},
             progress={"phase": "search", "global_pages": 1, "global_dialogs": 4, "direct_links": 6},
             data={"archived_count": 28})
         with patch("resource_search.print") as log:
@@ -116,6 +117,7 @@ class TelegramArchiveSearchIntegrationTests(unittest.TestCase):
         self.assertIn("范围为全部 28 个归档对话", text)
         self.assertIn("命中 4 个对话，新增 6 条直链", text)
         self.assertIn("本批读取 3 条新消息，其中富文本 2 条、含夸克链接 1 条", text)
+        self.assertIn("与资源帖关联 1 条，已记录的重复链接 2 条", text)
         self.assertEqual(search_error_reason(result["errors"][0]["message"]), result["errors"][0]["message"])
 
     def test_partial_archive_flood_reports_wait_without_saying_channel_is_missing(self):

@@ -164,6 +164,30 @@ class ManualRefreshTests(unittest.TestCase):
         self.assertEqual(candidate_timestamp({"datetime": "2026-11-22"}),
                          candidate_timestamp({"datetime": "2026-11-21T16:00:00Z"}))
 
+    def test_short_telegram_cooldown_resumes_once_with_task_season_and_no_refresh(self):
+        cooldown = {"success": False, "code": "FLOOD_WAIT", "retry_after": 2,
+                    "errors": [{"source": "Telegram归档", "message": "Telegram 查询限流，剩余 2 秒后自动重试"}]}
+        _, _, archive = self.search_setup([], archive=[
+            cooldown, {"success": True, "data": [self.row("foundafterwait", "2026-12-01")]}])
+        with patch.object(qas.time, "sleep") as sleep, patch.object(self.account, "get_stoken", return_value=self.token):
+            result = self.account.find_valid_resource(self.task, {"source": {"telegram_web": {"enable": True}}}, latest=True)
+        self.assertEqual(result["candidate"]["pwd_id"], "foundafterwait")
+        sleep.assert_called_once_with(2)
+        first, resumed = archive.call_args_list
+        self.assertEqual(first.args, resumed.args)
+        self.assertTrue(first.kwargs["refresh"])
+        self.assertNotIn("refresh", resumed.kwargs)
+        self.assertEqual(resumed.kwargs["target_season"], 4)
+
+    def test_long_telegram_cooldown_immediately_uses_other_sources(self):
+        _, _, archive = self.search_setup([self.row("fromindex123", "2026-12-01")], archive=[
+            {"success": False, "code": "FLOOD_WAIT", "retry_after": 110}])
+        with patch.object(qas.time, "sleep") as sleep, patch.object(self.account, "get_stoken", return_value=self.token):
+            result = self.account.find_valid_resource(self.task, {"source": {"telegram_web": {"enable": True}}}, latest=True)
+        self.assertEqual(result["candidate"]["pwd_id"], "fromindex123")
+        sleep.assert_not_called()
+        archive.assert_called_once()
+
     def test_irrelevant_bulk_links_do_not_hide_a_newer_later_batch(self):
         junk = [{**self.row(f"other{i:08d}", "2026-11-20"), "taskname": "其他短剧"} for i in range(80)]
         _, _, archive = self.search_setup([], archive=[

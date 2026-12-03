@@ -110,6 +110,7 @@ class TelegramWebClientTests(unittest.TestCase):
         ], partial=True, progress={"phase": "search", "current": 10, "total": 15, "cursor": "private-cursor",
                                    "global_pages": 1, "global_dialogs": 4, "direct_links": 6},
             bot={"requests": 1, "links": 1, "pending": 0, "failed": 0, "payload": "private-start",
+                 "reply_matched": 1, "reply_duplicates": "private-url",
                  "button_rejections": {"other_target": 5, "invalid_url": "private-url", "private-button": 1}}))
         returned = self.client.search("作品", limit=20, deadline=time.monotonic() + 10, refresh=True)
         self.assertEqual(returned["results"][0]["taskname"], "作品 第二集")
@@ -120,7 +121,8 @@ class TelegramWebClientTests(unittest.TestCase):
         self.assertEqual(returned["progress"], {"phase": "search", "current": 10, "total": 15,
                                               "global_pages": 1, "global_dialogs": 4, "direct_links": 6})
         self.assertEqual(returned["bot"], {"requests": 1, "links": 1, "pending": 0, "failed": 0, "channel_posts": 0, "buttons": 0, "channel_archived": 0, "details_read": 0, "details_failed": 0, "button_count": 0,
-                                         "button_rejections": {"other_target": 5}, "reply_messages": 0, "reply_rich": 0, "reply_links": 0})
+                                         "button_rejections": {"other_target": 5}, "reply_messages": 0, "reply_rich": 0,
+                                         "reply_links": 0, "reply_matched": 1, "reply_duplicates": 0})
         self.assertNotIn("private-", json.dumps(returned))
         call = self.http.request.call_args
         self.assertEqual(call.args[1], "http://telegram-web:8765/search")

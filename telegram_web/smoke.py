@@ -103,9 +103,9 @@ def check_resource_button(page):
       const directChannel={_: 'channel',id:8,access_hash:'direct-fixture',username:'OtherArchive',title:'其他归档频道'};
       const bot={_: 'user',id:42,access_hash:'fixture-bot',username:'Oscar4KBot',pFlags:{bot:true}};
       const botPeer={_: 'peerUser',user_id:42};
-      const post={_: 'message',id:12,peer_id:peer,date:1,message:'一念永恒 第4季',reply_markup:{rows:[{buttons:[
+      const post={_: 'message',id:12,peer_id:peer,date:2,message:'[📺 剧集] 诛仙 第4季 (2026) 更新中',reply_markup:{rows:[{buttons:[
         {_: 'keyboardInlineButton',text:'📥 获取資源',type:{_: 'inlineButtonTypeUrl',
-          url:'https://telegram.me/Oscar4KBot/?start=get59171&utm_source=channel#resource'}}]}]}};
+          url:'https://telegram.me/Oscar4KBot/?start=get60757&utm_source=channel#resource'}}]}]}};
       window.calls=[];window.replyReady=false;
       window.rootScope={myId:777,managers:{apiManager:{invokeApi:async(method,params)=>{
         window.calls.push(method);
@@ -113,7 +113,8 @@ def check_resource_button(page):
         if(method==='messages.getDialogs')return {_: 'messages.dialogs',dialogs:[{_: 'dialog',folder_id:1,peer},
           {_: 'dialog',folder_id:1,peer:directPeer}],messages:[],chats:[channel,directChannel]};
         if(method==='messages.searchGlobal')return {_: 'messages.messages',messages:[{
-          _: 'message',id:14,peer_id:directPeer,date:1,message:'一念永恒 https://pan.quark.cn/s/direct123456'}],chats:[directChannel]};
+          _: 'message',id:14,peer_id:directPeer,date:1,message:'诛仙 https://pan.quark.cn/s/direct123456'}, {
+          _: 'message',id:13,peer_id:directPeer,date:1,message:'无上神帝 (2020) · 推荐诛仙 https://pan.quark.cn/s/fixture123456'}],chats:[directChannel]};
         if(method==='messages.search'){const preview={...post};delete preview.reply_markup;
           return {_: 'messages.channelMessages',messages:[preview],chats:[channel]};}
         if(method==='channels.getMessages'){
@@ -121,35 +122,37 @@ def check_resource_button(page):
           return {messages:[post],chats:[channel]};}
         if(method==='contacts.resolveUsername')return {peer:botPeer,users:[bot]};
         if(method==='messages.startBot'){
-          if(params.start_param!=='get59171'||params.bot.user_id!==42)throw Error('Wrong bot request');
-          return {updates:[{message:{_: 'message',id:101,peer_id:botPeer,pFlags:{out:true},message:'/start get59171'}}]};
+          if(params.start_param!=='get60757'||params.bot.user_id!==42)throw Error('Wrong bot request');
+          return {updates:[{message:{_: 'message',id:101,peer_id:botPeer,pFlags:{out:true},message:'/start get60757'}}]};
         }
         if(method==='messages.getHistory')return {messages:params.limit===1?[]:[window.replyReady?{
           _: 'message',id:102,peer_id:botPeer,from_id:botPeer,message:'',rich_message:{_: 'richMessage',blocks:[
-            {_: 'pageBlockHeading1',text:{_: 'textPlain',text:'一念永恒 第4季 ID 59171'}},
+            {_: 'pageBlockHeading1',text:{_: 'textPlain',text:'📺 [2026-11-29] 诛仙 第4季 · ID 60757'}},
             {_: 'pageBlockPreformatted',text:{_: 'textPlain',text:'https://pan.quark.cn/s/fixture123456'}}]}
         }:{_: 'message',id:102,peer_id:botPeer,from_id:botPeer,message:'正在获取'}]};
         throw Error('Unexpected API call');
       }}}};
     }""")
     bridge = Path(__file__).with_name("archive_bridge.js").read_text(encoding="utf-8")
-    result = page.evaluate(bridge, {"query": "一念永恒", "limit": 6, "timeout": 5})
-    assert result["success"] and len(result["results"]) == 1, result
+    options = {"query": "诛仙", "target_season": 4, "limit": 6, "timeout": 5}
+    result = page.evaluate(bridge, options)
+    assert result["success"], result
     assert result["bot"]["requests"] == 1 and result["bot"]["pending"] == 1, result
-    assert result["results"][0]["url"] == "https://pan.quark.cn/s/direct123456", result
+    assert any(row["url"] == "https://pan.quark.cn/s/direct123456" for row in result["results"]), result
     assert result["progress"]["global_dialogs"] == 1, result
     assert result["bot"]["channel_posts"] == 1 and result["bot"]["channel_archived"] == 1, result
     assert result["bot"]["details_read"] == 1 and result["bot"]["button_count"] >= 1, result
     page.evaluate("window.replyReady=true")
-    result = page.evaluate(bridge, {"query": "一念永恒", "limit": 6, "timeout": 5})
+    result = page.evaluate(bridge, options)
     assert result["success"] and len(result["results"]) == 1, result
     assert result["bot"]["requests"] == 0 and result["bot"]["links"] == 1 and result["bot"]["reply_rich"] == 1, result
     assert result["results"][0]["url"] == "https://pan.quark.cn/s/fixture123456", result
     assert result["results"][0]["source_url"] == "https://t.me/Oscar_4Kmovies/12", result
-    assert result["results"][0]["datetime"] == 1, result
+    assert "诛仙" in result["results"][0]["title"] and "无上神帝" not in result["results"][0]["title"], result
+    assert result["results"][0]["datetime"] == 2 and result["bot"]["reply_matched"] == 1, result
     assert page.evaluate("calls.filter(m=>m==='messages.startBot').length") == 1
     print("Archived Oscar resource button and reply extraction: passed (offline fixture)", flush=True)
-    result = page.evaluate(bridge, {"query": "一念永恒", "limit": 6, "timeout": 5, "refresh": True})
+    result = page.evaluate(bridge, {**options, "refresh": True})
     assert {item["url"] for item in result["results"]} == {
         "https://pan.quark.cn/s/direct123456", "https://pan.quark.cn/s/fixture123456"}, result
     assert page.evaluate("calls.filter(m=>m==='messages.searchGlobal').length") == 2

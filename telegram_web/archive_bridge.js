@@ -1,5 +1,5 @@
 // Executed only in the already authenticated official WebK page. No credentials leave it.
-async ({query, limit, timeout, refresh = false}) => {
+async ({query, limit, timeout, refresh = false, target_season = null}) => {
   if (location.origin !== 'https://web.telegram.org' || location.pathname !== '/k/') {
     return {success: false, code: 'BRIDGE_UNAVAILABLE'};
   }
@@ -19,9 +19,9 @@ async ({query, limit, timeout, refresh = false}) => {
     state.botJobs = new Map();
   }
   // Re-read posts skipped by the old button parser, retaining already-started bot requests.
-  if (state.buttonSchema !== 5) {
+  if (state.buttonSchema !== 6) {
     state.searches = new Map();
-    state.buttonSchema = 5;
+    state.buttonSchema = 6;
     for (const job of state.botJobs?.values() || []) {
       if (job.started) { delete job.replies; job.failed = false; job.polls = 0; job.waitUntil = Date.now() + 45000; }
     }
@@ -31,17 +31,17 @@ async ({query, limit, timeout, refresh = false}) => {
     if (job.created < Date.now() - 15 * 60 * 1000) botJobs.delete(payload);
   }
   const searches = state.searches;
-  // Restart manual searches at newest posts, retaining bot jobs to avoid duplicate requests.
-  if (refresh === true) searches.delete(query);
+  const searchKey = target_season === null ? query : JSON.stringify([query, target_season]);
   for (const [name, cached] of searches) {
     // Unfinished pages must survive daily/weekly runs; the cache still holds at most 20 queries.
     if (cached.used < Date.now() - 14 * 24 * 60 * 60 * 1000 || cached.done) searches.delete(name);
   }
-  let search = searches.get(query);
+  let search = searches.get(searchKey);
   if (search) {
-    searches.delete(query);
-    searches.set(query, search);
+    searches.delete(searchKey);
+    searches.set(searchKey, search);
     search.used = Date.now();
+    if (refresh) search.refreshRequested = true;
   }
   const empty = () => ({_: 'inputPeerEmpty'});
   const results = [];
@@ -53,7 +53,7 @@ async ({query, limit, timeout, refresh = false}) => {
   const globalDialogs = new Set(), richCache = new WeakMap();
   const bot = {requests: 0, links: 0, pending: 0, failed: 0, channel_posts: 0, buttons: 0, channel_archived: 0,
     details_read: 0, details_failed: 0, button_count: 0, button_rejections: {},
-    reply_messages: 0, reply_rich: 0, reply_links: 0};
+    reply_messages: 0, reply_rich: 0, reply_links: 0, reply_matched: 0, reply_duplicates: 0};
   const isOscarChannel = entity => entity.input._ === 'inputPeerChannel' && (
     [entity.username, ...(entity.usernames || [])].some(name => name?.toLowerCase() === 'oscar_4kmovies')
     || /奥斯卡.*(?:4k|蓝光).*(?:影视|磁力)/i.test(String(entity.title || '').normalize('NFKC')));
@@ -142,7 +142,9 @@ async ({query, limit, timeout, refresh = false}) => {
       if (!node || typeof node !== 'object') return '';
       if (node._ === 'textUrl' && typeof node.url === 'string') {
         result.links.push(node.url);
-        return visit(node.text, depth + 1) + ' ' + node.url;
+        const label = visit(node.text, depth + 1);
+        // Keep share URLs beside their labels for multi-work lists. Other hyperlinks present only their label.
+        return /^https?:\/\/pan\.quark\.cn\/s\//i.test(node.url) ? label + ' ' + node.url + ' ' : label;
       }
       if (node._ === 'pageButton') result.buttons.push(node);
       if (node._ === 'textConcat' && Array.isArray(node.texts)) {
@@ -157,12 +159,18 @@ async ({query, limit, timeout, refresh = false}) => {
   }
   const messageText = message => [String(message.message || ''), richContent(message).text].filter(Boolean).join('\n');
   // Oscar search also matches the synopsis, hashtags and recommendations underneath a different work.
-  const headingOf = text => (text.split(/\r?\n/).find(s => s.trim()) || '').normalize('NFKC')
-    .replace(/[\u200b-\u200f\ufeff]/g, '').trim().replace(/^[^\p{L}\p{N}\[【《]+/u, '')
-    .replace(/^(?:[\[【]\s*(?:[^\p{L}\p{N}]*\s*(?:动漫|动画|剧集|电影|电视剧|国漫|番剧)|\d{4}-\d\d-\d\d)\s*[\]】]\s*)+/u, '')
-    .replace(/^(?:资源名称|名称|片名|标题)\s*[:：]\s*/u, '').replace(/^[《【#]+/u, '').toLowerCase();
+  function headingOf(text) {
+    for (const line of text.split(/\r?\n/)) {
+      const heading = line.normalize('NFKC').replace(/[\u200b-\u200f\ufeff]/g, '').trim()
+        .replace(/^[^\p{L}\p{N}\[【《]+/u, '')
+        .replace(/^(?:[\[【]\s*(?:[^\p{L}\p{N}]*\s*(?:动漫|动画|剧集|电影|电视剧|国漫|番剧)|\d{4}-\d\d-\d\d)\s*[\]】]\s*)+/u, '')
+        .replace(/^(?:资源名称|名称|片名|标题)\s*[:：]\s*/u, '').replace(/^[《【#]+/u, '').trim();
+      if (heading) return heading;
+    }
+    return '';
+  }
   const needle = query.normalize('NFKC').trim().toLowerCase().replace(/\s+(?:第?\d+集|\d{2,3})$/u, '');
-  const matchesHeading = heading => needle && heading.startsWith(needle) &&
+  const matchesHeading = heading => needle && heading.toLowerCase().startsWith(needle) &&
     /^(?:$|[\s\p{P}\p{S}]|第[\d零一二三四五六七八九十]+[季部集]|全集|更新至|全\d+集|\d+(?:\s*[(（]|$))/u.test(heading.slice(needle.length));
   function headingSeason(heading) {
     const marker = heading.match(/第\s*([\d一二三四五六七八九十]+)\s*[季部]|\b(?:season\s*|s)(\d{1,2})\b/i);
@@ -197,8 +205,8 @@ async ({query, limit, timeout, refresh = false}) => {
       return parsed.toString();
     });
   }
-  function addShares(message, post, entity, priority = false) {
-    const text = messageText(post), urls = shares(message);
+  function addShares(message, post, entity, priority = false, replyTitle = '') {
+    const text = messageText(post), urls = [...new Set(shares(message))];
     // A multi-work index must associate each link with its own introduction before truncation.
     const contexts = new Map();
     const locationKey = raw => { const url = new URL(raw); return url.pathname + url.hash; };
@@ -224,19 +232,28 @@ async ({query, limit, timeout, refresh = false}) => {
       }
     }
     for (const url of urls) {
-      if (search.urls.has(url)) continue;
       const intro = multiple ? contexts.get(locationKey(url)) || '' : text;
       if (multiple && !matchesHeading(headingOf(intro))) continue;
-      search.urls.add(url);
-      const title = intro.split('\n').map(s => s.trim()).find(s => s && !/^https?:\/\//.test(s)) || entity.title || '';
-      const candidate = {title: title.slice(0,240), url, content: intro.slice(0,1600), source_type: 'telegram_web',
+      const title = replyTitle || intro.split('\n').map(s => s.trim()).find(s => s && !/^https?:\/\//.test(s)) || entity.title || '';
+      const content = priority && /https?:\/\/pan\.quark\.cn\/s\//i.test(intro) ? headingOf(text).split(/https?:\/\//i)[0] : intro;
+      const candidate = {title: title.slice(0,240), url, content: content.slice(0,1600), source_type: 'telegram_web',
         datetime: Number.isInteger(post.date) && post.date > 0 ? post.date : 0};
+      // Another post can give the same URL its first correct title, season or publication date.
+      const evidence = JSON.stringify([key(post.peer_id), post.id, url, candidate.title, multiple, content !== intro]);
+      if (search.urls.has(evidence)) {
+        if (priority) bot.reply_duplicates++;
+        continue;
+      }
+      search.urls.add(evidence);
       if (entity.publicMessages && /^[a-zA-Z][a-zA-Z0-9_]{4,31}$/.test(entity.username || '') && Number.isInteger(post.id) && post.id > 0) {
         candidate.source_url = `https://t.me/${entity.username}/${post.id}`;
       }
       const item = {peerKey: key(post.peer_id), candidate, priority};
-      if (priority) { search.pending.unshift(item); bot.links++; }
-      else { search.pending.push(item); directLinks++; }
+      if (priority) {
+        search.pending.unshift(item); bot.links++;
+        search.botResults.set(evidence, {...item, payload: activeJob.payload});
+        if (search.botResults.size > 100) search.botResults.delete(search.botResults.keys().next().value);
+      } else { search.pending.push(item); directLinks++; }
     }
   }
   function resourcePayload(button) {
@@ -277,8 +294,12 @@ async ({query, limit, timeout, refresh = false}) => {
     activeJob = job;
     try {
       const postSeason = headingSeason(headingOf(messageText(item.post)));
+      const replyHeading = m => {
+        const rich = headingOf(richContent(m).text);
+        return matchesHeading(rich) || /\bID\s*[:：#]?\s*\d+\b/i.test(rich) ? rich : headingOf(messageText(m));
+      };
       const matchesReply = m => {
-        const heading = headingOf(messageText(m)), season = headingSeason(heading);
+        const heading = replyHeading(m), season = headingSeason(heading);
         const id = heading.match(/\bID\s*[:：#]?\s*(\d+)\b/i)?.[1];
         const replyTo = m.reply_to?.reply_to_msg_id;
         if ((id && id !== job.payload.slice(3)) || (replyTo && job.requestId && replyTo !== job.requestId)
@@ -328,11 +349,17 @@ async ({query, limit, timeout, refresh = false}) => {
         const linked = fresh.filter(m => shares(m).length);
         bot.reply_links += linked.length;
         const replies = linked.filter(matchesReply);
+        bot.reply_matched += replies.length;
         if (replies.length) job.replies = replies;
         if (!job.replies && (++job.polls >= 15 || Date.now() >= job.waitUntil)) job.failed = true;
       }
       if (job.replies) {
-        for (const reply of job.replies.filter(matchesReply)) addShares(reply, item.post, entity, true);
+        for (const reply of job.replies.filter(matchesReply)) {
+          const heading = replyHeading(reply);
+          const title = matchesHeading(heading) && (postSeason === null || headingSeason(heading) !== null)
+            ? heading.split(/https?:\/\//i, 1)[0].replace(/[\s·|•—-]*\bID\s*[:：#]?\s*\d+\s*$/i, '').trim() : '';
+          addShares(reply, item.post, entity, true, title);
+        }
         search.botPending.shift();
       } else if (job.failed) { bot.failed++; search.botPending.shift(); }
     } catch (error) {
@@ -373,13 +400,17 @@ async ({query, limit, timeout, refresh = false}) => {
       const entity = archive.peers.get(key(message.peer_id));
       if (!entity || message._ !== 'message') continue;
       addShares(message, message, entity);
-      bot.button_count += buttons(message).length;
-      if (!matchesHeading(headingOf(messageText(message)))) continue;
-      for (const button of buttons(message)) {
-        const payload = resourcePayload(button);
+      const actions = buttons(message);
+      bot.button_count += actions.length;
+      const heading = headingOf(messageText(message)), season = headingSeason(heading);
+      if (!matchesHeading(heading) || target_season !== null && season !== null && season !== target_season) continue;
+      const resources = actions.map(button => ({button, payload: resourcePayload(button)})).filter(item => item.payload);
+      const primary = resources.find(({button}) => /^[\s\p{P}\p{S}]*(?:点击)?获取资源/u.test(button.text?.text || button.text)) || resources[0];
+      for (const {payload} of resources) {
         if (payload && !search.botSeen.has(payload)) {
           search.botSeen.add(payload); bot.buttons++;
-          search.botPending.push({payload, post: {id: message.id, peer_id: message.peer_id, date: message.date,
+          search.botPending.push({payload, season, primary: payload === primary.payload,
+            post: {id: message.id, peer_id: message.peer_id, date: message.date,
             message: messageText(message)}, peerKey: key(message.peer_id)});
         }
       }
@@ -420,11 +451,15 @@ async ({query, limit, timeout, refresh = false}) => {
       archive.cursor = cursor; archive.date = message.date; archive.id = last.top_message; archive.peer = entity.input;
     }
     phase = 'search';
-    if (!search) {
-      while (searches.size >= 20) searches.delete(searches.keys().next().value);
+    if (!search || search.refreshRequested) {
+      if (!search && searches.size >= 20) searches.delete(searches.keys().next().value);
+      // Reread new posts on refresh, carrying unfinished buttons and links they already resolved.
+      const botResults = search?.botResults || new Map();
+      const botPending = search?.botPending || [];
       search = {query, id: 0, peer: empty(), rate: 0, cursor: '', seen: 0, total: 0,
-        done: false, exhausted: false, pending: [], urls: new Set(), botPending: [], botSeen: new Set(), used: Date.now()};
-      searches.set(query, search);
+        done: false, exhausted: false, pending: [...botResults.values()], urls: new Set(botResults.keys()),
+        botPending, botSeen: new Set([...botPending, ...botResults.values()].map(item => item.payload)), botResults, used: Date.now()};
+      searches.set(searchKey, search);
     }
     const channel = [...archive.peers.values()].find(isOscarChannel);
     bot.channel_archived = channel ? 1 : 0;
@@ -467,6 +502,13 @@ async ({query, limit, timeout, refresh = false}) => {
       if (!entity || !last.id || cursor === search.cursor) throw {type: 'PAGINATION_FAILED'};
       search.cursor = cursor; search.id = last.id; search.peer = entity.input; search.rate = nextRate;
     }
+    // Finish a started request first. Then try the main button on matching-season posts, newest first.
+    const botRank = item => {
+      const job = botJobs.get(item.payload);
+      if (job?.started && !job.replies && !job.failed) return 4;
+      return Number(target_season !== null && item.season === target_season) * 2 + Number(item.primary);
+    };
+    search.botPending.sort((a, b) => botRank(b) - botRank(a) || b.post.date - a.post.date);
     await resolveResourceButton();
     drain();
     if (!archive.peers.size) search.exhausted = true;

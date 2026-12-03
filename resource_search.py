@@ -124,7 +124,7 @@ def candidate_timestamp(candidate):
         return 0
 
 
-def search_telegram_resources(query, config, health_path=None, limit=20, deadline=None, refresh=False):
+def search_telegram_resources(query, config, health_path=None, limit=20, deadline=None, refresh=False, target_season=None):
     from app.sdk.telegram_web import TelegramWeb
 
     if str(((config.get("source") or {}).get("telegram_web") or {}).get("enable", False)).lower() != "true":
@@ -133,6 +133,7 @@ def search_telegram_resources(query, config, health_path=None, limit=20, deadlin
     print(f"Telegram归档：正在搜索 {query}", flush=True)
     try:
         result = TelegramWeb(health_path).search(query, limit=limit, deadline=deadline,
+                                               **({"target_season": target_season} if target_season is not None else {}),
                                                **({"refresh": True} if refresh else {}))
     except Exception:
         result = {"success": False, "data": {"reason": "Telegram 归档查询暂不可用"}}
@@ -158,7 +159,8 @@ def search_telegram_resources(query, config, health_path=None, limit=20, deadlin
               f"未取得可关联资源回复 {bot.get('failed', 0)} 项", flush=True)
         if bot.get("requests") or bot.get("pending") or bot.get("reply_messages"):
             print(f"Telegram机器人回复：本批读取 {bot.get('reply_messages', 0)} 条新消息，"
-                  f"其中富文本 {bot.get('reply_rich', 0)} 条、含夸克链接 {bot.get('reply_links', 0)} 条", flush=True)
+                  f"其中富文本 {bot.get('reply_rich', 0)} 条、含夸克链接 {bot.get('reply_links', 0)} 条，"
+                  f"与资源帖关联 {bot.get('reply_matched', 0)} 条，已记录的重复链接 {bot.get('reply_duplicates', 0)} 条", flush=True)
         rejected = bot.get("button_rejections") or {}
         reasons = [("not_url", "非链接按钮"), ("invalid_url", "链接格式不支持"), ("other_target", "其他目标"),
                    ("other_action", "非资源获取操作"), ("invalid_payload", "资源编号不支持")]
@@ -179,6 +181,7 @@ def search_telegram_resources(query, config, health_path=None, limit=20, deadlin
         print(f"Telegram归档：{reason}", flush=True)
     return {"success": bool(result.get("success") or candidates), "data": candidates, "errors": errors,
             "partial": bool(result.get("partial")), "code": result.get("code"),
+            "retry_after": data.get("retry_after") or 0,
             "message": "；".join(error["message"] for error in errors)}
 
 

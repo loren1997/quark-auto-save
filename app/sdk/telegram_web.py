@@ -116,7 +116,11 @@ def _safe_result(result, action):
         clean["partial"] = result.get("partial") is True
         bot = result.get("bot")
         if isinstance(bot, dict):
-            clean["bot"] = {key: _number(bot.get(key)) for key in ("requests", "links", "pending", "failed", "channel_posts", "buttons", "channel_archived", "details_read", "details_failed", "button_count", "reply_messages", "reply_rich", "reply_links")}
+            clean["bot"] = {key: _number(bot.get(key)) for key in (
+                "requests", "links", "pending", "failed", "channel_posts", "buttons", "channel_archived",
+                "details_read", "details_failed", "button_count", "reply_messages", "reply_rich", "reply_links",
+                "reply_matched", "reply_duplicates",
+            )}
             rejected = bot.get("button_rejections")
             if isinstance(rejected, dict):
                 clean["bot"]["button_rejections"] = {key: _number(rejected.get(key)) for key in
@@ -184,12 +188,14 @@ class TelegramWeb:
     def logout(self):
         return self._request("logout", {})
 
-    def search(self, query, limit=20, deadline=None, refresh=False):
+    def search(self, query, limit=20, deadline=None, refresh=False, target_season=None):
         if (not isinstance(query, str) or not query.strip() or len(query) > 512
-                or type(limit) is not int or not 1 <= limit <= 40):
+                or type(limit) is not int or not 1 <= limit <= 40
+                or target_season is not None and (type(target_season) is not int or not 0 <= target_season <= 99)):
             return {**_failure("搜索参数不正确", "WEB_INVALID_INPUT"), "results": []}
         budget = min(25, deadline - time.monotonic()) if deadline is not None else 25
         if budget <= 0:
             return {**_failure("本轮搜索时间已用完", "WEB_TIMEOUT"), "results": [], "partial": True}
         return self._request("search", {"query": query.strip(), "limit": limit, "timeout": budget,
+                                      **({"target_season": target_season} if target_season is not None else {}),
                                       **({"refresh": True} if refresh is True else {})}, timeout=budget + 2)

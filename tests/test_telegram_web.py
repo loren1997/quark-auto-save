@@ -206,8 +206,9 @@ class TelegramWebWorkerTests(unittest.TestCase):
 
     def test_manual_refresh_is_forwarded_to_browser_without_disabling_rate_limits(self):
         self.authorize()
-        self.worker.submit("search", {"query": "作品", "refresh": True})
+        self.worker.submit("search", {"query": "作品", "refresh": True, "target_season": 4})
         self.assertTrue(self.page.last_search["refresh"])
+        self.assertEqual(self.page.last_search["target_season"], 4)
         self.page.search_result = {"success": False, "code": "FLOOD_WAIT", "retry_after": 60}
         self.worker.submit("search", {"query": "作品", "refresh": True})
         calls = len(self.page.threads)
@@ -426,7 +427,7 @@ const oscar={_: 'user',id:42,access_hash:'BOT_PRIVATE_HASH',username:'Oscar4KBot
 const botPeer={_: 'peerUser',user_id:42};
 const post=message(peers[2],12,'作品 第4季');
 post.reply_markup={rows:[{buttons:[{_: 'keyboardButtonUrl',text:'📥 获取资源',url:'tg://resolve?domain=Oscar4KBot&start=get59171'}]}]};
-let posts=[post], starts=0, historyReads=0, botResolved=oscar, replyOverride, archived=true;
+let posts=[post], starts=0, historyReads=0, botResolved=oscar, replyOverride, archived=true, expectedPayload='get59171';
 const reply=(id,body,extra={})=>({...message(botPeer,id,body),from_id:botPeer,...extra});
 global.validateBotCall=(method,params)=>{
   if(method==='contacts.resolveUsername')assert.equal(params.username,'Oscar4KBot');
@@ -438,7 +439,7 @@ global.validateBotCall=(method,params)=>{
   }
   else {assert.equal(params.peer.user_id,42);assert.equal(params.peer.access_hash,'BOT_PRIVATE_HASH');}
   if(method==='messages.startBot'){
-    assert.equal(params.bot.user_id,42);assert.equal(params.start_param,'get59171');
+    assert.equal(params.bot.user_id,42);assert.equal(params.start_param,expectedPayload);
     assert.match(params.random_id,/^-?\d+$/);
   }
 };
@@ -448,7 +449,7 @@ global.response=async(method,params)=>{
   if(method==='messages.searchGlobal')return {_: 'messages.messages',messages:posts,users:[],chats:[channel]};
   if(method==='contacts.resolveUsername')return {peer:botPeer,users:[botResolved]};
   if(method==='messages.startBot'){
-    starts++;return {updates:[{_: 'updateNewMessage',message:reply(101,'/start get59171',{pFlags:{out:true}})}]};
+    starts++;return {updates:[{_: 'updateNewMessage',message:reply(101,'/start '+params.start_param,{pFlags:{out:true}})}]};
   }
   if(method==='messages.getHistory'){
     historyReads++;
@@ -516,7 +517,7 @@ global.response=async(method,params)=>method==='messages.search'
 const result=await run('作品',1);
 assert.equal(starts,0);assert.equal(result.results[0].url,'https://pan.quark.cn/s/NEW000111111');
 assert.equal(result.bot.channel_posts,1);assert.equal(result.bot.buttons,1);
-assert.equal(window.__qasArchiveReadState.buttonSchema,5);
+assert.equal(window.__qasArchiveReadState.buttonSchema,6);
 assert.equal(window.__qasArchiveReadState.searches.get('作品').id,0);
 assert.equal(calls.filter(c=>c.method==='messages.searchGlobal').length,1);
 """)
@@ -814,6 +815,36 @@ assert.equal(starts,1);assert.equal(result.bot.buttons,1);
 assert.deepEqual(result.results.map(item=>item.url),['https://pan.quark.cn/s/RIGHT0111111']);
 """)
 
+    def test_matching_rich_resource_reply_survives_same_url_in_earlier_unrelated_hit(self):
+        self.run_bot_bridge(r"""
+const url='https://pan.quark.cn/s/44dc39a37aa8', plain=text=>({_: 'textPlain',text});
+expectedPayload='get60757';
+post.message='[📺 剧集] 诛仙 第4季 (2026) 更新中';
+post.date=1795910400;
+post.reply_markup.rows[0].buttons[0].url='tg://resolve?domain=Oscar4KBot&start=get60757';
+posts.push({...message(peers[1],48,'无上神帝 (2020)\n推荐：诛仙\n'+url),date:1795824000});
+const card=(id,work,resource)=>reply(id,'Rich message',{rich_message:{_: 'richMessage',blocks:[
+ {_: 'pageBlockPhoto',caption:{_: 'pageCaption',text:{_: 'textEmpty'}}},
+ {_: 'pageBlockParagraph',text:{_: 'textConcat',texts:[plain('📺 '),
+  {_: 'textUrl',text:plain('[2026-11-29]'),url:'https://t.me/publicchannel/12'},
+  {_: 'textBold',text:plain(' '+work+' 第4季')},plain(' · ID '+resource)]}},
+ {_: 'pageBlockParagraph',text:plain('资源链接 · 4个')},
+ {_: 'pageBlockPreformatted',text:plain(url)},
+ {_: 'pageBlockButtonRow',buttons:[{_: 'pageButton',type:{_: 'inlineButtonTypeCopy',copy_text:url}}]}
+]},reply_to:{reply_to_msg_id:101}});
+replyOverride=()=>[];
+const first=await run('诛仙');
+assert.equal(first.results.length,1);assert.equal(first.results[0].url,url);
+assert.equal(first.results[0].title,'无上神帝 (2020)');assert.equal(first.partial,true);
+replyOverride=()=>[card(102,'无上神帝','60757'),card(103,'诛仙','60758'),card(104,'诛仙','60757'),card(105,'诛仙','60757')];
+const second=await run('诛仙');assert.equal(starts,1);assert.equal(second.results.length,1);
+assert.equal(second.bot.reply_links,4);assert.equal(second.bot.reply_matched,2);
+assert.equal(second.bot.links,1);assert.equal(second.bot.reply_duplicates,1);
+const hit=second.results[0];assert.equal(hit.url,url);assert.equal(hit.title,'诛仙 第4季');
+assert.equal(hit.source_url,'https://t.me/publicchannel/12');assert.equal(hit.datetime,post.date);
+assert.ok(hit.content.includes('诛仙 第4季'));assert.equal(second.partial,false);
+""")
+
     def test_unsupported_or_unarchived_resource_buttons_never_start_a_bot(self):
         self.run_bot_bridge(r"""
 const urls=[
@@ -1085,6 +1116,36 @@ const result=await bridge({query:'作品',limit:1,timeout:2,refresh:true});
 assert.equal(searches,2);assert.equal(result.results[0].url,'https://pan.quark.cn/s/newest333333');
 assert.equal(result.results[0].datetime,1795305600);
 assert.equal(window.__qasArchiveReadState.botJobs.get('get59171').started,true);
+""")
+
+    def test_refresh_checks_new_posts_and_resumes_unread_matching_season_buttons(self):
+        self.run_bot_bridge(r"""
+const makePost=(date,season,buttons)=>({...post,id:date,date,message:'作品'+season,
+ reply_markup:{rows:[{buttons:buttons.map(([label,n])=>({_: 'keyboardButtonUrl',text:label,
+ url:'https://t.me/Oscar4KBot?start=get'+n}))}]}});
+posts=[makePost(50,' 第三季',[['获取资源',51]]),makePost(45,'',[['获取资源',45]]),
+ makePost(40,' 第四季',[['相关推荐',39],['📥 获取资源',40]])];
+const get=refresh=>bridge({query:'作品',target_season:4,refresh,limit:40,timeout:2});
+replyOverride=()=>[reply(102,'作品 ID '+expectedPayload.slice(3)+'\nhttps://pan.quark.cn/s/hit000000'+expectedPayload.slice(3))];
+expectedPayload='get40';
+const first=await get(true);assert.equal(first.results[0].url,'https://pan.quark.cn/s/hit00000040');
+assert.equal(first.bot.pending,2);
+window.__qasArchiveReadState.botJobs.clear(); // A subsequent run can be days later.
+posts=[makePost(70,' 第4季',[['获取资源',70]])];
+expectedPayload='get70';
+const second=await get(true);
+assert.deepEqual(new Set(second.results.map(r=>r.url)),new Set(['https://pan.quark.cn/s/hit00000040','https://pan.quark.cn/s/hit00000070']));
+assert.equal(second.bot.pending,2);
+posts=[makePost(80,' 第4季',[['获取资源',80]])];
+window.__qasArchiveReadState.botJobs.set('get80',{created:Date.now(),failed:true});
+assert.equal((await get(true)).bot.failed,1);
+window.__qasArchiveReadState.botJobs.get('get80').created-=16*60*1000;
+expectedPayload='get80';assert.ok((await get(true)).results.some(r=>r.url.endsWith('hit00000080')));
+posts=[];expectedPayload='get39';
+const third=await get(true);assert.equal(third.bot.pending,1);
+expectedPayload='get45';const last=await get(false);
+assert.equal(last.results[0].url,'https://pan.quark.cn/s/hit00000045');
+assert.equal(starts,5);
 """)
 
     def test_account_switch_during_call_drops_payload(self):

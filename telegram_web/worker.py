@@ -8,6 +8,7 @@ import base64
 from concurrent.futures import Future, TimeoutError as FutureTimeout
 import importlib.util
 import json
+import math
 import os
 import queue
 import re
@@ -183,7 +184,7 @@ class TelegramWebWorker:
         reason = code or self._reason
         data = {"available": self._available, "authorized": self._state == "authorized",
                 "state": self._state, "reason": REASONS.get(reason, REASONS["ERROR"]),
-                "retry_after": max(0, int(self._cooldown - self._clock())),
+                "retry_after": max(0, math.ceil(self._cooldown - self._clock())),
                 "scope": "archived", "archived_count": self._archived_count}
         result = {"success": success, "data": data}
         if code:
@@ -384,6 +385,9 @@ class TelegramWebWorker:
     def _search(self, payload):
         began = self._clock()
         query = payload.get("query")
+        target_season = payload.get("target_season")
+        if target_season is not None and (type(target_season) is not int or not 0 <= target_season <= 99):
+            return self._result(False, "INVALID_INPUT", results=[])
         if not isinstance(query, str) or not query.strip() or len(query) > 300:
             return self._result(False, "INVALID_INPUT", results=[])
         try:
@@ -424,6 +428,7 @@ class TelegramWebWorker:
             return self._result(False, "TIMEOUT", results=[])
         self._next_search = self._clock() + 3
         result = self._page.evaluate(self._bridge, {"query": query.strip(), "limit": limit, "timeout": remaining,
+                                                  **({"target_season": target_season} if target_season is not None else {}),
                                                   **({"refresh": True} if payload.get("refresh") is True else {})})
         if not isinstance(result, dict):
             return self._result(False, "BRIDGE_UNAVAILABLE", results=[])

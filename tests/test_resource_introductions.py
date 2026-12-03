@@ -29,6 +29,12 @@ class ResourceIntroductionTests(unittest.TestCase):
         self.assertTrue(self.matches(taskname="无标题合集", content=body, shareurl=right))
         self.assertFalse(self.matches(taskname="诛仙", content=body, shareurl=root+"c"*32))
 
+    def test_telegram_card_title_with_publication_date_and_resource_id(self):
+        self.assertTrue(self.matches(taskname="📺 [2026-11-29] 诛仙 第4季 · ID 60757"))
+        self.assertTrue(self.matches(taskname="[📺 剧集] 诛仙 第4季 (2026) 更新中"))
+        for heading in ("无上神帝", "诛仙传", "诛仙 第3季", "无上神帝 · 推荐诛仙"):
+            self.assertFalse(self.matches(taskname=f"📺 [2026-11-29] {heading} · ID 60757"))
+
     def test_web_list_binds_each_anchor_title_before_cutting_page_snippet(self):
         right = "https://pan.quark.cn/s/right0000001"
         wrong = "https://pan.quark.cn/s/wrong0000001"
