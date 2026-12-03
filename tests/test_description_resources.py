@@ -67,6 +67,39 @@ class DescriptionResourceTests(unittest.TestCase):
         self.assertEqual(result["candidate"]["pdir_fid"], leaf)
         self.assertTrue(result["candidate"]["shareurl"].endswith("?pwd=abcd#/list/share/" + leaf))
 
+    def test_split_character_title_accepts_season_four_at_root_and_direct_folder(self):
+        self.task.update(taskname="诛仙(2022)", replace="{TASKNAME}.S04E{E}.{EXT}")
+        outer, season = "a" * 32, "b" * 32
+        title = "Z【讠朱!@亻山】"
+        rows = [{**self.row, "taskname": "诛仙 第4季"}]
+        tree = {"0": listing(folder(outer, title), share={"title": title}),
+                outer: listing(folder(season, "S04")),
+                season: listing(video("S04E17_4K.mp4", "17"), video("S04E18_4K.mp4", "18"))}
+        def detail(_share, _token, fid, **options):
+            data = tree[str(fid)]
+            if options.get("fetch_share_full_path"):
+                return listing(*data["data"]["list"], share={"title": title},
+                               full_path=[folder(outer, title), folder(season, "S04")])
+            return data
+        for fragment in ("", "#/list/share/" + season):
+            with self.subTest(fragment=fragment), patch.object(self.q, "get_detail", side_effect=detail):
+                result = self.find([{**rows[0], "shareurl": rows[0]["shareurl"] + fragment}])
+                self.assertTrue(result["success"])
+                self.assertEqual(result["candidate"]["pdir_fid"], season)
+        rank = qas._resource_directory_ranker(self.task, [])
+        for conflicting in ("Z【无!@上!#神!&帝】", "Z【讠朱!@亻山】 S03", "Z【讠朱!@亻水】"):
+            self.assertLess(rank(conflicting), 0)
+
+    def test_latest_directory_read_retries_one_temporary_failure_only(self):
+        failure = {"status": 503, "code": 1}
+        for replies, count, accepted in (([failure, listing(video())], 2, True),
+                                         ([failure, failure], 2, False),
+                                         ([{"status": 429, "code": 1}], 1, False)):
+            with self.subTest(replies=replies), patch.object(self.q, "get_detail", side_effect=replies) as read:
+                result = self.q._video_leaf_folders("fixture", "opaque", 0, {"latest": True}, self.task)
+                self.assertEqual(bool(result), accepted)
+                self.assertEqual(read.call_count, count)
+
     def test_file_identity_and_year_are_not_checked(self):
         with patch.object(self.q, "get_detail", return_value=listing(video("改写的文件名 (1999) S02E01.mkv"))):
             self.assertTrue(self.find()["success"])
@@ -231,6 +264,12 @@ class DescriptionResourceTests(unittest.TestCase):
 
 
 class ShareTokenProtocolTests(unittest.TestCase):
+    def test_html_rate_limit_is_not_a_retryable_directory_error(self):
+        response = Mock(status_code=429)
+        with patch.object(qas.Quark, "_send_request", return_value=response):
+            self.assertEqual(qas.Quark().get_detail("fixture", "opaque", 0), {"code": 1, "status": 429})
+        response.json.assert_not_called()
+
     def test_second_listing_page_without_metadata_preserves_first_page_ancestry(self):
         q, parent = qas.Quark(), folder("f" * 32, "无上神帝")
         first = {**listing(video("01.mkv"), full_path=[parent], share={"title": "国漫"}), "metadata": {"_total": 2}}

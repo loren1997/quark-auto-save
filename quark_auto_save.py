@@ -291,6 +291,8 @@ def _resource_directory_ranker(task, aliases):
         if is_video_file({"file_name": re.sub(r"等\s*\d*\s*个?文件$", "", label)}):
             return 0
         label = re.sub(r"^[A-Za-z](?:\s+(?=[\u3400-\u9fff])|\s*(?=[【《]))", "", label)
+        # Publishers split characters into radicals. Rejoin attested spellings and still require a full title match.
+        label = label.replace("讠朱", "诛").replace("訁朱", "诛").replace("亻山", "仙").replace("忄亘", "恒")
         name, actual, _ = _resource_title_parts(label)
         wrong_season = bool(seasons and actual and actual.isdisjoint(seasons))
         season_rank = -2 if wrong_season else int(bool(seasons & actual))
@@ -313,9 +315,6 @@ def _resource_directory_ranker(task, aliases):
                    r"episodes?|videos?|files?|folders?|collection|series|movies?|tv|"
                    r"\d+月|\d+|[248]k)+")
         if re.fullmatch(wrapper, name) or re.fullmatch(r"[\w\u3400-\u9fff]{1,2}[-_]\d{4,}", label):
-            return season_rank
-        # Some publishers interleave punctuation in every character of an alias.
-        if re.search(r"[!@#&]{2,}.[!@#&]{2,}", label):
             return season_rank
         return -3 if wrong_season else -1
 
@@ -1291,9 +1290,12 @@ class Quark:
                 "fetch_share_full_path": fetch_share_full_path,
             }
             try:
-                response = self._send_request(
+                http = self._send_request(
                     "GET", url, params=querystring, timeout=(5, 15)
-                ).json()
+                )
+                if http.status_code in (401, 403, 429):
+                    return {"code": 1, "status": http.status_code}
+                response = http.json()
             except (requests.RequestException, ValueError) as exc:
                 print(f"读取分享暂时失败：{type(exc).__name__}")
                 return temporary_error
@@ -1913,9 +1915,15 @@ class Quark:
                 return None
             visited.add(str(fid))
             report_progress("verify", source="夸克视频目录", query=f"第 {len(visited)} 个目录，深度 {depth}")
-            detail = self.get_detail(pwd_id, stoken, fid, max_pages=3,
-                                     _fetch_share=int(first),
-                                     fetch_share_full_path=int(first and str(fid) != "0"))
+            for attempt in range(2):
+                detail = self.get_detail(pwd_id, stoken, fid, max_pages=3,
+                                         _fetch_share=int(first),
+                                         fetch_share_full_path=int(first and str(fid) != "0"))
+                if (attempt or not scan.get("latest") or scan.get("retried_read") or detail.get("status") != 503
+                        or time.monotonic() + 5 >= deadline):
+                    break
+                scan["retried_read"] = True
+                print("夸克目录读取暂不可用，本候选重试一次")
             if detail.get("code") != 0:
                 print("读取候选目录失败：" + share_validation_error(detail))
                 if first and is_expired_share(detail):
