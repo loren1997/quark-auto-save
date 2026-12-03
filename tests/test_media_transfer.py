@@ -87,7 +87,7 @@ class MediaTransferTests(unittest.TestCase):
         self.assertEqual(self.saved, [(["v"], "other")])
         repair.assert_called_once()
 
-    def test_fallback_rechecks_deep_link_even_when_the_share_still_opens(self):
+    def test_unverified_legacy_automatic_link_is_retained_until_its_post_is_confirmed(self):
         selected = "a" * 32
         self.task.update(taskname="诛仙(2022)", replace="{TASKNAME}.S04E{E}.{EXT}",
                          shareurl=f"https://pan.quark.cn/s/original#/list/share/{selected}")
@@ -102,7 +102,7 @@ class MediaTransferTests(unittest.TestCase):
                 self.assertEqual(self.task["shareurl"], original)
                 self.assertEqual(self.saved, [])
                 self.renaming.assert_not_called()
-                self.assertTrue(detail.call_args.kwargs["fetch_share_full_path"])
+                detail.assert_not_called()
                 repair.assert_called_once()
 
     def test_verified_leaf_transfers_only_its_own_video_and_subtitle(self):

@@ -106,7 +106,7 @@ class ManualRefreshTests(unittest.TestCase):
             result = self.account.find_valid_resource(self.task, {}, latest=True)
         self.assertEqual(result["candidate"]["pwd_id"], "validnew1234")
         self.assertEqual([call.args[0] for call in tokens.call_args_list],
-                         ["original1234", "invalidnew12", "validnew1234", "olderindex12"])
+                         ["invalidnew12", "validnew1234", "olderindex12"])
         self.assertTrue(all(call.kwargs["refresh"] for call in index.call_args_list + web.call_args_list))
 
     def test_latest_search_allows_current_and_previously_used_share_from_fresh_index(self):
@@ -116,11 +116,11 @@ class ManualRefreshTests(unittest.TestCase):
             result = self.account.find_valid_resource(self.task, {}, latest=True)
         self.assertEqual(result["candidate"]["pwd_id"], "original1234")
 
-    def test_latest_run_skips_wrong_search_hit_and_mislabeled_share_before_saving(self):
+    def test_latest_run_skips_body_only_hits_and_accepts_post_despite_unrelated_folder_name(self):
         self.task.update(taskname="诛仙(2022)", shareurl="https://pan.quark.cn/s/foreignshare")
         hits = [
             {**self.row("firstresult1", "2026-12-02"), "taskname": "无上神帝 (2020)", "content": "推荐：诛仙"},
-            {**self.row("foreignshare", "2026-12-01"), "taskname": "诛仙 第4季"},
+            {**self.row("foreignshare", "2026-12-01"), "taskname": "无上神帝", "content": "#诛仙"},
             {**self.row("correctshare", "2026-11-29"), "taskname": "诛仙 第4季 (2026)"},
         ]
         folder = "a" * 32
@@ -129,7 +129,7 @@ class ManualRefreshTests(unittest.TestCase):
             if fid == folder:
                 files = [{"fid": "v", "file_name": "17 4K.mp4", "dir": False}]
             else:
-                label = "W 嘸仩鉮渧 [更新至662集]" if share == "foreignshare" else "诛-6784648"
+                label = "发布者内部目录"
                 files = [{"fid": folder, "file_name": label, "dir": True}]
             return {"code": 0, "data": {"list": files}}
 
@@ -142,7 +142,7 @@ class ManualRefreshTests(unittest.TestCase):
                 patch.object(self.account, "get_stoken", return_value=self.token) as tokens, \
                 patch.object(self.account, "get_detail", side_effect=listing):
             self.account.do_save_task(self.task, latest=True)
-        self.assertEqual([entry.args[0] for entry in tokens.call_args_list], ["foreignshare", "correctshare"])
+        self.assertEqual([entry.args[0] for entry in tokens.call_args_list], ["correctshare"])
         self.assertEqual(self.task["shareurl"], "https://pan.quark.cn/s/correctshare#/list/share/" + folder)
         self.assertEqual(self.transfer.call_args.args[1:4], ("correctshare", "original-token", folder))
 
@@ -221,6 +221,16 @@ class ManualRefreshTests(unittest.TestCase):
         self.assertFalse(result["search_complete"])
         self.assertEqual(deadlines, [175, 195])
 
+    def test_other_works_do_not_fill_the_index_limit_before_a_matching_title(self):
+        rows = [{**self.row(f"wrong{i:08d}", "2026-12-03"), "taskname": "无上神帝",
+                 "content": "推荐：诛仙"} for i in range(55)]
+        self.task["taskname"] = "诛仙"
+        self.search_setup([*rows, self.row("correctlate1", "2026-12-02")])
+        with patch.object(self.account, "get_stoken", return_value=self.token) as tokens:
+            result = self.account.find_valid_resource(self.task, {}, latest=True)
+        self.assertEqual(result["candidate"]["pwd_id"], "correctlate1")
+        self.assertNotIn(rows[0]["shareurl"].rsplit("/", 1)[-1], [call.args[0] for call in tokens.call_args_list])
+
     def test_irrelevant_bulk_links_do_not_hide_a_newer_later_batch(self):
         junk = [{**self.row(f"other{i:08d}", "2026-11-20"), "taskname": "其他短剧"} for i in range(80)]
         _, _, archive = self.search_setup([], archive=[
@@ -252,16 +262,20 @@ class ManualRefreshTests(unittest.TestCase):
         self.assertIn("最高可确认第 18 集", self.output.getvalue())
         self.assertNotIn("original-token", self.output.getvalue())
 
-    def test_current_absent_from_index_prevents_regression_only_if_independently_identified(self):
+    def test_current_absent_from_index_prevents_regression_only_with_verified_post_title(self):
         self.search_setup([self.row("replacement1", 190)])
         for identified, expected in [(True, "original1234"), (False, "replacement1")]:
             with self.subTest(identified=identified):
-                def leaves(share, *args, require_work=False):
+                def leaves(share, *args):
                     if share == "original1234":
-                        self.assertTrue(require_work)
-                        return [(0, [{"file_name": "18.mkv"}])] if identified else []
+                        self.assertTrue(identified)
+                        return [(0, [{"file_name": "18.mkv"}])]
                     return [(0, [{"file_name": "17.mkv"}])]
-                with patch.object(self.account, "get_stoken", return_value=self.token), \
+                row = {"taskname": self.task["taskname"], "shareurl": self.task["shareurl"]}
+                if identified:
+                    row["title_receipt"] = qas._title_receipt(self.task, row["shareurl"])
+                with patch.object(qas.Config, "resource_history", return_value=[row]), \
+                        patch.object(self.account, "get_stoken", return_value=self.token), \
                         patch.object(self.account, "_video_leaf_folders", side_effect=leaves):
                     result = self.account.find_valid_resource(self.task, {}, latest=True)
                 self.assertEqual(result["candidate"]["pwd_id"], expected)
@@ -285,7 +299,10 @@ class ManualRefreshTests(unittest.TestCase):
 
     def test_same_progress_without_any_dates_keeps_verified_current_directory(self):
         self.search_setup([self.row("replacement1", None)])
-        with patch.object(self.account, "get_stoken", return_value=self.token):
+        record = {"taskname": self.task["taskname"], "shareurl": self.task["shareurl"],
+                  "title_receipt": qas._title_receipt(self.task, self.task["shareurl"])}
+        with patch.object(qas.Config, "resource_history", return_value=[record]), \
+                patch.object(self.account, "get_stoken", return_value=self.token):
             result = self.account.find_valid_resource(self.task, {}, latest=True)
         self.assertEqual(result["candidate"]["pwd_id"], "original1234")
 

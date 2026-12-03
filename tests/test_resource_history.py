@@ -29,9 +29,10 @@ class ResourceHistoryTests(unittest.TestCase):
         ]}}
 
     def test_records_survive_new_account_and_are_revalidated_without_credentials(self):
-        with patch.object(self.account, "get_stoken", return_value={"status": 200, "data": {"stoken": "sensitive"}}), \
+        with patch("resource_search.search_resources", return_value={"success": True, "data": [self.old]}), \
+                patch.object(self.account, "get_stoken", return_value={"status": 200, "data": {"stoken": "sensitive"}}), \
                 patch.object(self.account, "get_detail", return_value=self.detail()):
-            self.assertTrue(self.account.verify_resource_link(self.task, self.old["shareurl"])["success"])
+            self.assertTrue(self.account.find_valid_resource(self.task, {})["success"])
         stored = Path(self.history_path).read_text(encoding="utf-8")
         self.assertNotIn("sensitive", stored)
         restarted = qas.Quark()
@@ -56,7 +57,7 @@ class ResourceHistoryTests(unittest.TestCase):
                 search.assert_called_once()
 
     def test_remembered_catalog_alias_can_revalidate_after_catalog_alias_lookup_fails(self):
-        qas.Config.remember_resources(self.history_path, [{**self.old, "search_aliases": ["官方译名"]}])
+        qas.Config.remember_resources(self.history_path, [{**self.old, "search_aliases": ["官方译名"]}], matched_task=self.task)
         with patch.object(self.account, "get_stoken", return_value={"status": 200, "data": {"stoken": "t"}}), \
                 patch.object(self.account, "get_detail", return_value=self.detail(title="官方译名 (2026)")), \
                 patch("resource_search.search_resources", side_effect=AssertionError("no live search needed")):
@@ -80,6 +81,22 @@ class ResourceHistoryTests(unittest.TestCase):
         qas.Config.remember_resources(self.history_path, [task, self.new, task,
             {**task, "shareurl": "https://127.0.0.1/s/private"}])
         self.assertEqual(qas.Config.resource_history(self.history_path), [self.old, self.new])
+
+    def test_snapshot_cannot_mint_evidence_or_borrow_it_for_another_season_work_or_folder(self):
+        leaf = {**self.old, "shareurl": self.old["shareurl"] + "#/list/share/" + "a" * 32}
+        task = {**self.task, "replace": "{TASKNAME}.S04E{E}.{EXT}"}
+        forged = {**leaf, "title_receipt": qas._title_receipt(task, leaf["shareurl"]),
+                  "source_post": {"page_url": "https://meijusou.com/post/abc", "title": task["taskname"],
+                                  "shareurl": leaf["shareurl"]}}
+        qas.Config.remember_resources(self.history_path, [forged])
+        self.assertEqual(qas.Config.resource_history(self.history_path), [leaf])
+        qas.Config.remember_resources(self.history_path, [leaf], matched_task=task)
+        qas.Config.remember_resources(self.history_path, [leaf])
+        saved = qas.Config.resource_history(self.history_path)[0]
+        self.assertTrue(qas._has_title_evidence(task, saved))
+        self.assertFalse(qas._has_title_evidence({**task, "replace": "S03E{E}"}, saved))
+        self.assertFalse(qas._has_title_evidence({**task, "taskname": "其他作品"}, saved))
+        self.assertFalse(qas._has_title_evidence(task, {**saved, "shareurl": self.old["shareurl"]}))
 
     def test_corrupted_history_does_not_block_live_search(self):
         Path(self.history_path).write_text("{broken", encoding="utf-8")

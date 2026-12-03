@@ -4,7 +4,7 @@ import time
 
 import requests
 
-from .common import SearchError, extract_share_urls, iso_to_cst, normalize_share_url
+from .common import SearchError, extract_share_urls, iso_to_cst, normalize_share_url, share_introductions, share_location
 
 
 class PanSou:
@@ -107,7 +107,7 @@ class PanSou:
             text = re.sub(r"[\W_]+", "", str(item.get("title") or "") + str(item.get("content") or "") + "".join(titles)).casefold()
             if all(term in text for term in terms):
                 matching.append(item)
-        return self.format_search_results(entries + matching)
+        return self.format_search_results(matching + entries)
 
     def format_search_results(self, search_results: list) -> list:
         """格式化搜索结果
@@ -153,6 +153,8 @@ class PanSou:
                 if url:
                     links.append((url, str(link.get("work_title") or "")))
             links.extend((url, "") for url in text_urls)
+            multiple = len({share_location(url) for url, _ in links}) > 1
+            labels = (share_introductions(body) or share_introductions(note) or {}) if multiple else {}
             tm = item.get("datetime", "")
             if tm:
                 tm = iso_to_cst(tm)
@@ -165,14 +167,15 @@ class PanSou:
                 title = note
                 content = body
 
-            for url, work_title in links:
+            title = str(item.get("title") or title).strip().partition("\n")[0]
+            for url, work_title in sorted(links, key=lambda link: not link[1]):
                 if url in link_array:
                     continue
                 link_array.add(url)
                 format_results.append({
                     "shareurl": url,
-                    "taskname": (work_title or title).strip(),
-                    "content": content.strip(),
+                    "taskname": (work_title or (labels.get(share_location(url), "") if multiple else title)).strip(),
+                    "content": "" if multiple else content.strip(),
                     "datetime": tm,
                     "channel": item.get("source") or item.get("channel") or "",
                     "source": "PanSou"

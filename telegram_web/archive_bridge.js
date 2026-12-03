@@ -19,9 +19,9 @@ async ({query, limit, timeout, refresh = false, target_season = null}) => {
     state.botJobs = new Map();
   }
   // Re-read posts skipped by the old button parser, retaining already-started bot requests.
-  if (state.buttonSchema !== 7) {
+  if (state.buttonSchema !== 8) {
     state.searches = new Map();
-    state.buttonSchema = 7;
+    state.buttonSchema = 8;
     for (const job of state.botJobs?.values() || []) {
       if (job.started) { delete job.replies; job.failed = false; job.polls = 0; job.waitUntil = Date.now() + 45000; }
     }
@@ -157,16 +157,19 @@ async ({query, limit, timeout, refresh = false, target_season = null}) => {
     richCache.set(message, result);
     return result;
   }
-  const messageText = message => [String(message.message || ''), richContent(message).text].filter(Boolean).join('\n');
+  const messageText = message => {
+    const plain = String(message.message || ''), rich = richContent(message).text;
+    return rich && /^rich message$/i.test(plain.trim()) ? rich : [plain, rich].filter(Boolean).join('\n');
+  };
   const postTime = post => Math.max(0, ...[post.date, post.edit_date].filter(Number.isSafeInteger));
   // Oscar search also matches the synopsis, hashtags and recommendations underneath a different work.
-  function headingOf(text) {
+  function headingOf(text, allowTag = false) {
     for (const line of text.split(/\r?\n/)) {
       const heading = line.normalize('NFKC').replace(/[\u200b-\u200f\ufeff]/g, '').trim()
-        .replace(/^[^\p{L}\p{N}\[【《]+/u, '')
+        .replace(/^[^\p{L}\p{N}\[【《#]+/u, '')
         .replace(/^(?:[\[【]\s*(?:[^\p{L}\p{N}]*\s*(?:动漫|动画|剧集|电影|电视剧|国漫|番剧)|\d{4}-\d\d-\d\d)\s*[\]】]\s*)+/u, '')
-        .replace(/^(?:资源名称|名称|片名|标题)\s*[:：]\s*/u, '').replace(/^[《【#]+/u, '').trim();
-      if (heading) return heading;
+        .replace(/^(?:资源名称|名称|片名|标题)\s*[:：]\s*/u, '').trim();
+      if (heading) return !allowTag && heading.startsWith('#') ? '' : heading.replace(/^[《【#]+/u, '').trim();
     }
     return '';
   }
@@ -206,16 +209,17 @@ async ({query, limit, timeout, refresh = false, target_season = null}) => {
       return parsed.toString();
     });
   }
-  function addShares(message, post, entity, priority = false, replyTitle = '') {
+  function addShares(message, post, entity, priority = false) {
     const text = messageText(post), urls = [...new Set(shares(message))];
     // A multi-work index must associate each link with its own introduction before truncation.
     const contexts = new Map();
     const locationKey = raw => { const url = new URL(raw); return url.pathname + url.hash; };
-    const multiple = !priority && new Set(urls.map(locationKey)).size > 1;
+    const multiple = new Set(urls.map(locationKey)).size > 1;
     if (multiple) {
-      let body = text;
+      let body = messageText(message);
       for (const e of [...(message.entities || [])].sort((a, b) => b.offset - a.offset)) {
         if (e._ === 'messageEntityTextUrl' && Number.isInteger(e.offset) && Number.isInteger(e.length)
+          && body.startsWith(String(message.message || '').slice(0, e.offset + e.length))
           && e.offset >= 0 && e.length > 0 && e.offset + e.length <= String(message.message || '').length) {
           const end = e.offset + e.length;
           body = body.slice(0, end) + ' ' + e.url + body.slice(end);
@@ -224,9 +228,11 @@ async ({query, limit, timeout, refresh = false, target_season = null}) => {
       const links = [...body.matchAll(/https?:\/\/pan\.quark\.cn\/s\/[A-Za-z0-9]{6,32}(?![A-Za-z0-9])(?:[?#][^\s<>"'，。；、）】]*)?/g)];
       let end = 0;
       for (const link of links) {
-        const label = body.slice(Math.max(end, body.lastIndexOf('\n', link.index - 1) + 1), link.index).trim();
-        const intro = label && !/^(?:夸克|链接|連結|地址|下载|下载地址|链接地址|夸克网盘|资源链接)\s*[:：]?$/u.test(label)
-          ? label : body.slice(end, link.index).split(/\n\s*\n/).pop().trim();
+        const lines = body.slice(end, link.index).split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+        const metadata = lines.findIndex(s => /^(?:#|(?:简介|描述|标签|剧情介绍|相关推荐|同类推荐)\s*[:：])/u.test(s));
+        if (metadata >= 0) lines.length = metadata;
+        if (/^(?:夸克|链接|連結|地址|下载|下载地址|链接地址|夸克网盘|资源链接)\s*[:：]?$/u.test(lines.at(-1) || '')) lines.pop();
+        const intro = lines.at(-1) || '';
         const path = locationKey(link[0]);
         if (!contexts.has(path)) contexts.set(path, intro);
         end = link.index + link[0].length;
@@ -234,9 +240,12 @@ async ({query, limit, timeout, refresh = false, target_season = null}) => {
     }
     for (const url of urls) {
       const intro = multiple ? contexts.get(locationKey(url)) || '' : text;
-      if (multiple && !matchesHeading(headingOf(intro))) continue;
-      const title = replyTitle || intro.split('\n').map(s => s.trim()).find(s => s && !/^https?:\/\//.test(s)) || entity.title || '';
-      const content = priority && /https?:\/\/pan\.quark\.cn\/s\//i.test(intro) ? headingOf(text).split(/https?:\/\//i)[0] : intro;
+      if (multiple) {
+        const heading = headingOf(intro), season = headingSeason(heading);
+        if (!matchesHeading(heading) || target_season !== null && season !== null && season !== target_season) continue;
+      }
+      const title = priority && !multiple ? headingOf(text) : intro.split('\n').map(s => s.trim()).find(Boolean) || '';
+      const content = priority && !multiple ? title.split(/https?:\/\//i)[0] : intro;
       const candidate = {title: title.slice(0,240), url, content: content.slice(0,1600), source_type: 'telegram_web',
         datetime: postTime(post)};
       // Another post can give the same URL its first correct title, season or publication date.
@@ -298,15 +307,15 @@ async ({query, limit, timeout, refresh = false, target_season = null}) => {
     try {
       const postSeason = headingSeason(headingOf(messageText(item.post)));
       const replyHeading = m => {
-        const rich = headingOf(richContent(m).text);
-        return matchesHeading(rich) || /\bID\s*[:：#]?\s*\d+\b/i.test(rich) ? rich : headingOf(messageText(m));
+        const rich = headingOf(richContent(m).text, true);
+        return matchesHeading(rich) || /\bID\s*[:：#]?\s*\d+\b/i.test(rich) ? rich : headingOf(messageText(m), true);
       };
       const matchesReply = m => {
         const heading = replyHeading(m), season = headingSeason(heading);
         const id = heading.match(/\bID\s*[:：#]?\s*(\d+)\b/i)?.[1];
         const replyTo = m.reply_to?.reply_to_msg_id;
         if ((id && id !== job.payload.slice(3)) || (replyTo && job.requestId && replyTo !== job.requestId)
-          || (postSeason !== null && season !== null && postSeason !== season)) return false;
+          || (season !== null && [postSeason, target_season].some(wanted => wanted !== null && wanted !== season))) return false;
         if (matchesHeading(heading)) return true;
         // Replies with no title must identify the exact resource or the corresponding /start message.
         const label = heading.split(/https?:\/\//i, 1)[0].replace(/\bID\s*[:：#]?\s*\d+\b/ig, '').trim();
@@ -357,12 +366,7 @@ async ({query, limit, timeout, refresh = false, target_season = null}) => {
         if (!job.replies && (++job.polls >= 15 || Date.now() >= job.waitUntil)) job.failed = true;
       }
       if (job.replies) {
-        for (const reply of job.replies.filter(matchesReply)) {
-          const heading = replyHeading(reply);
-          const title = matchesHeading(heading) && (postSeason === null || headingSeason(heading) !== null)
-            ? heading.split(/https?:\/\//i, 1)[0].replace(/[\s·|•—-]*\bID\s*[:：#]?\s*\d+\s*$/i, '').trim() : '';
-          addShares(reply, item.post, entity, true, title);
-        }
+        for (const reply of job.replies.filter(matchesReply)) addShares(reply, item.post, entity, true);
         search.botPending.shift();
       } else if (job.failed) { bot.failed++; search.botPending.shift(); }
     } catch (error) {

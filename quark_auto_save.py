@@ -11,6 +11,7 @@ import os
 import re
 import sys
 import json
+import hashlib
 import time
 import random
 import platform
@@ -25,7 +26,7 @@ import threading
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
-from itertools import chain
+from itertools import chain, islice
 from natsort import natsorted
 from opencc import OpenCC
 from media_files import MEDIA_PATTERN, is_media_file, is_video_file, media_title
@@ -151,8 +152,8 @@ def resource_description_matches(task, candidate, aliases):
         return False
     labels = share_introductions(body)
     if labels is not None:
-        body = labels.get(share_location(candidate.get("shareurl")), "")
-        title = []
+        title = [labels.get(share_location(candidate.get("shareurl")), "")]
+        body = ""
 
     generic = {"网站资源", "资源介绍", "资源", "简介", "资源链接", "链接", "夸克网盘", "资源名称"}
     def heading_matches(line):
@@ -167,28 +168,26 @@ def resource_description_matches(task, candidate, aliases):
         if claimed and any(expected and claimed != expected for expected in (seasons, rename_seasons)):
             return False
         if line.startswith("#"):
-            genres = {"动漫", "动画", "国漫", "番剧", "电视剧", "剧集", "电影", "剧情", "动作", "奇幻",
-                      "冒险", "喜剧", "科幻", "爱情", "悬疑", "武侠", "古装", "国产", "夸克", "夸克网盘"}
-            tags = {_resource_title_parts(tag)[0] for tag in re.findall(r"#([^#\s]+)", line)} - genres - {""}
-            return bool(tags) and tags <= names
+            return False
         # Telegram resource cards append the display status and a bot resource ID to the title.
         line = re.sub(r"(?:\s+|\s*[·|]\s*)ID\s*[:#]?\s*\d{1,20}\s*$", "", line, flags=re.I)
         line = re.sub(r"(?:\s+|\s*[·|]\s*)更新中\s*$", "", line)
-        wrapped = re.match(r"^[《【]([^》】]{1,200})[》】]", line)
-        label = wrapped[1] if wrapped else re.sub(r"(?:\s+0\d{1,2}|资源网页)$", "", line)
-        heading = _resource_title_parts(label)[0]
-        if any(heading == a + b for a in names for b in names if a != b):
+        label = re.sub(r"(?:\s+0\d{1,2}|资源网页)$", "", line)
+        heading = _resource_title_parts(re.sub(r"更\s*\d+\s*集", "", label))[0]
+        if heading in names or any(heading == a + b for a in names for b in names if a != b):
             return True
-        return any(heading == name or (heading.startswith(name) and
-                   re.match(r"^(?:\d{0,2}(?:国漫|动漫|全集|更新至)|夸克网盘|点击获取资源)", heading[len(name):]))
-                   for name in names)
+        heading = re.sub(r"(?:国漫|动漫|全集|夸克网盘|点击获取资源|4k臻彩max)+$", "", heading)
+        expected = rename_seasons or seasons or claimed
+        suffix = "最终季" + (f"|{next(iter(expected))}" if len(expected) == 1 else "")
+        # Channel headings repeat the same work with different season labels.
+        return any(re.fullmatch(rf"(?:{re.escape(name)}(?:{suffix})?){{1,6}}", heading) for name in names)
 
-    lines = body.splitlines()
-    explicit = [line for line in lines if re.match(r"^\s*(?:资源名称|资源名|作品名称|片名|名称|标题)\s*[:：]", line)]
-    if any(heading_matches(line) is not True for line in explicit):
+    first = next((line.strip() for line in body.splitlines() if line.strip()), "")
+    field = re.match(r"^(?:资源名称|资源名|作品名称|片名|名称|标题)\s*[:：]", first)
+    if field and not heading_matches(first):
         return False
-    return next((match for line in [*title, *explicit, *lines]
-                 if (match := heading_matches(line)) is not None), False)
+    match = heading_matches(title[0]) if title else None
+    return bool(field) if match is None else match
 
 
 _RESOURCE_SEASON_PATTERN = r"第\s*([\d零一二三四五六七八九十两]+)\s*[季部]|\bseason\s*(\d{1,2})\b|(?<![a-z])s(\d{1,2})(?=e\d|\b)"
@@ -277,50 +276,6 @@ def _resource_release_labels(value):
     return re.sub(r"[ ._-]+(?:2160p|1080p|720p|4k)\s*$", "", value, flags=re.I).strip()
 
 
-def _resource_directory_ranker(task, aliases):
-    """目录名提供作品或季度证据；纯包装、编码及发布者代号可以继承帖子介绍。"""
-    title = task.get("taskname", "")
-    names = {_resource_title_parts(value)[0] for value in [title, *aliases] if value}
-    names.discard("")
-    names |= {a + b for a in names for b in names if a != b}
-    seasons = _resource_title_parts(title)[1] or _resource_rename_seasons(task)
-
-    def rank(label):
-        label = unicodedata.normalize("NFKC", str(label or "")).strip()
-        # Quark may use a filename as the share title. Never use it as a work label.
-        if is_video_file({"file_name": re.sub(r"等\s*\d*\s*个?文件$", "", label)}):
-            return 0
-        label = re.sub(r"^[A-Za-z](?:\s+(?=[\u3400-\u9fff])|\s*(?=[【《]))", "", label)
-        # Publishers split characters into radicals. Rejoin attested spellings and still require a full title match.
-        label = label.replace("讠朱", "诛").replace("訁朱", "诛").replace("亻山", "仙").replace("忄亘", "恒")
-        name, actual, _ = _resource_title_parts(label)
-        wrong_season = bool(seasons and actual and actual.isdisjoint(seasons))
-        season_rank = -2 if wrong_season else int(bool(seasons & actual))
-        cleaned, _, _ = _resource_title_parts(_resource_release_labels(label))
-        if names.intersection((name, cleaned)):
-            return -2 if wrong_season else 2 | season_rank
-        if not actual and len(seasons) == 1:
-            for base in names:
-                numbered = re.fullmatch(re.escape(base) + r"(\d{1,2})", name)
-                if numbered:
-                    return 3 if int(numbered[1]) in seasons else -2
-        if not name or name.isdecimal():
-            return season_rank
-        # Known wrappers can appear in combinations, e.g. "国漫合集 / 正片 / 1080P".
-        wrapper = (r"(?:任意|包装|子|资源|分享|影视|国漫|动漫|动画|电视剧|番剧|剧集|新番|"
-                   r"电影|视频|影片|文件夹|文件|目录|全部|未命名|合集|全集|收藏|完整版|正片|"
-                   r"字幕|海报|封面|图片|壁纸|剧照|说明|subtitles?|subs?|posters?|covers?|images?|"
-                   r"国语|中字|原盘|蓝光|备用|网盘|夸克|整理|版本|收藏版|"
-                   r"熟肉(?:晚点|待更新)?|生肉(?:晚点|待更新)?|"
-                   r"episodes?|videos?|files?|folders?|collection|series|movies?|tv|"
-                   r"\d+月|\d+|[248]k)+")
-        if re.fullmatch(wrapper, name) or re.fullmatch(r"[\w\u3400-\u9fff]{1,2}[-_]\d{4,}", label):
-            return season_rank
-        return -3 if wrong_season else -1
-
-    return rank
-
-
 def _resource_video_title(filename):
     """识别视频发布标签；不猜测被替换的片名字词，也不删除片名自带的数字。"""
     title = _resource_release_labels(re.sub(r"\.[^.]+$", "", filename))
@@ -328,7 +283,7 @@ def _resource_video_title(filename):
     return re.sub(r"(?:\s+|\s*[-_]\s*)0\d{1,2}\s*$", "", title).strip()
 
 
-def _resource_episode_number(task, filename):
+def _resource_episode_number(task, filename, *, title_matched=False):
     """只识别单作品目录中的明确集号，不用重命名规则里的任意数字兜底。"""
     if not is_video_file({"file_name": filename}):
         return None
@@ -363,6 +318,8 @@ def _resource_episode_number(task, filename):
     if re.search(r"s\d{1,2}e\d|\be(?:p)?\d|第\s*\d+\s*[集话]", prefix, re.I):
         return None
     other_name, other_seasons, other_years = _resource_title_parts(prefix)
+    if title_matched:
+        return number if not other_seasons or other_seasons == {season} else None
     names = {name} | {_resource_title_parts(alias)[0] for alias in task.get("search_aliases", []) if isinstance(alias, str)}
     names |= {first + second for first in names for second in names if first != second}
     if (other_name and other_name not in names) or (other_seasons and other_seasons != {season}) or (years and other_years and years != other_years):
@@ -370,7 +327,7 @@ def _resource_episode_number(task, filename):
     return number
 
 
-def _episode_repair_files(task, files, required_episodes):
+def _episode_repair_files(task, files, required_episodes, *, title_matched=False):
     mr = MagicRename(CONFIG_DATA.get("magic_regex", {}))
     mr.set_taskname(task["taskname"])
     pattern, replace = mr.magic_regex_conv(task.get("pattern", ""), task.get("replace", ""))
@@ -379,7 +336,7 @@ def _episode_repair_files(task, files, required_episodes):
         if not is_video_file(item):
             continue
         filename = item.get("file_name", "")
-        episode = _resource_episode_number(task, filename)
+        episode = _resource_episode_number(task, filename, title_matched=title_matched)
         if episode not in required_episodes or episode in numbers or not re.search(pattern, filename):
             continue
         renamed = mr.media_name(pattern, replace, filename)
@@ -391,7 +348,7 @@ def _episode_repair_files(task, files, required_episodes):
 
 
 def _last_video_episode(task, videos):
-    return max((n for v in videos if (n := _resource_episode_number(task, v["file_name"]))), default=0)
+    return max((n for v in videos if (n := _resource_episode_number(task, v["file_name"], title_matched=True))), default=0)
 
 
 def _resource_search_queries(title, aliases):
@@ -476,6 +433,28 @@ def _resource_source_post(task, candidate, aliases):
                for value in [post["title"], *re.split(r"\s+", post["title"])]):
         return None
     return {"page_url": page.geturl(), "title": post["title"], "shareurl": source}
+
+
+def _title_receipt(task, url):
+    from app.sdk.common import normalize_share_url
+
+    title = task["taskname"].strip()
+    seasons = _resource_title_parts(title)[1] | _resource_rename_seasons(task)
+    value = json.dumps([title.casefold(), sorted(seasons), normalize_share_url(url)], ensure_ascii=False)
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def _has_title_evidence(task, record, aliases=()):
+    from app.sdk.common import normalize_share_url, share_location
+
+    link = normalize_share_url(record.get("shareurl"))
+    if not link:
+        return False
+    if record.get("title_receipt") == _title_receipt(task, link):
+        return True
+    post = _resource_source_post(task, record, aliases)
+    return bool(post and share_location(post["shareurl"]) == share_location(link)
+                and resource_description_matches(task, {"taskname": post["title"]}, aliases))
 
 
 def apply_media_rename_defaults(task):
@@ -626,7 +605,7 @@ class Config:
             print(f"资源记录读取失败（{type(exc).__name__}），继续查询其他来源")
             return []
 
-    def remember_resources(path, tasks):
+    def remember_resources(path, tasks, *, matched_task=None):
         """仅记录作品与分享线索；删除订阅不会删线索，使用前仍必须实时验证。"""
         from app.sdk.common import normalize_share_url
 
@@ -636,7 +615,8 @@ class Config:
             with Config.locked(path):
                 old = Config.resource_history(path)
                 records, seen, counts = [], set(), {}
-                for task in list(tasks) + old:
+                tasks = list(tasks)
+                for i, task in enumerate(tasks + old):
                     if not isinstance(task, dict):
                         continue
                     title, link = task.get("taskname"), task.get("shareurl")
@@ -658,16 +638,21 @@ class Config:
                                                      if isinstance(value, str) and value.strip() and len(value) <= 200))[:8]
                         if aliases:
                             record["search_aliases"] = aliases
-                    post = _resource_source_post(task, task, aliases if isinstance(aliases, list) else [])
-                    if not post:
-                        for previous in old:
-                            old_title, old_link = previous.get("taskname"), previous.get("shareurl")
-                            if (isinstance(old_title, str) and len(old_title) <= 200
-                                    and old_title.strip().casefold() == key[0]
-                                    and isinstance(old_link, str) and len(old_link) <= 4096
-                                    and normalize_share_url(old_link) == link):
-                                post = _resource_source_post(task, previous, aliases if isinstance(aliases, list) else [])
-                                break
+                    post = (_resource_source_post(task, task, aliases if isinstance(aliases, list) else [])
+                            if i < len(tasks) and matched_task else None)
+                    for previous in old:
+                        old_title, old_link = previous.get("taskname"), previous.get("shareurl")
+                        if (isinstance(old_title, str) and len(old_title) <= 200
+                                and old_title.strip().casefold() == key[0]
+                                and isinstance(old_link, str) and len(old_link) <= 4096
+                                and normalize_share_url(old_link) == link):
+                            post = post or _resource_source_post(task, previous, aliases if isinstance(aliases, list) else [])
+                            receipt = previous.get("title_receipt")
+                            if isinstance(receipt, str) and re.fullmatch(r"[0-9a-f]{64}", receipt):
+                                record["title_receipt"] = receipt
+                            break
+                    if i < len(tasks) and matched_task and matched_task["taskname"].strip().casefold() == key[0]:
+                        record["title_receipt"] = _title_receipt(matched_task, link)
                     if post:
                         record["source_post"] = post
                     records.append(record)
@@ -1672,7 +1657,8 @@ class Quark:
         visited = set(exclude_candidates or ())
         repair_context = {}
         history = [item for item in Config.resource_history(self.resource_history_path)
-                   if resource_titles_match(title, item.get("taskname", ""), allow_missing_year=True, aliases=aliases)]
+                   if resource_titles_match(title, item.get("taskname", ""), allow_missing_year=True, aliases=aliases)
+                   and _has_title_evidence(task, item, aliases)]
         history_result = None
         if history:
             # 已保存的同名同季作品别名用于复验，避免目录服务暂时丢失别名时误拒旧分享。
@@ -1716,7 +1702,7 @@ class Quark:
                     result = search_web_resources(query, config, refresh=latest, failed_engines=failed_web_engines,
                                                   health_path=self.search_health_path, include_archive=False) if web else search_resources(
                         query, config, refresh=latest, include_web=False, failed_sources=failed_sources,
-                        health_path=self.search_health_path
+                        health_path=self.search_health_path, preserve_titles=True
                     )
                 except (requests.RequestException, ValueError, TypeError) as exc:
                     record_error("网页搜索" if web else "索引搜索", type(exc).__name__)
@@ -1739,6 +1725,10 @@ class Quark:
                     continue
                 consecutive_errors = 0
                 entries = result.get("data", [])
+                # Different providers can attach different headings to one share. Keep the relevant evidence before the per-query cap.
+                if len(entries) > 50:
+                    matches = (row for row in entries if isinstance(row, dict) and resource_description_matches(task, row, aliases))
+                    entries = list(islice(matches, 50)) or entries[:1]
                 checked_before = len(visited)
                 for index, candidate in enumerate(entries[:50]):
                     # 已返回的结果继续验证；截止线只阻止发起下一轮查询。
@@ -1808,9 +1798,9 @@ class Quark:
                     checked_before = len(visited)
                     yield from rows
                     if latest:
-                        print(f"Telegram归档：本批介绍匹配 {matched}/{len(rows)} 条，汇总后按帖子发布或编辑时间验证")
+                        print(f"Telegram归档：本批标题匹配 {matched}/{len(rows)} 条，汇总后按帖子发布或编辑时间验证")
                     else:
-                        print(f"Telegram归档：本批介绍匹配 {matched}/{len(rows)} 条，新增校验 {len(visited) - checked_before} 条分享；重复或已排除的候选不重复校验")
+                        print(f"Telegram归档：本批标题匹配 {matched}/{len(rows)} 条，新增校验 {len(visited) - checked_before} 条分享；重复或已排除的候选不重复校验")
                     wait = response.get("retry_after", 0)
                     code = response.get("code")
                     remaining = archive_deadline - time.monotonic()
@@ -1886,7 +1876,7 @@ class Quark:
             if interrupted:
                 print("本轮搜索尚未读完，只在已返回的候选及原目录中选择")
             result = self._find_described_video_resource(
-                task, latest_candidates, seen, aliases, visited, 32, required_episodes, latest=True)
+                task, latest_candidates, seen, aliases, visited, 32, required_episodes, latest=True, history=history)
             if result["success"]:
                 return result
             failures.append(result)
@@ -1904,10 +1894,10 @@ class Quark:
                 result["code"] = "unavailable"
         return result
 
-    def _video_leaf_folders(self, pwd_id, stoken, start_fid, scan, task, aliases=(), *, require_work=False):
-        leaves, named_videos, visited = [], [], set()
+    def _video_leaf_folders(self, pwd_id, stoken, start_fid, scan, task, aliases=()):
+        leaves, visited = [], set()
         deadline = min(time.monotonic() + 25, scan.get("deadline", float("inf")))
-        rank = _resource_directory_ranker(task, aliases)
+        seasons = _resource_title_parts(task["taskname"])[1] or _resource_rename_seasons(task)
 
         def read(fid, depth, first=False):
             if str(fid) in visited or len(visited) >= 32 or depth > 12 or time.monotonic() >= deadline:
@@ -1917,7 +1907,7 @@ class Quark:
             report_progress("verify", source="夸克视频目录", query=f"第 {len(visited)} 个目录，深度 {depth}")
             for attempt in range(2):
                 detail = self.get_detail(pwd_id, stoken, fid, max_pages=3,
-                                         _fetch_share=int(first),
+                                         _fetch_share=0,
                                          fetch_share_full_path=int(first and str(fid) != "0"))
                 if (attempt or not scan.get("latest") or scan.get("retried_read") or detail.get("status") != 503
                         or time.monotonic() + 5 >= deadline):
@@ -1935,38 +1925,20 @@ class Quark:
                 return None
             return detail["data"]
 
-        def branch(children, score, required):
-            # In a collection an ancestor's title/season cannot identify an unnamed sibling.
-            types = {evidence for evidence, _ in children}
-            mask = (2 if types & {-1, -3} else 0) | (1 if types & {-2, -3} else 0)
-            if mask:
-                scan["identity_conflict"] = True
-            return score & ~mask, required | mask
-
         def folders(data):
-            return [(rank(item["file_name"]), item) for item in data["list"] if item.get("dir")]
+            children = [item for item in data["list"] if item.get("dir")]
+            # Season labels only route within a post's share, e.g. S03 and S04 siblings.
+            marked = [(_resource_title_parts(item["file_name"])[1], item) for item in children]
+            has_target = any(s & seasons for s, _ in marked)
+            return [(int(bool(s & seasons)), item) for s, item in marked
+                    if not has_target or not s or s & seasons]
 
-        def history_videos_match(videos):
-            title = task["taskname"]
-            _, seasons, _ = _resource_title_parts(title)
-            configured = _resource_rename_seasons(task)
-            if configured:
-                if len(configured) != 1 or (seasons and seasons != configured):
-                    return False
-                if not seasons:
-                    title += f" S{next(iter(configured)):02d}"
-            return all(resource_titles_match(title, _resource_video_title(item["file_name"]), aliases=aliases)
-                       for item in videos)
-
-        def visit(fid, data, depth, score, required):
+        def visit(fid, data, depth, score):
             files = data["list"]
             videos = [item for item in files if is_video_file(item)]
             child_video, complete = False, True
             children = folders(data)
-            score, required = branch(children, score, required)
             for evidence, folder in sorted(children, key=lambda entry: -entry[0]):
-                if evidence < 0:
-                    continue
                 if not re.fullmatch(r"[A-Za-z0-9_]{32}", str(folder.get("fid", ""))):
                     scan["limited"] = True
                     complete = False
@@ -1975,25 +1947,17 @@ class Quark:
                 if child is None:
                     complete = False
                     continue
-                found, child_complete = visit(folder["fid"], child, depth + 1, score | evidence, required)
+                found, child_complete = visit(folder["fid"], child, depth + 1, score | evidence)
                 child_video |= found
                 complete &= child_complete
             # Empty/image-only children do not hide a folder's direct video files.
             if videos and not child_video and complete:
-                if (score & required) == required:
-                    leaves.append((score, fid, videos))
-                elif require_work and required == 2 and history_videos_match(videos):
-                    # Only legacy history can use this independent evidence. Never resolve a mixed collection this way.
-                    named_videos.append((score, fid, videos))
-                else:
-                    scan["identity_unconfirmed"] = True
+                leaves.append((score, fid, videos))
             return bool(videos) or child_video, complete
 
         data = read(start_fid, 0, first=True)
         if data is None:
             return []
-        share = data.get("share")
-        score = rank(share.get("title") if isinstance(share, dict) else None)
         path = data.get("full_path") if str(start_fid) != "0" else []
         if (not isinstance(path, list) or len(path) > 12 or
                 (str(start_fid) != "0" and (not path or
@@ -2001,37 +1965,15 @@ class Quark:
                  or str(path[-1]["fid"]) != str(start_fid)))):
             scan["limited"] = True
             return []
-        if score < 0 or any(rank(node["file_name"]) < 0 for node in path):
-            scan["identity_conflict"] = True
-            return []
-        required = 2 if require_work else 0
-        parent = 0
-        for depth, node in enumerate(path):
-            parent_data = read(parent, depth)
-            if parent_data is None:
-                return []
-            children = folders(parent_data)
-            evidence = next((r for r, f in children if str(f["fid"]) == str(node["fid"])), None)
-            if evidence is None:
-                scan["limited"] = True
-                return []
-            if evidence < 0:
-                scan["identity_conflict"] = True
-                return []
-            score, required = branch(children, score, required)
-            score |= evidence
-            parent = node["fid"]
-        visit(start_fid, data, len(path), score, required)
-        if not scan.get("identity_conflict") and not scan.get("limited"):
-            leaves.extend(named_videos)
+        visit(start_fid, data, len(path), 0)
         if scan.get("latest") and len(leaves) > 1:
             # For equally identified sibling editions, prefer the one containing the newer episode.
             leaves.sort(key=lambda leaf: _last_video_episode(task, leaf[2]), reverse=True)
         return [(fid, videos) for score, fid, videos in sorted(leaves, key=lambda leaf: -leaf[0])]
 
     def _find_described_video_resource(self, task, candidates, seen, aliases, visited,
-                                       max_checked, required_episodes, from_history=False, *, latest=False):
-        from app.sdk.common import share_location
+                                       max_checked, required_episodes, from_history=False, *, latest=False, history=()):
+        from app.sdk.common import normalize_share_url
         from resource_search import candidate_timestamp
 
         visited = visited if visited is not None else set()
@@ -2048,8 +1990,11 @@ class Quark:
                             and self.extract_url(r["shareurl"])[:3] == current
                             and resource_description_matches(task, r, aliases)), None)
             if indexed is None:
-                baseline = {"taskname": task["taskname"], "shareurl": task["shareurl"]}
-            candidates = chain([indexed or baseline], candidates)
+                current_url = normalize_share_url(task["shareurl"])
+                baseline = next((r for r in history if normalize_share_url(r.get("shareurl")) == current_url
+                                 and _has_title_evidence(task, r, aliases)), None)
+            if indexed or baseline:
+                candidates = chain([indexed or baseline], candidates)
         for candidate in candidates:
             found_results = True
             if not isinstance(candidate, dict) or not resource_description_matches(task, candidate, aliases):
@@ -2062,11 +2007,9 @@ class Quark:
                 pwd_id, passcode, pdir_fid, _ = self.extract_url(shareurl)
             except (ValueError, TypeError):
                 continue
-            needs_work = False
-            if from_history or candidate is baseline:
-                post = _resource_source_post(task, candidate, aliases)
-                needs_work = not post or share_location(post["shareurl"]) != share_location(shareurl)
-            attempt = (pwd_id, pdir_fid, passcode, "history" if needs_work else "description")
+            if from_history and not _has_title_evidence(task, candidate, aliases):
+                continue
+            attempt = (pwd_id, pdir_fid, passcode, "description")
             if not pwd_id or pwd_id in seen or attempt in visited or (pwd_id, pdir_fid, passcode) in visited:
                 continue
             if checked >= max_checked or (latest and time.monotonic() >= deadline):
@@ -2077,11 +2020,11 @@ class Quark:
             source = "Telegram归档" if candidate.get("source_type") == "telegram_web" else "夸克分享"
             report_progress("verify", task=task["taskname"], source=source, query=f"候选 {checked}：定位视频目录")
             if candidate is baseline:
-                print(f"{source}：复核原目录，从实际分享、目录或视频核对作品，作为进度对照")
-            elif needs_work:
-                print(f"{source}：验证历史候选 {checked}，从实际分享、目录或视频核对作品")
+                print(f"{source}：原目录已有匹配的资源帖标题，复核视频进度")
+            elif from_history:
+                print(f"{source}：历史候选 {checked} 已有匹配的资源帖标题，复核视频目录")
             else:
-                print(f"{source}：资源介绍片名匹配，验证候选 {checked} 的有效性并定位最内层视频目录")
+                print(f"{source}：资源帖标题匹配，验证候选 {checked} 的有效性并定位最内层视频目录")
             try:
                 token = self.get_stoken(pwd_id, passcode)
                 stoken = (token.get("data") or {}).get("stoken")
@@ -2089,24 +2032,21 @@ class Quark:
                     print(f"{source}：跳过候选，{share_validation_error(token)}")
                     continue
                 candidate_scan = {"limited": False, "deadline": deadline, "latest": latest}
-                leaves = self._video_leaf_folders(pwd_id, stoken, pdir_fid, candidate_scan, task, aliases,
-                                                  require_work=needs_work)
+                leaves = self._video_leaf_folders(pwd_id, stoken, pdir_fid, candidate_scan, task, aliases)
                 scan["limited"] |= candidate_scan["limited"]
                 if not leaves:
-                    reason = ("分享或目录标注的作品、季度与任务不符" if candidate_scan.get("identity_conflict") else
-                              "历史记录缺少独立资源介绍，分享及目录也未注明作品名" if candidate_scan.get("identity_unconfirmed") else
-                              "目录路径或列表读取未完成" if candidate_scan["limited"] else "分享内未找到视频文件")
+                    reason = "目录路径或列表读取未完成" if candidate_scan["limited"] else "分享内未找到视频文件"
                     print(f"{source}：跳过候选，{reason}")
                 for fid, videos in leaves:
                     if (pwd_id, fid, passcode) in visited:
                         continue
-                    episode_fids = _episode_repair_files(task, videos, required_episodes) if required_episodes is not None else None
+                    episode_fids = _episode_repair_files(task, videos, required_episodes, title_matched=True) if required_episodes is not None else None
                     if required_episodes is not None and not episode_fids:
                         missing += 1
                         continue
                     leaf_url = urllib.parse.urlunsplit(parsed._replace(
                         fragment=f"/list/share/{fid}" if str(fid) != "0" else ""))
-                    basis = "已核对历史分享的作品信息" if needs_work else "按资源介绍匹配，不校验文件名片名"
+                    basis = "按资源帖标题匹配，不校验文件名片名"
                     print(f"{source}：已定位直接含 {len(videos)} 个视频的最内层目录；{basis}")
                     verified = {**candidate, "shareurl": leaf_url,
                             "pwd_id": pwd_id, "passcode": passcode, "pdir_fid": fid, "stoken": stoken,
@@ -2141,12 +2081,12 @@ class Quark:
                 if scan["limited"]:
                     print("部分候选或目录未完成验证，本次选择仅覆盖已核验的结果")
             Config.remember_resources(self.resource_history_path, [{"taskname": task["taskname"],
-                                      "shareurl": best["shareurl"], "search_aliases": aliases}])
+                                      "shareurl": best["shareurl"], "search_aliases": aliases}], matched_task=task)
             return {"success": True, "candidate": best, "error": ""}
         return {"success": False, "candidate": None, "code": "no_match" if found_results else "no_results",
                 "validation_limited": scan["limited"], "missing_in_candidates": missing,
                 "error": "目录读取达到上限或暂不可用，尚未完整确认视频目录" if scan["limited"] else
-                "尚未找到介绍片名匹配且可读取视频目录的资源"}
+                "尚未找到帖子标题匹配且可读取视频目录的资源"}
 
     def _find_verified_resource(self, task, candidates, seen, aliases, visited=None,
                                 max_checked=5, verify_index_title=True, required_episodes=None,
@@ -2390,7 +2330,9 @@ class Quark:
                 # 历史保留验证入口，复查时才能重新取得祖先年份与作品目录；任务仍限定所选子目录。
                 Config.remember_resources(self.resource_history_path, [{"taskname": title, "shareurl": shareurl,
                                                                        "search_aliases": aliases,
-                                                                       **({"source_post": source_post} if source_post else {})}])
+                                                                       **({"source_post": source_post} if source_post else {})}],
+                                          matched_task=task if source_post and resource_description_matches(
+                                              task, {"taskname": source_post["title"]}, aliases) else None)
                 if post_identity and not exact and not combined:
                     print("分享未注明年份：同一资源帖、目录和全部视频完整片名及首季信息一致；年份未确认")
                 episode_fids = None
@@ -2580,7 +2522,7 @@ class Quark:
                 for node in supplement.all_nodes():
                     if node.identifier == supplement.root or not node.data or node.data.get("is_dir"):
                         continue
-                    episode = _resource_episode_number(task, node.data.get("file_name", ""))
+                    episode = _resource_episode_number(task, node.data.get("file_name", ""), title_matched=True)
                     if episode in remaining or (is_media_file(node.data) and not is_video_file(node.data)):
                         tree.create_node(node.tag, f"episode-repair:{candidate['pwd_id']}:{node.identifier}",
                                          parent=tree.root, data=node.data)
@@ -2634,12 +2576,23 @@ class Quark:
             isinstance(entry, dict) and entry.get("to_id") == pwd_id for entry in task.get("repair_history", [])
         )
         check_current = not replacement and (latest or auto_selected) and not task.get("update_subdir_resave_mode")
+        if check_current and auto_selected:
+            from app.sdk.common import normalize_share_url
+            current_url = normalize_share_url(task["shareurl"])
+            if not any(normalize_share_url(r.get("shareurl")) == current_url
+                       and _has_title_evidence(task, r, task.get("search_aliases") or [])
+                       for r in Config.resource_history(self.resource_history_path)):
+                print("旧自动链接尚无匹配的资源帖标题记录，保留原链接，等待重新查帖确认")
+                replacement = None if latest else self.repair_share(task, reason="重新核对资源帖标题")
+                if not replacement:
+                    return False
+                pwd_id, pdir_fid, stoken = replacement["pwd_id"], replacement["pdir_fid"], replacement["stoken"]
+                check_current, repaired = False, True
         updated_tree = self.dir_check_and_save(task, pwd_id, stoken, pdir_fid, scan_state=scan_state,
                                               check_current=bool(check_current), direct_only=bool(replacement))
         no_video = scan_state.get("complete") and not scan_state.get("has_video")
-        conflict = scan_state.get("identity_conflict")
-        if not repaired and (conflict or no_video or is_expired_share({"message": task.get("shareurl_ban", "")})):
-            reason = "当前分享目录与任务不符" if conflict else "分享不含视频" if no_video else "分享已失效"
+        if not repaired and (no_video or is_expired_share({"message": task.get("shareurl_ban", "")})):
+            reason = "分享不含视频" if no_video else "分享已失效"
             replacement = self.repair_share(task, reason=reason)
             if replacement:
                 updated_tree = self.dir_check_and_save(
@@ -2711,8 +2664,7 @@ class Quark:
         if check_current:
             scan = {}
             try:
-                leaves = self._video_leaf_folders(pwd_id, stoken, pdir_fid or 0, scan, task,
-                                                  task.get("search_aliases") or [])
+                leaves = self._video_leaf_folders(pwd_id, stoken, pdir_fid or 0, scan, task)
             except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
                 print(f"原分享目录核验未完成（{type(exc).__name__}），本轮跳过转存")
                 return tree
@@ -2721,8 +2673,7 @@ class Quark:
                     task["shareurl_ban"] = scan["expired_message"]
                 if scan_state is not None:
                     scan_state.update(scan, complete=not scan.get("limited"), has_video=False)
-                reason = ("目录与任务作品或季度冲突" if scan.get("identity_conflict") else
-                          "目录核验未完成" if scan.get("limited") else "没有找到视频目录")
+                reason = "目录核验未完成" if scan.get("limited") else "没有找到视频目录"
                 print(f"原分享{reason}，保留任务链接，本轮跳过转存")
                 return tree
             pdir_fid = leaves[0][0]
@@ -2749,7 +2700,7 @@ class Quark:
         ) > 1
 
         for source_fid, path, source_files in state["directories"]:
-            verified = (_episode_repair_files(task, source_files, set(allowed_episode_fids.values()))
+            verified = (_episode_repair_files(task, source_files, set(allowed_episode_fids.values()), title_matched=True)
                         if allowed_episode_fids is not None else None)
             eligible = []
             for item in source_files:

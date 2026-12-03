@@ -337,7 +337,7 @@ class AutoRepairTests(unittest.TestCase):
             self.assertTrue(self.account.find_valid_resource(self.task, {})["success"])
         self.assertEqual(index.call_count, 2)
 
-    def test_web_fallback_uses_introduction_instead_of_generic_page_title(self):
+    def test_web_fallback_uses_explicit_resource_heading_for_generic_page_title(self):
         candidate = self.candidate(title="网站资源下载 - 今日更新")
         candidate["content"] = "资源名称：测试剧 第二季 (2024)"
         self.web_search.return_value = {"success": True, "data": [candidate]}
@@ -346,7 +346,12 @@ class AutoRepairTests(unittest.TestCase):
         wrong = copy.deepcopy(FILES)
         wrong["data"]["share"]["title"] = "另外一部剧 第二季 (2024)"
         with self.search([]), patch.object(self.account, "get_stoken", return_value=TOKEN), patch.object(self.account, "get_detail", return_value=wrong):
-            self.assertFalse(self.account.find_valid_resource(self.task, {})["success"])
+            self.assertTrue(self.account.find_valid_resource(self.task, {})["success"])
+        for body in ("简介：测试剧 第二季 (2024)", "另一部作品\n相关推荐\n资源名称：测试剧 第二季 (2024)", "#测试剧"):
+            with self.subTest(body=body), self.search([]), patch.object(self.account, "get_stoken") as token:
+                candidate["content"] = body
+                self.assertFalse(self.account.find_valid_resource(self.task, {})["success"])
+                token.assert_not_called()
 
     def test_archive_has_dedicated_verification_budget_and_continues_past_first_batch(self):
         # Three anonymous web hits used to consume the entire shared allowance.

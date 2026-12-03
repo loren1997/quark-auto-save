@@ -35,6 +35,13 @@ class EpisodeRepairTests(unittest.TestCase):
         self.config.start()
         self.addCleanup(self.config.stop)
 
+    def remember_primary_post(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.account.resource_history_path = str(Path(directory.name) / "history.json")
+        verified = qas.apply_media_rename_defaults(copy.deepcopy(self.task))
+        qas.Config.remember_resources(self.account.resource_history_path, [verified], matched_task=verified)
+
     def tree(self):
         tree = Tree()
         tree.create_node(self.task["savepath"], "", data={"is_dir": True})
@@ -117,7 +124,7 @@ class EpisodeRepairTests(unittest.TestCase):
         self.assertTrue(result["candidate"]["shareurl"].endswith(groups[1]))
         self.assertEqual(list(result["candidate"]["episode_fids"].values()), [2])
         self.assertEqual(sum(call.args[0] == "original" for call in tokens.call_args_list), 0)
-        self.assertIn("按资源介绍匹配", self.output.getvalue())
+        self.assertIn("按资源帖标题匹配", self.output.getvalue())
 
     def test_unknown_year_exception_is_only_for_verified_first_season_gap_videos(self):
         ordinary = "[Group] Black Summoner - 02 [WebRip 1080p HEVC].mkv"
@@ -402,6 +409,7 @@ class EpisodeRepairTests(unittest.TestCase):
             self.assertEqual(fids, [sources[share][0]["fid"]])
             existing.append({**sources[share][0], "fid": "saved-" + share})
             return {"code": 0, "data": {"task_id": share}}
+        self.remember_primary_post()
         with patch.object(self.account, "get_stoken", return_value={"status": 200, "data": {"stoken": "token"}}), \
                 patch.object(self.account, "get_detail", side_effect=detail), \
                 patch.object(self.account, "ls_dir", side_effect=lambda *_a, **_k: {"code": 0, "data": {"list": copy.deepcopy(existing)}}), \
@@ -443,7 +451,7 @@ class EpisodeRepairTests(unittest.TestCase):
             qas.Config.remember_resources(self.account.resource_history_path, [{
                 "taskname": self.task["taskname"], "shareurl": "https://pan.quark.cn/s/history",
                 "search_aliases": ["Black Summoner"],
-            }])
+            }], matched_task=self.task)
             with patch.object(self.account, "get_stoken", return_value={"status": 200, "data": {"stoken": "token"}}) as token, \
                     patch.object(self.account, "get_detail", return_value=detail), \
                     patch.object(self.account, "ls_dir", side_effect=lambda *_a, **_k: {"code": 0, "data": {"list": copy.deepcopy(existing)}}), \
@@ -508,6 +516,7 @@ class EpisodeRepairTests(unittest.TestCase):
             self.assertEqual((fid, name), ("saved-second", "黑色召唤师 (2022) S01E02.mkv"))
             existing[-1]["file_name"] = name
             return {"code": 0}
+        self.remember_primary_post()
         with patch.object(self.account, "get_stoken", return_value={"status": 200, "data": {"stoken": "token"}}), \
                 patch.object(self.account, "get_detail", side_effect=detail), \
                 patch.object(self.account, "ls_dir", side_effect=lambda *_a, **_k: {"code": 0, "data": {"list": copy.deepcopy(existing)}}), \
@@ -590,6 +599,7 @@ class EpisodeRepairTests(unittest.TestCase):
             existing.append(video("Black Summoner 02.mkv", "saved-second"))
             return {"code": 0, "data": {"task_id": "save"}}
         before = copy.deepcopy(self.task)
+        self.remember_primary_post()
         with patch.object(self.account, "get_stoken", return_value={"status": 200, "data": {"stoken": "token"}}), \
                 patch.object(self.account, "get_detail", side_effect=detail), \
                 patch.object(self.account, "ls_dir", side_effect=lambda fid, **_k: {"code": 0, "data": {

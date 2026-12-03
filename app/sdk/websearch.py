@@ -589,6 +589,7 @@ class WebSearch:
                 raise SearchError("落地页要求人工验证")
             return body, final_url
 
+        snippet_count = len(results)
         with ThreadPoolExecutor(max_workers=2) as executor:
             jobs = [(item, executor.submit(fetch_page, item)) for item in selected_pages[:max(4, len(first_pages))]]
             for item, future in jobs:
@@ -622,12 +623,16 @@ class WebSearch:
                         results.append(self._entry(item, url, label, content, final_url, source_post))
                 except (SearchError, ValueError) as error:
                     self.errors.append(f"{item['engine']} 落地页: {error}")
-        unique = {}
-        for item in results:
+        unique, linked_on_page = {}, set()
+        for index, item in enumerate(results):
             parts = urlsplit(item["shareurl"])
             key = (parts.path, parts.fragment)
             old = unique.get(key)
-            if old is None or (not old.get("source_post") and item.get("source_post")):
+            # The first fetched page containing the share supersedes its search-result headline.
+            landing = index >= snippet_count and key not in linked_on_page
+            if index >= snippet_count:
+                linked_on_page.add(key)
+            if old is None or (not old.get("source_post") and (landing or item.get("source_post"))):
                 if old and not parts.query and urlsplit(old["shareurl"]).query:
                     item = {**item, "shareurl": old["shareurl"]}
                 unique[key] = item

@@ -246,7 +246,7 @@ def search_web_resources(query, config, refresh=False, failed_engines=None, heal
             "message": "；".join(f"{error['source']}：{error['message']}" for error in errors)}
 
 
-def search_resources(query, config, refresh=False, include_web=True, failed_sources=None, health_path=None):
+def search_resources(query, config, refresh=False, include_web=True, failed_sources=None, health_path=None, preserve_titles=False):
     """聚合网盘索引与公开网页；索引源最多三个 PanSou 与一个 CloudSaver。
 
     PanSou fallback_servers 与 PANSOU_FALLBACK_SERVERS 环境变量为补充源，
@@ -362,11 +362,22 @@ def search_resources(query, config, refresh=False, include_web=True, failed_sour
                        "本次查找已跳过此前失败的来源" if jobs else
                        "没有启用的搜索源，请启用 PanSou、网页搜索或配置 CloudSaver"})
     results.sort(key=candidate_timestamp, reverse=True)
-    unique = {}
+    unique, passwords = {}, {}
+    if preserve_titles:
+        for item in results:
+            parts = urlsplit(item["shareurl"])
+            key = (parts.path.rstrip("/"), parts.fragment)
+            if re.fullmatch(r"pwd=[a-zA-Z0-9]{4,8}", parts.query) and passwords.setdefault(key, parts.query) != parts.query:
+                passwords[key] = None
     for item in results:
         # 同一分享的多个频道可能只有一个提供提取码，优先保留带码链接。
         parts = urlsplit(item["shareurl"])
         key = (parts.path.rstrip("/"), parts.fragment)
+        if preserve_titles:
+            if not parts.query and passwords.get(key):
+                parts = parts._replace(query=passwords[key])
+                item = {**item, "shareurl": parts.geturl()}
+            key += (str(item.get("taskname") or ""), str(item.get("content") or ""), parts.query)
         previous = unique.get(key)
         if previous is None:
             unique[key] = item

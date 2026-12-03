@@ -517,7 +517,7 @@ global.response=async(method,params)=>method==='messages.search'
 const result=await run('作品',1);
 assert.equal(starts,0);assert.equal(result.results[0].url,'https://pan.quark.cn/s/NEW000111111');
 assert.equal(result.bot.channel_posts,1);assert.equal(result.bot.buttons,1);
-assert.equal(window.__qasArchiveReadState.buttonSchema,7);
+assert.equal(window.__qasArchiveReadState.buttonSchema,8);
 assert.equal(window.__qasArchiveReadState.searches.get('作品').id,0);
 assert.equal(calls.filter(c=>c.method==='messages.searchGlobal').length,1);
 """)
@@ -865,9 +865,40 @@ replyOverride=()=>[card(102,'无上神帝','60757'),card(103,'诛仙','60758'),c
 const second=await run('诛仙');assert.equal(starts,1);assert.equal(second.results.length,1);
 assert.equal(second.bot.reply_links,4);assert.equal(second.bot.reply_matched,2);
 assert.equal(second.bot.links,1);assert.equal(second.bot.reply_duplicates,1);
-const hit=second.results[0];assert.equal(hit.url,url);assert.equal(hit.title,'诛仙 第4季');
+const hit=second.results[0];assert.equal(hit.url,url);assert.equal(hit.title,'诛仙 第4季 (2026) 更新中');
 assert.equal(hit.source_url,'https://t.me/publicchannel/12');assert.equal(hit.datetime,post.date);
 assert.ok(hit.content.includes('诛仙 第4季'));assert.equal(second.partial,false);
+""")
+
+    def test_actual_channel_headings_authorize_button_while_tags_and_recommendations_do_not(self):
+        self.run_bot_bridge(r"""
+const titles=['诛仙 第4季 诛仙 最终季 诛仙4 (2026)','诛仙 (2026) 更新至18集'];
+for (const [i,title] of titles.entries()){
+  delete window.__qasArchiveReadState;
+  post.message=i?'[🧸 动漫] '+title:'Rich message';
+  post.rich_message=i?undefined:{_: 'richMessage',blocks:[
+    {_: 'pageBlockPhoto',caption:{_: 'pageCaption',text:{_: 'textEmpty'}}},
+    {_: 'pageBlockHeading1',text:{_: 'textConcat',texts:[
+      {_: 'textPlain',text:'[🧸 动漫] '},{_: 'textBold',text:{_: 'textPlain',text:title}}]}},
+    {_: 'pageBlockParagraph',text:{_: 'textPlain',text:'更新至 18 集'}}]};
+  posts=['[🧸 动漫] 无上神帝 (2020)\n简介：提到诛仙\n#诛仙','🔥 #诛仙 #国漫','[🧸 动漫] #诛仙 #其他作品','推荐：诛仙'].map((text,n)=>({
+    ...post,id:30+n,rich_message:undefined,message:text,
+    reply_markup:{rows:[{buttons:[{_: 'keyboardButtonUrl',url:'https://t.me/Oscar4KBot?start=get99999'}]}]}}));
+  posts.push(post);
+  replyOverride=()=>[reply(102,'资源 ID 59171\nhttps://pan.quark.cn/s/CORRECT00001',{reply_to:{reply_to_msg_id:101}})];
+  const before=starts,res=await run('诛仙');
+  assert.equal(starts,before+1);assert.equal(res.bot.buttons,1);assert.equal(res.results[0].title,title);
+  assert.equal(res.results[0].url,'https://pan.quark.cn/s/CORRECT00001');
+}
+""")
+
+    def test_bot_reply_does_not_assign_channel_title_to_other_links_in_a_list(self):
+        self.run_bot_bridge(r"""
+post.message='[🧸 动漫] 诛仙 第4季 (2026)';
+replyOverride=()=>[reply(102,'诛仙 第4季 · ID 59171 https://pan.quark.cn/s/RIGHT0000001\n无上神帝 https://pan.quark.cn/s/OTHER0000001')];
+const res=await run('诛仙');
+assert.deepEqual(res.results.map(x=>x.url),['https://pan.quark.cn/s/RIGHT0000001']);
+assert.equal(res.results[0].title,'诛仙 第4季 · ID 59171');
 """)
 
     def test_unsupported_or_unarchived_resource_buttons_never_start_a_bot(self):
@@ -1078,6 +1109,16 @@ global.response=async method=>method==='messages.getPinnedDialogs'?emptyPinned()
  :{_: 'messages.messages',messages:[post],users:[user],chats:[]};
 const result=await run('大王饶命');assert.equal(result.results.length,1);
 assert.equal(result.results[0].title,'大王饶命');assert.equal(result.results[0].url,'https://pan.quark.cn/s/RIGHT0000001');
+""")
+
+    def test_multi_work_quark_link_on_recommendation_line_keeps_its_own_heading(self):
+        self.run_bridge(r"""
+const root='https://pan.quark.cn/s/SHARED000001#/list/share/';
+const body='无上神帝\n简介：今日推荐\n诛仙 '+root+'aaaaaaaa\n诛仙 第四季\n#推荐 #无上神帝\n链接：'+root+'bbbbbbbb';
+global.response=async method=>method==='messages.getPinnedDialogs'?emptyPinned():method==='messages.getDialogs'?allDialogs()
+ :{_: 'messages.messages',messages:[message(peers[0],13,body)],users:[user],chats:[]};
+const result=await run('诛仙');
+assert.deepEqual(result.results.map(item=>[item.title,item.url]),[['诛仙 第四季',root+'bbbbbbbb']]);
 """)
 
     def test_rich_index_does_not_assign_a_previous_works_description_to_next_link(self):

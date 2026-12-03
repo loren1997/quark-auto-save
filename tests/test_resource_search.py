@@ -96,6 +96,16 @@ class SearchAdapterTests(unittest.TestCase):
         client = self.pansou({"results": [{"title": "学生会也有洞！ 生徒会にも穴はある (2026)", "content": URL}, {"title": "家庭教育学习书籍", "content": "https://pan.quark.cn/s/wrong"}]})
         self.assertEqual([item["shareurl"] for item in client.search("学生会也有洞 (2026)")], [URL])
 
+    def test_pansou_actual_title_overrides_merged_note_and_query_matches_in_body(self):
+        payload = {"merged_by_type": {"quark": [{"url": URL, "note": "诛仙"}]},
+                   "results": [{"title": "无上神帝", "note": "诛仙", "content": "相关推荐：诛仙", "url": URL}]}
+        self.assertEqual([r["taskname"] for r in self.pansou(payload).search("诛仙")], ["无上神帝"])
+
+    def test_structured_link_title_wins_over_duplicate_post_url(self):
+        payload = {"results": [{"title": "诛仙", "url": URL,
+                                "links": [{"type": "quark", "url": URL, "work_title": "无上神帝"}]}]}
+        self.assertEqual(self.pansou(payload).search("诛仙")[0]["taskname"], "无上神帝")
+
     def test_password_from_another_link_is_not_assigned_to_structured_url(self):
         other = "https://pan.quark.cn/s/other"
         text = f"作品 {other} 提取码: ab12"
@@ -357,6 +367,21 @@ class SharedSearchTests(unittest.TestCase):
         result = search_resources("作品", {})
         self.assertEqual(len(result["data"]), 1)
         self.assertEqual(result["data"][0]["shareurl"], URL + "?pwd=1234")
+
+    @patch("resource_search.CloudSaver")
+    @patch("resource_search.PanSou")
+    def test_automatic_search_preserves_different_source_titles_and_only_shares_one_password_with_exact_folder(self, ps, cs):
+        a, b = URL + "#/list/share/" + "a"*32, URL + "#/list/share/" + "b"*32
+        ps.return_value.search.return_value = [entry(a, "无上神帝", "2026-12-03"), entry(b, "诛仙", "2026-12-02")]
+        cs.return_value.auto_login_search.return_value = {"success": True, "data": []}
+        cs.return_value.clean_search_results.return_value = [
+            entry(a.replace("#", "?pwd=AB12#"), "诛仙 第四季", "2026-12-01")]
+        config = {"source": {"cloudsaver": {"enable": True, "server": "https://cs.example", "token": "x"}}}
+        rows = search_resources("诛仙", config, preserve_titles=True)["data"]
+        self.assertEqual([(r["taskname"], r["shareurl"]) for r in rows],
+                         [("无上神帝", a.replace("#", "?pwd=AB12#")), ("诛仙", b), ("诛仙 第四季", a.replace("#", "?pwd=AB12#"))])
+        self.assertEqual(rows[0]["datetime"], "2026-12-03")
+        self.assertEqual(len(search_resources("诛仙", config)["data"]), 2)
 
     @patch("resource_search.PanSou")
     def test_invalid_input_and_server_are_rejected(self, pansou):

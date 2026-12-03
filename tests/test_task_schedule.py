@@ -96,6 +96,8 @@ class TaskScheduleTests(unittest.TestCase):
             saved = qas.Config.read_json(config_path)["tasklist"][0]
             self.assertEqual(saved["shareurl"], candidate["shareurl"])
             self.assertNotIn("startfid", saved)
+            # The mocked successful search above normally persists its verified title and leaf.
+            qas.Config.remember_resources(qas.Config.resource_history_path(config_path), [saved], matched_task=saved)
             self.clock.now.return_value = datetime(2026, 11, 13, 16)
             qas.main()  # A second scheduled invocation the same day.
             self.assertEqual(find.call_count, 2)

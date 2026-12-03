@@ -52,9 +52,16 @@ def share_introductions(text):
     for link, key in matches:
         block = text[start:link.start()].rsplit("\x1e", 1)[-1]
         lines = [line.strip() for line in block.splitlines() if line.strip()]
+        # A synopsis or recommendation can mention another work directly above the URL.
+        for i, line in enumerate(lines):
+            if re.match(r"^(?:#|(?:简介|描述|标签|剧情介绍|相关推荐|同类推荐)\s*[:：])", line):
+                lines = lines[:i]
+                break
         if lines and re.fullmatch(r"(?:夸克(?:网盘)?|下载(?:地址)?|(?:资源)?链接)\s*[:：]?", lines[-1]):
             lines.pop()
-        label = lines[-1] if lines else ""
+        # Keep the entry heading; a later body line may itself be another exact film title.
+        label = next((line for line in lines if not re.fullmatch(
+            r"(?:资源合集|资源清单|合集|(?:提取码|访问码)\s*[:：]\s*[A-Za-z0-9]{4})", line)), "")
         if label and key not in labels:
             labels[key] = label
         start = link.end()

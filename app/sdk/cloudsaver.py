@@ -1,6 +1,6 @@
 import re
 import requests
-from .common import extract_share_urls, iso_to_cst, normalize_share_url
+from .common import extract_share_urls, iso_to_cst, normalize_share_url, share_introductions, share_location
 
 
 class CloudSaver:
@@ -120,8 +120,6 @@ class CloudSaver:
         Returns:
             list: 夸克网盘链接列表
         """
-        pattern_title = r"(名称|标题)[：:]?(.*)"
-        pattern_content = r"(描述|简介)[：:]?(.*)(链接|标签)"
         clean_results = []
         link_array = set()
         for channel in search_results:
@@ -131,11 +129,10 @@ class CloudSaver:
             for item in items if isinstance(items, list) else []:
                 if not isinstance(item, dict):
                     continue
-                title = str(item.get("title") or "")
-                if match := re.search(pattern_title, title, re.DOTALL):
-                    title = match.group(2)
+                title = str(item.get("title") or "").replace('<mark class="highlight">', "").replace("</mark>", "")
+                title = re.sub(r"^\s*(?:名称|标题)\s*[:：]\s*", "", title, count=1)
                 title = title.replace("&amp;", "&").strip()
-                content = str(item.get("content") or "")
+                content = str(item.get("content") or "").replace('<mark class="highlight">', "").replace("</mark>", "").strip()
                 text_urls = extract_share_urls(title + "\n" + content)
                 urls = []
                 structured = item.get("cloudLinks") or []
@@ -148,9 +145,8 @@ class CloudSaver:
                         if url and url not in urls:
                             urls.append(url)
                 urls.extend(url for url in text_urls if url not in urls)
-                if match := re.search(pattern_content, content, re.DOTALL):
-                    content = match.group(2)
-                content = content.replace('<mark class="highlight">', "").replace("</mark>", "").strip()
+                multiple = len({share_location(url) for url in urls}) > 1
+                labels = (share_introductions(content) or {}) if multiple else {}
                 pubdate = iso_to_cst(item["pubDate"]) if item.get("pubDate") else ""
                 for url in urls:
                     if url in link_array:
@@ -158,8 +154,8 @@ class CloudSaver:
                     link_array.add(url)
                     clean_results.append({
                         "shareurl": url,
-                        "taskname": title,
-                        "content": content,
+                        "taskname": labels.get(share_location(url), "") if multiple else title,
+                        "content": "" if multiple else content,
                         "datetime": pubdate,
                         "tags": item.get("tags", []),
                         "channel": item.get("channelId") or channel.get("channelId") or "",

@@ -322,6 +322,18 @@ class WebSearchTests(unittest.TestCase):
         self.assertEqual(rows[0]["source_post"], {"page_url": page_url, "title": "作品 2026", "shareurl": URL})
 
     @patch("app.sdk.websearch._validate_url", return_value="example.com")
+    def test_landing_page_title_outranks_same_share_in_search_excerpt(self, validate):
+        page = "https://example.com/post"
+        def fetch(url, deadline):
+            if "bing.com" in url:
+                return (f"<rss><channel><item><title>诛仙</title><link>{page}</link>"
+                        f"<description>诛仙 {URL} 提取码 AA11</description></item></channel></rss>", url)
+            return f"<title>无上神帝</title><p>相关作品：诛仙</p><a href='{URL}'>夸克</a>", page
+        self.client._fetch = Mock(side_effect=fetch)
+        rows = self.client.search("诛仙", failed_engines={"Meijusou", "PansoVIP", "DuckDuckGo", "Google", "Sogou"})
+        self.assertEqual([(r["taskname"], r["shareurl"]) for r in rows], [("无上神帝", URL + "?pwd=AA11")])
+
+    @patch("app.sdk.websearch._validate_url", return_value="example.com")
     def test_all_six_sources_get_one_landing_page_with_a_bounded_budget(self, validate):
         def fetch(url, deadline):
             if url.startswith("https://www.panso.vip/search?"):
