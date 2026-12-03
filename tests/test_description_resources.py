@@ -71,6 +71,49 @@ class DescriptionResourceTests(unittest.TestCase):
         with patch.object(self.q, "get_detail", return_value=listing(video("改写的文件名 (1999) S02E01.mkv"))):
             self.assertTrue(self.find()["success"])
 
+    def test_wrong_show_rejected_at_root_and_in_deep_link(self):
+        self.task["taskname"] = "诛仙(2022)"
+        row = {**self.row, "taskname": "诛仙 第四季"}
+        fid = "b" * 32
+        wrong = folder(fid, "W 嘸仩鉮渧 [更新至662集]")
+        for fragment, detail in (
+            ("", listing(wrong)),
+            ("", listing(video("01.mkv"), share={"title": "W 嘸仩鉮渧 [更新至655集]"})),
+            ("#/list/share/" + fid, listing(video("01.mkv"), full_path=[wrong])),
+            ("#/list/share/" + fid, listing(video("01.mkv"), full_path=[{**wrong, "fid": "a" * 32}, folder(fid, "4K")])),
+        ):
+            with self.subTest(fragment=fragment, detail=detail), patch.object(self.q, "get_detail", return_value=detail) as fetch:
+                self.assertFalse(self.find([{**row, "shareurl": row["shareurl"] + fragment}])["success"])
+                self.assertEqual(fetch.call_count, 1)
+                self.assertIn("季度与任务不符", self.logs.getvalue())
+
+    def test_collection_prefers_right_work_and_season_over_wrong_or_unlabelled_folders(self):
+        a, b, c, d, e = (letter * 32 for letter in "abcde")
+        tree = {0: listing(folder(a, "无上神帝"), folder(b, "一念永恒"), folder(e, "资源"), share={"title": "国漫合集"}),
+                b: listing(folder(c, "S03"), folder(d, "S04")), d: listing(video("01.mkv")),
+                e: listing(video("01.mkv"))}
+        with patch.object(self.q, "get_detail", side_effect=lambda _p, _s, fid, **kw: tree[fid]):
+            self.assertEqual(self.find()["candidate"]["pdir_fid"], d)
+
+    def test_deep_link_must_have_authentic_complete_path_and_preserves_anonymous_names(self):
+        self.task["taskname"] = "诛仙(2022)"
+        fid = "b" * 32
+        row = {**self.row, "taskname": "诛仙 第四季", "shareurl": self.row["shareurl"] + "#/list/share/" + fid}
+        for path, expected in (([], False), ([folder("c" * 32, "诛仙")], False),
+                               ([folder(fid, "诛-6784648")], True)):
+            def read(_p, _t, location, **_kw):
+                return (listing(video("17 4K.mp4"), share={"title": "诛-6784648"}, full_path=path)
+                        if location == fid else listing(folder(fid, "诛-6784648")))
+            with self.subTest(path=path), patch.object(self.q, "get_detail", side_effect=read) as fetch:
+                self.assertEqual(self.find([row])["success"], expected)
+                self.assertEqual(fetch.call_args_list[0].kwargs["fetch_share_full_path"], 1)
+
+    def test_sibling_season_dirs_work_with_only_an_introduction_for_the_title(self):
+        old, wanted = "b" * 32, "c" * 32
+        tree = {0: listing(folder(old, "第三季"), folder(wanted, "第四季")), wanted: listing(video("001.mp4"))}
+        with patch.object(self.q, "get_detail", side_effect=lambda _p, _s, fid, **kw: tree[fid]):
+            self.assertEqual(self.find()["candidate"]["pdir_fid"], wanted)
+
     def test_nonmatching_description_does_not_request_token(self):
         result = self.find([{**self.row, "taskname": "其他作品"}])
         self.assertFalse(result["success"])
@@ -119,17 +162,62 @@ class DescriptionResourceTests(unittest.TestCase):
         self.assertTrue(result["validation_limited"])
         self.assertLessEqual(fetch.call_count, 13)
 
-    def test_deleted_task_can_reuse_history_leaf_without_outer_directory(self):
+    def test_deleted_task_can_reuse_history_leaf_with_matching_server_path(self):
         with tempfile.TemporaryDirectory() as directory:
             self.q.resource_history_path = os.path.join(directory, "history.json")
             leaf = "b" * 32
-            with patch.object(self.q, "get_detail", side_effect=[listing(folder(leaf)), listing(video())]):
+            named = folder(leaf, "一念永恒")
+            with patch.object(self.q, "get_detail", side_effect=[listing(named), listing(video())]):
                 self.assertTrue(self.find()["success"])
-            with patch.object(self.q, "get_detail", return_value=listing(video())) as fetch, \
+            with patch.object(self.q, "get_detail", side_effect=[listing(video(), full_path=[named]), listing(named)]) as fetch, \
                     patch("resource_search.search_resources", side_effect=AssertionError("history should suffice")):
                 result = self.q.find_valid_resource(self.task, {})
             self.assertTrue(result["success"])
-            self.assertEqual(fetch.call_args.args[2], leaf)
+            self.assertEqual(fetch.call_args_list[0].args[2], leaf)
+
+    def test_history_taskname_alone_cannot_validate_neutral_folder_but_same_live_url_can(self):
+        row = {"taskname": self.task["taskname"], "shareurl": self.row["shareurl"]}
+        for hits in ([], [self.row]):
+            with self.subTest(hits=len(hits)), patch.object(qas.Config, "resource_history", return_value=[row]), \
+                    patch.object(self.q, "get_detail", return_value=listing(video("01.mkv"))), \
+                    patch("resource_search.search_resources", return_value={"success": True, "data": hits}) as lookup, \
+                    patch("resource_search.search_web_resources", return_value={"success": True, "data": []}):
+                result = self.q.find_valid_resource(self.task, {})
+                self.assertTrue(lookup.called)
+                self.assertEqual(result["success"], bool(hits))
+
+    def test_mixed_share_cannot_lend_its_title_to_anonymous_siblings_for_gap_repair(self):
+        a, b, c = ("a" * 32, "b" * 32, "c" * 32)
+        unknown = folder(c, "4K")
+        tree = {0: listing(folder(a, "一念永恒"), folder(b, "其他作品"), unknown, share={"title": "一念永恒"}),
+                a: listing(video("01.mkv")), c: listing(video("02.mkv"), share={"title": "一念永恒"}, full_path=[unknown])}
+        for fragment in ("", "#/list/share/" + c):
+            row = {**self.row, "shareurl": self.row["shareurl"] + fragment}
+            with self.subTest(fragment=fragment), patch.object(self.q, "get_detail", side_effect=lambda _p, _s, fid, **kw: tree[fid]):
+                self.assertFalse(self.find([row], required_episodes={2})["success"])
+
+    def test_post_from_another_leaf_cannot_authorize_neutral_history_folder(self):
+        root, a, b = self.row["shareurl"], "a" * 32, "b" * 32
+        leaf = folder(a, "4K")
+        url = root + "#/list/share/" + a
+        tree = {0: listing(leaf), a: listing(video("01.mkv"), full_path=[leaf])}
+        for post_leaf in (a, b):
+            row = {"taskname": self.task["taskname"], "shareurl": url, "source_post": {
+                "title": "一念永恒", "page_url": "https://meijusou.com/post/abc123",
+                "shareurl": root + "#/list/share/" + post_leaf}}
+            with self.subTest(post_leaf=post_leaf), patch.object(self.q, "get_detail", side_effect=lambda _p, _s, fid, **kw: tree[fid]):
+                result = self.q._find_described_video_resource(self.task, [row], set(), [], set(), 5, None, from_history=True)
+                self.assertEqual(result["success"], post_leaf == a)
+
+    def test_history_filename_evidence_requires_every_video_to_match_work_configured_season_and_year(self):
+        row = {"taskname": self.task["taskname"], "shareurl": self.row["shareurl"]}
+        correct = "一念永恒 S04E01 (2020).mkv"
+        for other, expected in (("一念永恒 S04E02 (2020).mkv", True), ("02.mkv", False),
+                                ("其他作品 S04E02 (2020).mkv", False), ("一念永恒 S03E02 (2020).mkv", False),
+                                ("一念永恒 S04E02 (2021).mkv", False), ("一念永恒 S04E02.mkv", False)):
+            with self.subTest(other=other), patch.object(self.q, "get_detail", return_value=listing(video(correct), video(other))):
+                result = self.q._find_described_video_resource(self.task, [row], set(), [], set(), 5, None, from_history=True)
+                self.assertEqual(result["success"], expected)
 
     def test_api_errors_are_distinct_and_never_echo_secrets(self):
         for response, expected in (({"status": 400, "code": 41001, "message": "分享已取消 SECRET"}, "明确取消"),
@@ -143,6 +231,16 @@ class DescriptionResourceTests(unittest.TestCase):
 
 
 class ShareTokenProtocolTests(unittest.TestCase):
+    def test_second_listing_page_without_metadata_preserves_first_page_ancestry(self):
+        q, parent = qas.Quark(), folder("f" * 32, "无上神帝")
+        first = {**listing(video("01.mkv"), full_path=[parent], share={"title": "国漫"}), "metadata": {"_total": 2}}
+        second = {**listing(video("02.mkv")), "metadata": {"_total": 2}}
+        with patch.object(q, "_send_request", side_effect=[Mock(json=Mock(return_value=row)) for row in (first, second)]):
+            result = q.get_detail("share", "token", parent["fid"], _fetch_share=1, fetch_share_full_path=1)
+        self.assertTrue(result["data"]["listing_complete"])
+        self.assertEqual(result["data"]["full_path"], [parent])
+        self.assertEqual(result["data"]["share"], {"title": "国漫"})
+
     def test_http_error_and_non_json_are_not_successful_tokens(self):
         q = qas.Quark()
         for status, payload in ((403, {"status": 200, "data": {"stoken": "SECRET"}}), (502, None)):

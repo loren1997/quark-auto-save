@@ -34,13 +34,39 @@ def normalize_share_url(value, password="", context=""):
         return ""
 
 
+_SHARE_URL = re.compile(r"https?://pan\.quark\.cn/s/([A-Za-z0-9]+)(?:/[A-Za-z0-9/_-]*)?(?:\?[A-Za-z0-9%_=&.-]+)?(?:#[A-Za-z0-9/_?=&%-]+)?")
+
+
+def share_location(url):
+    parts = urlsplit(normalize_share_url(url))
+    return parts.path, parts.fragment.rstrip("/")
+
+
+def share_introductions(text):
+    """On multi-share pages scope each title to its link, before truncating the page."""
+    text = html.unescape(text)
+    matches = [(match, share_location(match[0])) for match in _SHARE_URL.finditer(text)]
+    if len({key for _, key in matches}) < 2:
+        return None
+    labels, start = {}, 0
+    for link, key in matches:
+        block = text[start:link.start()].rsplit("\x1e", 1)[-1]
+        lines = [line.strip() for line in block.splitlines() if line.strip()]
+        if lines and re.fullmatch(r"(?:夸克(?:网盘)?|下载(?:地址)?|(?:资源)?链接)\s*[:：]?", lines[-1]):
+            lines.pop()
+        label = lines[-1] if lines else ""
+        if label and key not in labels:
+            labels[key] = label
+        start = link.end()
+    return labels
+
+
 def extract_share_urls(text):
     """从公开搜索结果正文提取链接；提取码只关联其后、下一链接前的短文本。"""
     if not isinstance(text, str):
         return []
     text = html.unescape(text[:100000])
-    pattern = r"https?://pan\.quark\.cn/s/[A-Za-z0-9]+(?:/[A-Za-z0-9/_-]*)?(?:\?[A-Za-z0-9%_=&.-]+)?(?:#[A-Za-z0-9/_?=&%-]+)?"
-    matches = list(re.finditer(pattern, text))[:50]
+    matches = list(_SHARE_URL.finditer(text))[:50]
     urls = []
     for match in matches:
         following = text[match.end():match.end() + 120]

@@ -21,7 +21,7 @@ from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
 from urllib3.exceptions import HTTPError as TransportError, NewConnectionError, ProtocolError, ReadTimeoutError
 from urllib3.util.connection import create_connection
 
-from .common import SearchError, extract_share_urls, normalize_share_url
+from .common import SearchError, extract_share_urls, normalize_share_url, share_introductions, share_location
 from .channel_search import channel_queries, channel_results
 from .source_health import SourceHealth
 from run_progress import report_progress
@@ -123,8 +123,6 @@ class _Page(HTMLParser):
             self._title = True
         if tag == "a":
             self._anchor = {"url": attrs.get("href") or "", "class": attrs.get("class") or "", "text": []}
-            if "pan.quark.cn/s/" in self._anchor["url"]:
-                self.text.append(" " + self._anchor["url"] + " ")
         if tag in ("p", "div", "li", "tr"):
             self.text.append("\x1e")
         elif tag == "br":
@@ -137,6 +135,8 @@ class _Page(HTMLParser):
             self._title = False
         if tag == "a" and self._anchor is not None:
             self.links.append({**self._anchor, "text": "".join(self._anchor["text"]).strip()})
+            if "pan.quark.cn/s/" in self._anchor["url"]:
+                self.text.append(" " + self._anchor["url"] + " ")
             self._anchor = None
         if tag in ("p", "div", "li", "tr"):
             self.text.append("\x1e")
@@ -558,8 +558,15 @@ class WebSearch:
             except SearchError as error:
                 self.errors.append(f"{item['engine']} 落地页: {error}")
                 continue
-            for url in extract_share_urls(item["url"] + " " + item["snippet"]):
-                results.append(self._entry(item, url, item["title"], item["snippet"], item["url"]))
+            snippet = item["snippet"]
+            labels = share_introductions(snippet)
+            urls = extract_share_urls(item["url"] + " " + snippet)
+            if urlsplit(item["url"]).hostname == "pan.quark.cn":
+                urls = [url for url in urls if share_location(url) == share_location(item["url"])]
+            for url in urls:
+                label = labels.get(share_location(url), "") if labels is not None else item["title"]
+                if label:
+                    results.append(self._entry(item, url, label, label if labels is not None else snippet, item["url"]))
             if item["url"] not in seen and urlsplit(item["url"]).hostname != "pan.quark.cn":
                 seen.add(item["url"])
                 pages.append(item)
@@ -601,13 +608,18 @@ class WebSearch:
                     if item["engine"] == "PansoVIP":
                         if parts.netloc != "www.panso.vip" or not re.fullmatch(r"/doc/[A-Za-z0-9]{1,100}", parts.path):
                             raise SearchError("盘搜VIP文档地址格式异常")
-                        allowed = {urlsplit(link).path for anchor in page.links
+                        allowed = {share_location(link) for anchor in page.links
                                    if "jump-link" in anchor["class"].split()
                                    and (link := normalize_share_url(anchor["url"]))}
-                        links = [link for link in links if urlsplit(link).path in allowed]
+                        links = [link for link in links if share_location(link) in allowed]
+                    labels = share_introductions(text) if len({share_location(link) for link in links}) > 1 else None
                     for url in links:
+                        label = labels.get(share_location(url), "") if labels is not None else title
+                        if not label:
+                            continue
                         source_post = {"page_url": final_url, "title": post, "shareurl": url} if post else None
-                        results.append(self._entry(item, url, title, text.replace("\x1e", "\n")[:1000], final_url, source_post))
+                        content = label if labels is not None or item["engine"] == "PansoVIP" else text.replace("\x1e", "\n")[:1000]
+                        results.append(self._entry(item, url, label, content, final_url, source_post))
                 except (SearchError, ValueError) as error:
                     self.errors.append(f"{item['engine']} 落地页: {error}")
         unique = {}

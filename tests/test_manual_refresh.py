@@ -115,6 +115,36 @@ class ManualRefreshTests(unittest.TestCase):
             result = self.account.find_valid_resource(self.task, {}, latest=True)
         self.assertEqual(result["candidate"]["pwd_id"], "original1234")
 
+    def test_latest_run_skips_wrong_search_hit_and_mislabeled_share_before_saving(self):
+        self.task.update(taskname="诛仙(2022)", shareurl="https://pan.quark.cn/s/foreignshare")
+        hits = [
+            {**self.row("firstresult1", "2026-12-02"), "taskname": "无上神帝 (2020)", "content": "推荐：诛仙"},
+            {**self.row("foreignshare", "2026-12-01"), "taskname": "诛仙 第4季"},
+            {**self.row("correctshare", "2026-11-29"), "taskname": "诛仙 第4季 (2026)"},
+        ]
+        folder = "a" * 32
+
+        def listing(share, token, fid, **kwargs):
+            if fid == folder:
+                files = [{"fid": "v", "file_name": "17 4K.mp4", "dir": False}]
+            else:
+                label = "W 嘸仩鉮渧 [更新至662集]" if share == "foreignshare" else "诛-6784648"
+                files = [{"fid": folder, "file_name": label, "dir": True}]
+            return {"code": 0, "data": {"list": files}}
+
+        with patch("resource_search.search_telegram_resources",
+                   return_value={"success": True, "data": hits, "partial": False}), \
+                patch("resource_search.search_resources", return_value={"success": True, "data": []}), \
+                patch("resource_search.search_web_resources", return_value={"success": True, "data": []}), \
+                patch.object(qas, "CONFIG_DATA", {"source": {"telegram_web": {"enable": True}}}), \
+                patch.object(qas.Config, "resource_history", return_value=[]), patch.object(qas.Config, "remember_resources"), \
+                patch.object(self.account, "get_stoken", return_value=self.token) as tokens, \
+                patch.object(self.account, "get_detail", side_effect=listing):
+            self.account.do_save_task(self.task, latest=True)
+        self.assertEqual([entry.args[0] for entry in tokens.call_args_list], ["foreignshare", "correctshare"])
+        self.assertEqual(self.task["shareurl"], "https://pan.quark.cn/s/correctshare#/list/share/" + folder)
+        self.assertEqual(self.transfer.call_args.args[1:4], ("correctshare", "original-token", folder))
+
     def test_archive_refresh_only_first_page_and_timestamp_competes_with_other_sources(self):
         _, _, archive = self.search_setup([self.row("olderindex12", "2026-11-20")], archive=[
             {"success": True, "data": [self.row("olderarchive", "2026-11-19")], "partial": True},

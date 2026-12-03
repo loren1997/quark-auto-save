@@ -19,11 +19,11 @@ async ({query, limit, timeout, refresh = false}) => {
     state.botJobs = new Map();
   }
   // Re-read posts skipped by the old button parser, retaining already-started bot requests.
-  if (state.buttonSchema !== 4) {
+  if (state.buttonSchema !== 5) {
     state.searches = new Map();
-    state.buttonSchema = 4;
+    state.buttonSchema = 5;
     for (const job of state.botJobs?.values() || []) {
-      if (job.started && !job.replies) { job.failed = false; job.polls = 0; job.waitUntil = Date.now() + 45000; }
+      if (job.started) { delete job.replies; job.failed = false; job.polls = 0; job.waitUntil = Date.now() + 45000; }
     }
   }
   const botJobs = state.botJobs ||= new Map();
@@ -156,6 +156,22 @@ async ({query, limit, timeout, refresh = false}) => {
     return result;
   }
   const messageText = message => [String(message.message || ''), richContent(message).text].filter(Boolean).join('\n');
+  // Oscar search also matches the synopsis, hashtags and recommendations underneath a different work.
+  const headingOf = text => (text.split(/\r?\n/).find(s => s.trim()) || '').normalize('NFKC')
+    .replace(/[\u200b-\u200f\ufeff]/g, '').trim().replace(/^[^\p{L}\p{N}\[【《]+/u, '')
+    .replace(/^(?:[\[【]\s*(?:[^\p{L}\p{N}]*\s*(?:动漫|动画|剧集|电影|电视剧|国漫|番剧)|\d{4}-\d\d-\d\d)\s*[\]】]\s*)+/u, '')
+    .replace(/^(?:资源名称|名称|片名|标题)\s*[:：]\s*/u, '').replace(/^[《【#]+/u, '').toLowerCase();
+  const needle = query.normalize('NFKC').trim().toLowerCase().replace(/\s+(?:第?\d+集|\d{2,3})$/u, '');
+  const matchesHeading = heading => needle && heading.startsWith(needle) &&
+    /^(?:$|[\s\p{P}\p{S}]|第[\d零一二三四五六七八九十]+[季部集]|全集|更新至|全\d+集|\d+(?:\s*[(（]|$))/u.test(heading.slice(needle.length));
+  function headingSeason(heading) {
+    const marker = heading.match(/第\s*([\d一二三四五六七八九十]+)\s*[季部]|\b(?:season\s*|s)(\d{1,2})\b/i);
+    if (!marker) return null;
+    const value = marker[1] || marker[2], digits = '零一二三四五六七八九';
+    if (/^\d+$/.test(value)) return Number(value);
+    const [ten, unit] = value.split('十');
+    return unit === undefined ? digits.indexOf(ten) : (ten ? digits.indexOf(ten) : 1) * 10 + digits.indexOf(unit);
+  }
   const buttons = message => [...(message.reply_markup?.rows || []).flatMap(row => row.buttons || []),
     ...richContent(message).buttons]
     .filter(button => button && typeof button === 'object').map(button => {
@@ -185,7 +201,9 @@ async ({query, limit, timeout, refresh = false}) => {
     const text = messageText(post), urls = shares(message);
     // A multi-work index must associate each link with its own introduction before truncation.
     const contexts = new Map();
-    if (!priority && new Set(urls.map(url => new URL(url).pathname)).size > 1) {
+    const locationKey = raw => { const url = new URL(raw); return url.pathname + url.hash; };
+    const multiple = !priority && new Set(urls.map(locationKey)).size > 1;
+    if (multiple) {
       let body = text;
       for (const e of [...(message.entities || [])].sort((a, b) => b.offset - a.offset)) {
         if (e._ === 'messageEntityTextUrl' && Number.isInteger(e.offset) && Number.isInteger(e.length)
@@ -200,16 +218,15 @@ async ({query, limit, timeout, refresh = false}) => {
         const label = body.slice(Math.max(end, body.lastIndexOf('\n', link.index - 1) + 1), link.index).trim();
         const intro = label && !/^(?:夸克|链接|連結|地址|下载|下载地址|链接地址|夸克网盘|资源链接)\s*[:：]?$/u.test(label)
           ? label : body.slice(end, link.index).split(/\n\s*\n/).pop().trim();
-        const path = new URL(link[0]).pathname;
+        const path = locationKey(link[0]);
         if (!contexts.has(path)) contexts.set(path, intro);
         end = link.index + link[0].length;
       }
     }
-    const normalized = value => String(value).normalize('NFKC').replace(/[\s\p{P}\p{S}]+/gu, '').toLowerCase();
     for (const url of urls) {
       if (search.urls.has(url)) continue;
-      const intro = contexts.size ? contexts.get(new URL(url).pathname) || '' : text;
-      if (contexts.size && !normalized(intro).includes(normalized(query))) continue;
+      const intro = multiple ? contexts.get(locationKey(url)) || '' : text;
+      if (multiple && !matchesHeading(headingOf(intro))) continue;
       search.urls.add(url);
       const title = intro.split('\n').map(s => s.trim()).find(s => s && !/^https?:\/\//.test(s)) || entity.title || '';
       const candidate = {title: title.slice(0,240), url, content: intro.slice(0,1600), source_type: 'telegram_web',
@@ -259,6 +276,19 @@ async ({query, limit, timeout, refresh = false}) => {
     }
     activeJob = job;
     try {
+      const postSeason = headingSeason(headingOf(messageText(item.post)));
+      const matchesReply = m => {
+        const heading = headingOf(messageText(m)), season = headingSeason(heading);
+        const id = heading.match(/\bID\s*[:：#]?\s*(\d+)\b/i)?.[1];
+        const replyTo = m.reply_to?.reply_to_msg_id;
+        if ((id && id !== job.payload.slice(3)) || (replyTo && job.requestId && replyTo !== job.requestId)
+          || (postSeason !== null && season !== null && postSeason !== season)) return false;
+        if (matchesHeading(heading)) return true;
+        // Replies with no title must identify the exact resource or the corresponding /start message.
+        const label = heading.split(/https?:\/\//i, 1)[0].replace(/\bID\s*[:：#]?\s*\d+\b/ig, '').trim();
+        return /^(?:资源(?:链接)?|夸克(?:网盘)?|链接)?[\s\p{P}\p{S}]*$/u.test(label) &&
+          Boolean(id || (job.requestId && replyTo === job.requestId));
+      };
       if (!job.replies && !job.failed) {
         const resolved = await invoke('contacts.resolveUsername', {username: 'Oscar4KBot'});
         const user = (resolved.users || []).find(u => u._ === 'user' && u.id === resolved.peer?.user_id);
@@ -288,7 +318,6 @@ async ({query, limit, timeout, refresh = false}) => {
           job.requestId = (started.updates || []).map(u => u.message).find(m => m?.pFlags?.out
             && key(m.peer_id) === `u:${user.id}` && m.message === `/start ${job.payload}`)?.id;
         }
-        const normalize = value => String(value).normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
         // Poll once per paced search batch; other archived chats must not wait for this bot.
         const response = await history(job.baseline);
         if (!Array.isArray(response.messages)) throw {type: 'BOT_UNAVAILABLE'};
@@ -298,14 +327,12 @@ async ({query, limit, timeout, refresh = false}) => {
         bot.reply_rich += fresh.filter(m => m.rich_message?._ === 'richMessage').length;
         const linked = fresh.filter(m => shares(m).length);
         bot.reply_links += linked.length;
-        const replies = linked.filter(m => job.requestId && m.reply_to?.reply_to_msg_id === job.requestId
-          || normalize(query) && normalize(messageText(m)).includes(normalize(query))
-          || new RegExp('\\bID\\s*[:：#]?\\s*' + job.payload.slice(3) + '(?![0-9])', 'i').test(messageText(m)));
+        const replies = linked.filter(matchesReply);
         if (replies.length) job.replies = replies;
         if (!job.replies && (++job.polls >= 15 || Date.now() >= job.waitUntil)) job.failed = true;
       }
       if (job.replies) {
-        for (const reply of job.replies) addShares(reply, item.post, entity, true);
+        for (const reply of job.replies.filter(matchesReply)) addShares(reply, item.post, entity, true);
         search.botPending.shift();
       } else if (job.failed) { bot.failed++; search.botPending.shift(); }
     } catch (error) {
@@ -347,6 +374,7 @@ async ({query, limit, timeout, refresh = false}) => {
       if (!entity || message._ !== 'message') continue;
       addShares(message, message, entity);
       bot.button_count += buttons(message).length;
+      if (!matchesHeading(headingOf(messageText(message)))) continue;
       for (const button of buttons(message)) {
         const payload = resourcePayload(button);
         if (payload && !search.botSeen.has(payload)) {

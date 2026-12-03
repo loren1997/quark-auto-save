@@ -87,6 +87,32 @@ class MediaTransferTests(unittest.TestCase):
         self.assertEqual(self.saved, [(["v"], "other")])
         repair.assert_called_once()
 
+    def test_fallback_rechecks_deep_link_even_when_the_share_still_opens(self):
+        selected = "a" * 32
+        self.task.update(taskname="诛仙(2022)", replace="{TASKNAME}.S04E{E}.{EXT}",
+                         shareurl=f"https://pan.quark.cn/s/original#/list/share/{selected}")
+        original = self.task["shareurl"]
+        listing = {"code": 0, "data": {"list": [file("v", "01.mp4")], "full_path": [
+            file("b" * 32, "W 嘸仩鉮渧 [更新至662集]", True), file(selected, "4K", True)]}}
+        for latest in (True, False):
+            with self.subTest(latest=latest), patch.object(self.account, "repair_share", return_value=None) as repair, \
+                    patch.object(self.account, "get_detail", return_value=listing) as detail:
+                self.task["repair_history"] = [{"to_id": "original"}]
+                self.assertFalse(self.account.do_save_task(self.task, latest=latest))
+                self.assertEqual(self.task["shareurl"], original)
+                self.assertEqual(self.saved, [])
+                self.renaming.assert_not_called()
+                self.assertTrue(detail.call_args.kwargs["fetch_share_full_path"])
+                repair.assert_called_once()
+
+    def test_verified_leaf_transfers_only_its_own_video_and_subtitle(self):
+        self.source[""].append(file("foreign", "另一部作品", True))
+        self.source["foreign"] = [file("foreign-video", "02.mp4"), file("foreign-subtitle", "02.srt")]
+        candidate = {"pwd_id": "original", "stoken": "token", "pdir_fid": 0}
+        with patch.object(self.account, "repair_share", return_value=candidate):
+            self.account.do_save_task(self.task, latest=True)
+        self.assertEqual(self.saved, [(["v", "s"], "original")])
+
     def test_partial_scan_never_saves_subtitles_or_requests_replacement(self):
         for response in ({"code": 503}, {"code": 0, "data": {"list": [], "truncated": True}}):
             with self.subTest(response=response), patch.object(self.account, "get_detail", side_effect=[

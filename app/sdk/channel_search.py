@@ -3,7 +3,7 @@
 import re
 from urllib.parse import urlencode, urljoin, urlsplit
 
-from .common import SearchError
+from .common import SearchError, share_introductions, share_location
 
 
 DEFAULT_TELEGRAM_CHANNELS = []
@@ -96,8 +96,12 @@ def channel_results(engine, body, url, query):
         if not _relevant(query, content):
             continue
         title = next((line.strip() for line in content.replace("\x1e", "\n").splitlines() if line.strip()), "")
+        labels = share_introductions(content)
         for shareurl in _page_links(content):
-            results.append({"title": title[:200], "url": shareurl, "snippet": content.replace("\x1e", "\n")[:1000],
+            label = labels.get(share_location(shareurl), "") if labels is not None else title
+            if not label:
+                continue
+            results.append({"title": label[:200], "url": shareurl, "snippet": label[:1000] if labels is not None else content.replace("\x1e", "\n")[:1000],
                             "page_url": "https://t.me/" + message["post"]})
     if not page.messages and not re.search(r"tgme_channel_history.*(?:No posts found|No messages found|Nothing found)|tgme_widget_message_service.*No posts found", body, re.S | re.I):
         raise SearchError("Telegram 未返回公开消息列表，频道可能不公开或响应格式已改变")

@@ -192,7 +192,7 @@ class AutoRepairTests(unittest.TestCase):
             self.assertTrue(self.account.find_valid_resource(self.task, {})["success"])
         self.web_search.assert_not_called()
 
-    def test_description_policy_accepts_matching_work_without_filename_season_checks(self):
+    def test_description_rejects_explicitly_wrong_season_before_opening_share(self):
         self.task["taskname"] = "罗小黑战记 第3季"
         wrong, right = self.candidate("wrong", "罗小黑战记 第二季"), self.candidate("right", "罗小黑战记 第三季")
         detail = copy.deepcopy(FILES)
@@ -204,7 +204,7 @@ class AutoRepairTests(unittest.TestCase):
         with patch("resource_search.search_resources", side_effect=search), patch.object(self.account, "get_stoken", return_value=TOKEN) as token, patch.object(self.account, "get_detail", return_value=detail):
             result = self.account.find_valid_resource(self.task, {})
         self.assertTrue(result["success"])
-        token.assert_called_once_with("wrong", "abcd")
+        token.assert_called_once_with("right", "abcd")
 
     def test_numbered_title_only_means_a_season_when_task_explicitly_requires_one(self):
         self.assertTrue(qas.resource_titles_match("大理寺日志 第3季", "大理寺日志3 (2026) 更新至3集"))
@@ -346,7 +346,7 @@ class AutoRepairTests(unittest.TestCase):
         wrong = copy.deepcopy(FILES)
         wrong["data"]["share"]["title"] = "另外一部剧 第二季 (2024)"
         with self.search([]), patch.object(self.account, "get_stoken", return_value=TOKEN), patch.object(self.account, "get_detail", return_value=wrong):
-            self.assertTrue(self.account.find_valid_resource(self.task, {})["success"])
+            self.assertFalse(self.account.find_valid_resource(self.task, {})["success"])
 
     def test_archive_has_dedicated_verification_budget_and_continues_past_first_batch(self):
         # Three anonymous web hits used to consume the entire shared allowance.
@@ -839,7 +839,8 @@ class AutoRepairTests(unittest.TestCase):
         self.assertNotIn("private-token", str(self.task))
         self.assertNotIn("abcd", str(self.task["repair_history"]))
         self.assertEqual(self.task["repair_history"][0]["from_id"], "oldshare")
-        save.assert_called_once_with(self.task, "newshare", "private-token", 0, scan_state={})
+        save.assert_called_once_with(self.task, "newshare", "private-token", 0, scan_state={},
+                                    check_current=False, direct_only=True)
 
     def test_temporary_error_never_searches_or_changes_subscription(self):
         for response in ({"status": 500, "message": "request error"}, {"status": 400, "message": "提取码错误"}, {"status": 401, "message": "登录过期"}):
@@ -890,7 +891,7 @@ class AutoRepairTests(unittest.TestCase):
     def test_expiry_between_token_and_listing_repairs_only_once(self):
         with patch.object(self.account, "get_stoken", return_value=TOKEN), patch.object(self.account, "get_detail", return_value=EXPIRED), patch.object(self.account, "repair_share", return_value={"pwd_id": "new", "stoken": "token", "pdir_fid": 0}) as repair:
             self.account.do_save_task(self.task)
-        repair.assert_called_once_with(self.task)
+        repair.assert_called_once_with(self.task, reason="分享已失效")
 
     def test_detail_gateway_html_and_timeout_are_temporary_errors(self):
         for error in (ValueError("gateway returned HTML"), requests.Timeout("read timeout")):

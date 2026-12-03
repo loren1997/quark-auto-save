@@ -576,13 +576,14 @@ class EpisodeRepairTests(unittest.TestCase):
                 self.assertEqual(len(calls[-1]["exclude_candidates"]), len(calls) - 1)
 
     def test_normal_save_fills_only_two_then_does_not_repeat(self):
+        empty_fid = "a" * 32
         existing = [video(name) for name in ("黑色召唤师 01.mkv", "黑色召唤师 03.mkv", "黑色召唤师 04.mkv", "黑色召唤师 05.mkv", "05.mkv")]
-        existing += [{"fid": "empty-folder", "file_name": "熟肉晚点", "dir": True},
+        existing += [{"fid": empty_fid, "file_name": "熟肉晚点", "dir": True},
                      {"fid": "cover", "file_name": "封面.png", "dir": False, "obj_category": "image"}]
         original = copy.deepcopy(existing)
         other = [video("Black Summoner 02.mkv", "second"), video("02.mp4", "second-duplicate"), video("06.mkv", "sixth")]
         def detail(share, _token, folder, **_kwargs):
-            files = [] if folder == "empty-folder" else (original if share == "original" else other)
+            files = [] if folder == empty_fid else (original if share == "original" else other)
             return {"code": 0, "data": {"share": {"title": "黑色召唤师 (2022)"}, "list": copy.deepcopy(files)}}
         def save(fids, *_args):
             self.assertEqual(fids, ["second"])
@@ -592,7 +593,7 @@ class EpisodeRepairTests(unittest.TestCase):
         with patch.object(self.account, "get_stoken", return_value={"status": 200, "data": {"stoken": "token"}}), \
                 patch.object(self.account, "get_detail", side_effect=detail), \
                 patch.object(self.account, "ls_dir", side_effect=lambda fid, **_k: {"code": 0, "data": {
-                    "list": [] if fid == "empty-folder" else copy.deepcopy(existing)}}), \
+                    "list": [] if fid == empty_fid else copy.deepcopy(existing)}}), \
                 patch.object(self.account, "save_file", side_effect=save) as saving, \
                 patch.object(self.account, "query_task", return_value={"code": 0, "data": {"save_as": {"save_as_top_fids": ["saved-second"]}}}), \
                 patch("resource_search.search_resources", return_value={"success": True, "data": [self.candidate("other")]}) as search:

@@ -516,7 +516,7 @@ global.response=async(method,params)=>method==='messages.search'
 const result=await run('作品',1);
 assert.equal(starts,0);assert.equal(result.results[0].url,'https://pan.quark.cn/s/NEW000111111');
 assert.equal(result.bot.channel_posts,1);assert.equal(result.bot.buttons,1);
-assert.equal(window.__qasArchiveReadState.buttonSchema,4);
+assert.equal(window.__qasArchiveReadState.buttonSchema,5);
 assert.equal(window.__qasArchiveReadState.searches.get('作品').id,0);
 assert.equal(calls.filter(c=>c.method==='messages.searchGlobal').length,1);
 """)
@@ -788,6 +788,7 @@ for(let i=0;i<3;i++){
 
     def test_oscar_ignores_old_unrelated_and_forged_replies(self):
         self.run_bot_bridge(r"""
+post.message='一念永恒 第4季';
 replyOverride=()=>[
  reply(100,'作品 https://pan.quark.cn/s/OLD000111111'),
  reply(102,'其他作品 https://pan.quark.cn/s/OTHER0111111'),
@@ -795,6 +796,22 @@ replyOverride=()=>[
  reply(104,'一念永恒 https://pan.quark.cn/s/OUT000111111',{pFlags:{out:true}}),
  reply(105,'资源 https://pan.quark.cn/s/RIGHT0111111',{reply_to:{reply_to_msg_id:101}})];
 const result=await run('一念永恒');assert.equal(result.results.length,1);assert.ok(result.results[0].url.includes('RIGHT0'));
+""")
+
+    def test_oscar_uses_post_heading_then_checks_reply_title_and_resource_id(self):
+        self.run_bot_bridge(r"""
+post.message='[📺 剧集] 诛仙 第4季 (2026) 更新中';
+const unrelated={...post,id:15,message:'[🧸动漫] 无上神帝 (2020) 更新至662集\n同类推荐：诛仙',
+ reply_markup:{rows:[{buttons:[{_: 'keyboardButtonUrl',url:'https://t.me/Oscar4KBot?start=get99999'}]}]}};
+posts.unshift(unrelated);
+replyOverride=()=>[
+ reply(102,'📺 [2026-11-29] 诛仙 第4季 · ID 60757\nhttps://pan.quark.cn/s/WRONG0111111',{reply_to:{reply_to_msg_id:101}}),
+ reply(103,'📺 [2026-11-29] 无上神帝 · ID 59171\n诛仙\nhttps://pan.quark.cn/s/WRONG0222222'),
+ reply(106,'📺 [2026-11-29] 诛仙 第三季 · ID 59171\nhttps://pan.quark.cn/s/WRONG0333333'),
+ reply(104,'📺 [2026-11-29] 诛仙 第4季 · ID 59171\nhttps://pan.quark.cn/s/RIGHT0111111')];
+const result=await run('诛仙');
+assert.equal(starts,1);assert.equal(result.bot.buttons,1);
+assert.deepEqual(result.results.map(item=>item.url),['https://pan.quark.cn/s/RIGHT0111111']);
 """)
 
     def test_unsupported_or_unarchived_resource_buttons_never_start_a_bot(self):
@@ -985,6 +1002,15 @@ const result=await run('大王饶命',6);
 assert.equal(result.results.length,1);assert.equal(result.results[0].url,'https://pan.quark.cn/s/INDEX0000810');
 assert.equal(result.results[0].title,'大王饶命');assert.equal(result.results[0].content,'大王饶命');
 assert.equal(result.progress.direct_links,1);assert.equal(result.partial,false);
+""")
+
+    def test_multi_work_same_share_folder_fragments_are_kept_separate(self):
+        self.run_bridge(r"""
+const root='https://pan.quark.cn/s/SHARED000001#/list/share/';
+const post=message(peers[0],13,'无上神帝 '+root+'aaaaaaaa\n诛仙 '+root+'bbbbbbbb');
+global.response=async method=>method==='messages.getPinnedDialogs'?emptyPinned():method==='messages.getDialogs'?allDialogs()
+ :{_: 'messages.messages',messages:[post],users:[user],chats:[]};
+const result=await run('诛仙');assert.deepEqual(result.results.map(item=>item.url),[root+'bbbbbbbb']);
 """)
 
     def test_multi_work_hidden_links_are_associated_using_entity_offsets(self):
