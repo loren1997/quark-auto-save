@@ -1168,7 +1168,9 @@
           }
         },
         isSubscribed(item) {
-          const title = item.search_title + (item.year ? ` (${item.year})` : '');
+          const year = item.year || item.premiere_year;
+          const title = year && !/[(（]\s*(?:18|19|20)\d{2}\s*[)）]/.test(item.search_title)
+            ? `${item.search_title} (${year})` : item.search_title;
           return this.formData.tasklist.some(task => task.resource_id === item.id || task.taskname === title);
         },
         discoveryRun(item) {

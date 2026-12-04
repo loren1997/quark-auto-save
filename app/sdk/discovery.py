@@ -267,6 +267,34 @@ def get_search_aliases(entry):
                               if isinstance(value, str) and value.strip() and len(value) <= 200))[:8]
 
 
+def _premiere_year(value):
+    text = str(value or "").strip()
+    if re.fullmatch(r"(?:18|19|20)[0-9]{2}", text):
+        return text
+    try:
+        first_air = date.fromisoformat(re.split(r"[ T]", text, maxsplit=1)[0])
+    except ValueError:
+        return ""
+    return str(first_air.year) if 1800 <= first_air.year < 2100 else ""
+
+
+def get_premiere_year(entry):
+    year = _premiere_year(entry.get("premiere_year")) or _premiere_year(entry.get("year"))
+    season = re.fullmatch(r"bilibili:([1-9][0-9]*)", str(entry.get("id", "")))
+    if year or not season:
+        return year
+    # The timeline dates individual episodes. Only look up this season when subscribing.
+    try:
+        details = _get_json(BILIBILI_SEASON + season[1], deadline=monotonic() + 5)
+        data = details[0] if details else {}
+        published = data.get("publish")
+        if data.get("season_id") == int(season[1]) and isinstance(published, dict):
+            return _premiere_year(published.get("release_date")) or _premiere_year(published.get("pub_time"))
+    except (requests.RequestException, ValueError) as exc:
+        logging.warning("哔哩哔哩首播年份暂不可用 (%s)", type(exc).__name__)
+    return ""
+
+
 def _anime_items(groups, days, today):
     for group in groups:
         if not isinstance(group, dict) or not isinstance(group.get("weekday"), dict):
@@ -293,6 +321,7 @@ def _anime_items(groups, days, today):
                 continue
             seen.add(key)
             collection, rating = item.get("collection") or {}, item.get("rating") or {}
+            premiere_year = _premiere_year(air_date)
             days[weekday - 1]["anime"].append({
                 "id": key, "title": title, "search_title": title,
                 "search_aliases": [name for name in (item.get("name_cn"), item.get("name")) if isinstance(name, str) and name],
@@ -301,7 +330,7 @@ def _anime_items(groups, days, today):
                 "heat": _number(collection.get("doing")) if isinstance(collection, dict) else 0,
                 "heat_label": "Bangumi 在看人数",
                 "rating": _number(rating.get("score")) if isinstance(rating, dict) else 0,
-                "year": str(item.get("air_date") or "")[:4],
+                "year": premiere_year, "premiere_year": premiere_year,
                 "schedule_note": "当季周播表；具体停播、调档以来源为准",
             })
 
@@ -421,6 +450,7 @@ def _tv_items(results, days, warnings, resource_id=None, stale_keys=(), fetch_al
             title = names[0] if names else show["name"]
             rating = show.get("rating") or {}
             category = "donghua" if show["type"] == "Animation" else "tv"
+            premiere_year = _premiere_year(show.get("premiered"))
             for season in sorted({value[0] for value in aired}, key=lambda value: value or 0):
                 numbers = sorted({number for current, number in aired if current == season}, key=lambda value: value or 0)
                 # Only year-numbered seasons are unsuitable for Chinese season matching.
@@ -439,7 +469,8 @@ def _tv_items(results, days, warnings, resource_id=None, stale_keys=(), fetch_al
                     "poster": _poster(show.get("image")), "heat": _number(show.get("weight")),
                     "heat_label": "TVmaze 热度（0–100）",
                     "rating": _number(rating.get("average")) if isinstance(rating, dict) else 0,
-                    "year": str(show.get("premiered") or "")[:4] if category == "tv" and season == 1 else "",
+                    "premiere_year": premiere_year,
+                    "year": premiere_year if category == "tv" and season == 1 else "",
                     "airdate": day["date"],
                     "episodes": [{"season": season, "number": number} for number in numbers],
                     "stale": any((day["date"], key, season, number) in stale_episodes for number in numbers),

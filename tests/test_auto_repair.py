@@ -831,6 +831,26 @@ class AutoRepairTests(unittest.TestCase):
             with self.subTest(title=title), self.search([self.candidate()]), patch.object(self.account, "get_stoken", return_value=TOKEN), patch.object(self.account, "get_detail", side_effect=[folder, FILES]):
                 self.assertFalse(self.account.find_valid_resource(self.task, {})["success"])
 
+    def test_series_premiere_in_task_name_does_not_reject_a_later_seasons_release(self):
+        link = self.candidate()["shareurl"]
+        title = "测试剧 第二季 (2020)"
+        task = dict(self.task, taskname=title, resource_id="tvmaze:77:s2", discovery_premiere_year="2020")
+        with patch.object(self.account, "get_stoken", return_value=TOKEN), \
+                patch.object(self.account, "get_detail", return_value=FILES), \
+                patch.object(qas.Config, "remember_resources") as remember:
+            for kind in ("tvmaze:77:s2", "bilibili:12"):
+                decorated = dict(task, resource_id=kind)
+                self.assertTrue(self.account.verify_resource_link(decorated, link)["success"])
+                self.assertEqual(remember.call_args.args[1][0]["taskname"], title)
+                self.assertNotEqual(qas._title_receipt(decorated, link),
+                                    qas._title_receipt(dict(decorated, taskname="测试剧 第二季"), link))
+            for variant in (dict(task, taskname="测试剧 第二季 (2021)"),
+                            dict(task, discovery_premiere_year=None),
+                            dict(task, resource_id="bangumi:77"),
+                            dict(task, taskname="测试剧 第三季 (2020)")):
+                with self.subTest(variant=variant):
+                    self.assertFalse(self.account.verify_resource_link(variant, link)["success"])
+
     def test_repair_preserves_rules_resumes_save_and_records_no_tokens(self):
         self.task["startfid"] = "old-file-boundary"
         original = copy.deepcopy(self.task)

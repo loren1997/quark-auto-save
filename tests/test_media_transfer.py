@@ -14,6 +14,28 @@ def file(fid, name, directory=False):
 
 
 class MediaTransferTests(unittest.TestCase):
+    def test_2160p_follows_the_task_filter_and_keeps_fixed_output_season(self):
+        self.task.update(taskname="斗罗大陆Ⅱ绝世唐门 (2026)", pattern=r"^.*4K.*\.(mp4|mkv|mov|avi|flv|wmv)$",
+                         replace="{TASKNAME}.S01E{E}.{EXT}")
+        self.source[""] = [
+            file("181", "S02E181.2023.2160p.WEB-DL.H265.DDP2.0.mkv"),
+            file("182", "S02E182.2023.2160p.WEB-DL.H.265.DDP2.0.mkv"),
+            file("low", "S02E181.2023.1080p.WEB-DL.H265.DDP2.0.mkv"),
+        ]
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            self.account.do_save_task(self.task)
+        self.assertEqual(self.saved, [])
+        self.assertIn("跳过 2 个标有 2160p", log.getvalue())
+        self.assertEqual(qas._last_video_episode(self.task, self.source[""], source_season=2), 0)
+        self.task["pattern"] = r"(?i)^.*(?:4k|2160p).*\.(?:mp4|mkv|mov|avi|flv|wmv)$"
+        self.account.do_save_task(self.task)
+        self.assertEqual({item["file_name"] for item in self.target},
+                         {f"斗罗大陆Ⅱ绝世唐门 (2026).S01E{n}.mkv" for n in (181, 182)})
+        self.assertEqual(qas._last_video_episode(self.task, self.source[""]), 0)
+        self.assertEqual(qas._last_video_episode(self.task, self.source[""], source_season=2), 182)
+        self.assertIsNone(qas._resource_episode_number(dict(self.task, taskname="其他作品 第3季"),
+                          self.source[""][0]["file_name"], title_matched=True, source_season=2))
+
     def setUp(self):
         self.account = qas.Quark()
         self.task = {"taskname": "测试剧", "shareurl": "https://pan.quark.cn/s/original",

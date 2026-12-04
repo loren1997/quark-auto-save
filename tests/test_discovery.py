@@ -145,7 +145,7 @@ class CalendarTests(unittest.TestCase):
         self.assertFalse(any(day["tv"] for day in discovery.get_calendar()["days"]))
 
     @patch.object(discovery, "_get_json")
-    def test_tvmaze_seasons_have_separate_ids_and_only_first_season_uses_premiere_year(self, fetch):
+    def test_tvmaze_series_year_names_all_seasons_but_only_first_season_limits_search_year(self, fetch):
         def seasons(url):
             if "/akas" in url:
                 return [{"name": "测试剧", "country": {"code": "CN"}}]
@@ -159,10 +159,48 @@ class CalendarTests(unittest.TestCase):
         items = discovery.get_calendar()["days"][0]["tv"]
         self.assertEqual({item["id"] for item in items}, {"tvmaze:3:s1", "tvmaze:3:s5"})
         self.assertEqual({item["search_title"] for item in items}, {"测试剧", "测试剧 第5季"})
+        self.assertEqual({discovery.get_premiere_year(item) for item in items}, {"2017"})
         self.assertEqual(next(item["year"] for item in items if item["id"].endswith(":s1")), "2017")
         self.assertFalse(next(item["year"] for item in items if item["id"].endswith(":s5")))
         self.assertTrue(all(len(item["episodes"]) == 1 for item in items))
         self.assertTrue(any("第5季 第1集" in item["schedule_note"] for item in items))
+
+    @patch.object(discovery, "_get_json")
+    def test_animation_premiere_year_is_never_inferred_from_this_weeks_episode(self, fetch):
+        def animation(url):
+            if "/schedule/web" in url and "2026-11-02" in url:
+                return [{"airdate": "2026-11-02", "season": 3, "number": 167, "_embedded": {
+                            "show": {"id": i, "name": name, "type": "Animation", "premiered": premiered}}}
+                        for i, name, premiered in ((52178, "Swallowed Star", "2020-11-29"),
+                                                   (68583, "Shrouding the Heavens", None),
+                                                   (93322, "GuAn", "0000-00-00"))]
+            return []
+        fetch.side_effect = animation
+        items = discovery.get_calendar()["days"][0]["donghua"]
+        self.assertEqual({item["id"]: discovery.get_premiere_year(item) for item in items},
+                         {"tvmaze:52178:s3": "2020", "tvmaze:68583:s3": "", "tvmaze:93322:s3": ""})
+        self.assertTrue(all(not item["year"] for item in items))
+
+    @patch.object(discovery, "_get_json")
+    def test_bilibili_year_comes_only_from_matching_season_publication_metadata(self, fetch):
+        entry = {"id": "bilibili:1733", "year": "", "airdate": "2026-12-01"}
+        for data, expected in [
+            ({"season_id": 1733, "publish": {"release_date": "2011-03-17", "pub_time": "2012-01-01 10:00:00"}}, "2011"),
+            ({"season_id": 1733, "publish": {"pub_time": "2011-03-17 10:00:00"}}, "2011"),
+            ({"season_id": 1733, "publish": {"release_date": "2026-02-30"}}, ""),
+            ({"season_id": 1733, "episodes": [{"pub_time": 1796000000}]}, ""),
+            ({"season_id": 42, "publish": {"release_date": "2011-03-17"}}, ""),
+        ]:
+            with self.subTest(data=data):
+                fetch.return_value = [data]
+                self.assertEqual(discovery.get_premiere_year(entry), expected)
+        self.assertEqual(fetch.call_args.args, (discovery.BILIBILI_SEASON + "1733",))
+        self.assertIn("deadline", fetch.call_args.kwargs)
+        fetch.side_effect = requests.Timeout("timeout")
+        self.assertEqual(discovery.get_premiere_year(entry), "")
+        fetch.reset_mock()
+        self.assertEqual(discovery.get_premiere_year(dict(entry, premiere_year="2011")), "2011")
+        fetch.assert_not_called()
 
     @patch.object(discovery, "_get_json")
     def test_source_failure_keeps_other_source_and_stale_data(self, fetch):

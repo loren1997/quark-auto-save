@@ -175,6 +175,83 @@ class DescriptionResourceTests(unittest.TestCase):
         self.assertEqual(result["candidate"]["pdir_fid"], b)
         self.assertEqual(result["candidate"]["episode_fids"], {"two": 2})
 
+    def archive_layout(self):
+        parent, archive = folder("a" * 32, "剧集"), folder("b" * 32, "149-180")
+        task = dict(self.task, taskname="斗罗大陆Ⅱ绝世唐门 (2026)", savepath="/cartoon",
+                    replace="{TASKNAME}.S01E{E}.{EXT}", pattern=r"(?i)^.*(?:4K|2160p).*\.(mp4|mkv)$",
+                    update_subdir=r".*\.(mp4|mkv|mov|avi|flv|wmv)$", startfid=archive["fid"])
+        root = self.row["shareurl"] + "#/list/share/"
+        task["shareurl"] = root + archive["fid"]
+        def media(name, fid):
+            return dict(video(name, fid), share_fid_token="token-" + fid)
+        tree = {
+            parent["fid"]: listing(archive, folder("c" * 32, "其他作品"),
+                media("S02E181.2023.2160p.WEB-DL.H265.DDP2.0.mkv", "181"),
+                media("S02E182.2023.2160p.WEB-DL.H.265.DDP2.0.mkv", "182"), full_path=[parent]),
+            archive["fid"]: listing(media("S02E180.4K.mkv", "180"), media("S02E180.zh.srt", "subtitle"),
+                media("S01E178.4K.mkv", "foreign-season"), media("S02E183.4K.mkv", "outside"),
+                media("S02E175.zh.srt", "orphan"), media("archive.7z", "limit"), media("149.4K.mkv", "149"),
+                folder("d" * 32, "推荐作品"), full_path=[parent, archive])
+        }
+        return task, parent["fid"], archive["fid"], root, tree
+
+    def test_new_episodes_in_parent_and_old_deep_link_rank_by_same_share_progress(self):
+        task, parent, archive, root, tree = self.archive_layout()
+        child_row = dict(self.row, taskname="斗罗大陆Ⅱ绝世唐门", shareurl=root + archive, datetime="2026-12-04")
+        parent_row = dict(child_row, shareurl=root + parent, datetime="2026-12-03")
+        with patch.object(self.q, "get_detail", side_effect=lambda _p, _s, fid, **kw: tree[fid]) as read:
+            result = self.q._find_described_video_resource(task, [child_row, parent_row], set(), [], set(),
+                                                          8, None, latest=True)
+            self.assertEqual(result["candidate"]["shareurl"], root + parent)
+            self.assertIn("最高可确认第 182 集", self.logs.getvalue())
+            self.assertEqual({call.args[2] for call in read.call_args_list}, {parent, archive})
+            gap = self.q._find_described_video_resource(task, [parent_row], set(), [], set(), 8, {180, 182})
+            self.assertEqual(gap["candidate"]["episode_fids"], {"180": 180, "182": 182})
+
+    def test_archive_scope_saves_parent_and_confirmed_archive_media_again_after_recheck(self):
+        task, parent, archive, _, tree = self.archive_layout()
+        self.q.savepath_fid["/cartoon"] = "destination"
+        for options in ({}, {"direct_only": True}, {"check_current": True}):
+            saved = []
+            def save(fids, *_):
+                saved.extend(fids)
+                return {"code": 0, "data": {"task_id": fids}}
+            with self.subTest(options=options), \
+                    patch.object(self.q, "get_detail", side_effect=lambda _p, _s, fid, **kw: tree[fid]), \
+                    patch.object(self.q, "ls_dir", return_value=listing()), \
+                    patch.object(self.q, "save_file", side_effect=save), \
+                    patch.object(self.q, "query_task", side_effect=lambda ids: {"code": 0, "data": {"save_as": {
+                        "save_as_top_fids": ["saved-" + fid for fid in ids]}}}):
+                files = self.q.dir_check_and_save(task, "share", "token", parent, **options)
+                self.assertEqual(set(saved), {"181", "182", "180", "149", "subtitle"})
+                renamed = {node.data["file_name_re"] for node in files.children(files.root)}
+                self.assertIn(task["taskname"] + ".S01E182.mkv", renamed)
+        for options, expected in (({"update_subdir": "^4K$"}, {"181", "182"}),
+                                  ({"startfid": "limit"}, {"181", "182", "180", "subtitle"})):
+            with self.subTest(options=options), patch.object(self.q, "get_detail", side_effect=lambda _p, _s, fid, **kw: tree[fid]):
+                state = self.q._scan_share_media(dict(task, **options), "share", "token", parent, direct_only=True)
+                self.assertEqual({f["fid"] for _, _, items in state["directories"] for f in items}, expected)
+
+    def test_ambiguous_parent_source_season_cannot_authorize_archive_and_unrelated_files(self):
+        task, parent, archive, _, tree = self.archive_layout()
+        tree[parent]["data"]["list"].append(video("S03E178.4K.mkv"))
+        with patch.object(self.q, "get_detail", side_effect=lambda _p, _s, fid, **kw: tree[fid]) as read:
+            state = self.q._scan_share_media(task, "share", "token", parent, direct_only=True)
+            self.assertFalse(state["complete"])
+            self.assertEqual(state["directories"], [])
+            self.assertEqual([call.args[2] for call in read.call_args_list], [parent])
+
+    def test_manually_selected_non_archive_folder_filter_is_preserved(self):
+        task, parent, _, _, tree = self.archive_layout()
+        task["update_subdir"] = "^特别篇$"
+        special = "e" * 32
+        tree[parent]["data"]["list"].append(folder(special, "特别篇"))
+        tree.update({special: listing(video("特别篇.mkv", "special")), "c" * 32: listing(), "d" * 32: listing()})
+        with patch.object(self.q, "get_detail", side_effect=lambda _p, _s, fid, **kw: tree[fid]):
+            state = self.q._scan_share_media(task, "share", "token", parent)
+        selected = {item["fid"] for _, _, items in state["directories"] for item in items if qas.is_media_file(item)}
+        self.assertEqual(selected, {"181", "182", "special"})
+
     def test_rename_season_is_used_only_for_episode_numbers(self):
         self.assertEqual(qas._resource_episode_number(self.task, "S04E20_4K.mp4"), 20)
         self.assertIsNone(qas._resource_episode_number({**self.task, "taskname": "一念永恒 第二季"}, "S04E20.mp4"))

@@ -15,7 +15,7 @@ from flask import (
 )
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
-from sdk.discovery import configure_tv_alias_cache, get_calendar, get_search_aliases
+from sdk.discovery import configure_tv_alias_cache, get_calendar, get_premiere_year, get_search_aliases
 from sdk.common import normalize_share_url
 from copy import deepcopy
 from datetime import datetime, timedelta
@@ -590,6 +590,15 @@ def cancel_pending_discovery(resource_id):
     return jsonify(success=True, removed=len(after) != len(before))
 
 
+_TITLE_YEAR = re.compile(r"[(（]\s*((?:18|19|20)[0-9]{2})\s*[)）]")
+
+
+def _discovery_task_name(name, year):
+    if re.fullmatch(r"(?:18|19|20)[0-9]{2}", str(year)) and not _TITLE_YEAR.search(name):
+        return f"{name} ({year})"
+    return name
+
+
 def subscribe_discovery_payload(payload):
     global config_data
     if not isinstance(payload, dict) or not isinstance(payload.get("id"), str):
@@ -612,8 +621,10 @@ def subscribe_discovery_payload(payload):
                   if item["id"] == payload["id"]), None)
     if entry is None:
         return jsonify(success=False, message="该资源不在本周列表中，请刷新后重试"), 404
-    year_suffix = f" ({entry['year']})" if re.fullmatch(r"\d{4}", str(entry.get("year", ""))) else ""
-    title = entry["search_title"] + year_suffix
+    name = entry["search_title"]
+    embedded_year = _TITLE_YEAR.search(name)
+    year = embedded_year[1] if embedded_year else entry.get("year") or entry.get("premiere_year")
+    title = _discovery_task_name(name, year)
     from run_progress import report_progress
     report_progress("task", task=title)
     existing = existing_subscription(current.get("tasklist", []), entry["id"], title)
@@ -632,14 +643,20 @@ def subscribe_discovery_payload(payload):
     if not isinstance(cookie, str) or not cookie.strip() or cookie.startswith("Your "):
         return jsonify(success=False, message="请先在系统配置中保存有效的夸克 Cookie"), 400
     aliases = get_search_aliases(entry)
-    if entry["id"].startswith("tvmaze:") and aliases and aliases[0] != entry["search_title"]:
-        # A subscription can resolve the official Chinese name after the card snapshot.
-        title = aliases[0] + year_suffix
+    if entry["id"].startswith("tvmaze:") and aliases:
+        name = aliases[0]
+    year = year or get_premiere_year(entry)
+    resolved_title = _discovery_task_name(name, year)
+    if resolved_title != title:
+        title = resolved_title
         report_progress("task", task=title)
         existing = existing_subscription(current.get("tasklist", []), entry["id"], title)
         if existing:
             return jsonify(success=True, existing=True, data=existing, message="已经订阅")
     task = {"taskname": title, "resource_type": entry["resource_type"]}
+    if title != name and not embedded_year and not entry.get("year") and entry["id"].startswith(("tvmaze:", "bilibili:")):
+        # A series premiere identifies the library title; a later season may air in another year.
+        task["discovery_premiere_year"] = str(year)
     if aliases:
         task["search_aliases"] = aliases
     task.update({

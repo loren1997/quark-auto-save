@@ -457,9 +457,13 @@ class AppIntegrationTests(unittest.TestCase):
         entry = dict(self.entry, id="bilibili:123", title="国漫测试", search_title="国漫测试", year="")
         self.calendar["days"][0]["donghua"] = [entry]
         self.get_search_aliases.return_value = ["国漫测试官方别名"]
-        response = self.subscribe("bilibili:123")
+        with patch.object(web, "get_premiere_year", return_value="2024") as lookup:
+            response = self.subscribe("bilibili:123")
+        lookup.assert_called_once()
         self.assertTrue(response.json["success"])
         task = self.saved_config()["tasklist"][0]
+        self.assertEqual(task["taskname"], "国漫测试 (2024)")
+        self.assertEqual(task["discovery_premiere_year"], "2024")
         self.assertEqual(task["resource_type"], "anime")
         self.assertEqual(task["search_aliases"], ["国漫测试官方别名"])
         self.assertEqual(self.find.call_args.args[0]["search_aliases"], task["search_aliases"])
@@ -470,14 +474,15 @@ class AppIntegrationTests(unittest.TestCase):
 
         now = datetime(2026, 12, 1, tzinfo=discovery.CHINA_TZ)
         schedule = [{"airdate": "2026-12-01", "season": 3, "number": 167, "_embedded": {
-            "show": {"id": 52178, "name": "Swallowed Star", "type": "Animation"}}}]
+            "show": {"id": 52178, "name": "Swallowed Star", "type": "Animation", "premiered": "2020-11-29"}}}]
         self.get_calendar.return_value = discovery._assemble_calendar(
             now, {"web:2026-12-01": schedule}, {}, enrich=False)[0]
         self.get_search_aliases.side_effect = discovery.get_search_aliases
         card = self.client.get("/api/discovery").json["data"]["days"][1]["donghua"][0]
         self.assertEqual((card["title"], card["id"]), ("吞噬星空 第3季", "tvmaze:52178:s3"))
         task = self.subscribe(card["id"]).json["data"]
-        self.assertEqual((task["taskname"], task["resource_id"]), (card["title"], card["id"]))
+        self.assertEqual((task["taskname"], task["resource_id"]), ("吞噬星空 第3季 (2020)", card["id"]))
+        self.assertEqual(task["discovery_premiere_year"], "2020")
         self.assertIn("Swallowed Star 第3季", task["search_aliases"])
         self.assertIn("S03E", task["replace"])
         self.assertTrue(self.subscribe(card["id"]).json["existing"])
@@ -494,6 +499,15 @@ class AppIntegrationTests(unittest.TestCase):
         self.assertTrue(self.subscribe(entry["id"]).json["existing"])
         self.assertEqual(self.saved_config()["tasklist"][0]["taskname"], "Original Name (2026)")
         self.find.assert_called_once()
+
+    def test_subscription_respects_a_year_in_the_source_title(self):
+        for name in ("测试作品（2021）", "测试作品 (2021) 第2季"):
+            with self.subTest(name=name):
+                self.write_config()
+                self.entry.update(search_title=name, year="2026")
+                task = self.subscribe().json["data"]
+                self.assertEqual(task["taskname"], name)
+                self.assertNotIn("discovery_premiere_year", task)
 
     def test_popular_subscription_matches_video_and_subtitles_only(self):
         response = self.subscribe()
