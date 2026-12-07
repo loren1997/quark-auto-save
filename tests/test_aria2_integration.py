@@ -67,12 +67,14 @@ class Aria2IntegrationTests(unittest.TestCase):
                 time.sleep(0.05)
         else:
             self.fail("aria2 RPC did not start: " + log_path.read_text(errors="replace"))
+        (root / "downloads").mkdir(exist_ok=True)
+        self.enterContext(patch.dict(os.environ, {"QAS_ARIA2_LOCAL_DIR": str(root / "downloads")}))
         plugin = Aria2(host_port=f"127.0.0.1:{port}", secret="integration-only", dir=str(root / "downloads"))
         self.assertTrue(plugin.is_active, output.getvalue() + log_path.read_text(errors="replace"))
         account = Mock(cookie="integration-only", USER_AGENT="quark-auto-save-test")
         account.savepath_fid = {"/saved/series": "folder"}
         account.ls_dir.return_value = {"code": 0, "data": {"list": [
-            {"fid": "sample", "file_name": "sample.mp4", "dir": False},
+            {"fid": "sample", "file_name": "sample.mp4", "dir": False, "size": len(sample)},
             {"fid": "subtitle", "file_name": "sample.srt", "dir": False}]}}
         account.download.return_value = ({"code": 0, "data": [{"fid": "sample",
             "download_url": f"http://127.0.0.1:{server.server_port}/sample.mp4"}]}, "")
@@ -98,3 +100,27 @@ class Aria2IntegrationTests(unittest.TestCase):
         stats = status["result"]
         self.assertEqual((stats["numActive"], stats["numWaiting"], stats["numStoppedTotal"]), ("0", "0", "1"))
         self.assertEqual([path.name for path in destination.parent.iterdir()], ["sample.mp4"])
+
+        larger = sample * 2
+        (root / "sample.mkv").write_bytes(larger)
+        task["addition"]["aria2"]["download_existing"] = True
+        account.ls_dir.return_value["data"]["list"].append({
+            "fid": "larger", "file_name": "sample.mkv", "dir": False, "size": len(larger),
+        })
+        account.download.return_value = ({"code": 0, "data": [{"fid": "larger",
+            "download_url": f"http://127.0.0.1:{server.server_port}/sample.mkv"}]}, "")
+        plugin.run(task, account=account, tree=False)
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            stopped = plugin._make_rpc_request("aria2.tellStopped", [0, 10]).get("result", [])
+            if len(stopped) >= 2:
+                break
+            time.sleep(0.05)
+        self.assertEqual([item["status"] for item in stopped], ["complete", "complete"], output.getvalue())
+        plugin.run(task, account=account, tree=False)
+        self.assertEqual((destination.parent / "sample.mkv").read_bytes(), larger)
+        self.assertEqual([p.name for p in destination.parent.iterdir()], ["sample.mkv"])
+
+        task["addition"]["aria2"]["download_existing"] = True
+        plugin.run(task, account=account, tree=False)
+        self.assertEqual(account.download.call_count, 2, output.getvalue())

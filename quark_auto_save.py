@@ -29,7 +29,8 @@ from datetime import datetime, timezone
 from itertools import chain, islice
 from natsort import natsorted
 from opencc import OpenCC
-from media_files import MEDIA_PATTERN, VIDEO_EXTENSIONS, is_media_file, is_video_file, media_title
+from media_files import (MEDIA_PATTERN, VIDEO_EXTENSIONS, file_size_bytes, is_media_file, is_video_file,
+                         largest_video_versions, media_title, video_name_matches_task, video_stem)
 from run_progress import report_progress
 
 # 兼容青龙
@@ -293,6 +294,11 @@ def _resource_video_title(filename):
     return re.sub(r"(?:\s+|\s*[-_]\s*)0\d{1,2}\s*$", "", title).strip()
 
 
+def _owned_video_name(f):
+    # 仅识别含该文件真实 fid 的同扩展替换备份，供中断后重试。
+    return f["file_name"].removesuffix(f".qas-{f['fid']}.bak") if f.get("fid") else f["file_name"]
+
+
 def _episode_stem(filename):
     stem = _resource_release_labels(os.path.splitext(filename)[0])
     return re.sub(r"(s\d{1,2}e\d{1,3})[ ._-]+(?:19|20)\d{2}$", r"\1", stem, flags=re.I)
@@ -542,6 +548,8 @@ def apply_media_rename_defaults(task):
         task["savepath"] = "/cartoon"
         task.pop("aria2_pending", None)
         task.pop("aria2_pending_dirs", None)
+        task.pop("aria2_video_sizes", None)
+        task.pop("aria2_pending_upgrades", None)
     if task.get("savepath") == "/cartoon":
         aria2 = task.setdefault("addition", {}).setdefault("aria2", {})
         if migrated_path or aria2.get("save_path") in (None, "", "cartoon", "追更/" + safe_title):
@@ -744,7 +752,9 @@ class Config:
         )]
         if len(matches) != 1:
             return False
-        fields = ("shareurl", "shareurl_ban", "startfid", "repair_history", "search_aliases", "addition", "pattern", "replace", "savepath", "rename_pending", "aria2_pending", "aria2_pending_dirs")
+        fields = ("shareurl", "shareurl_ban", "startfid", "repair_history", "search_aliases", "addition",
+                  "pattern", "replace", "savepath", "rename_pending", "aria2_pending", "aria2_pending_dirs",
+                  "aria2_video_sizes", "aria2_pending_upgrades")
         Config._merge_changes(matches[0], {key: original[key] for key in fields if key in original},
                              {key: updated[key] for key in fields if key in updated})
         return True
@@ -2542,6 +2552,7 @@ class Quark:
                     tree.create_node(self._get_file_icon(item) + renamed, f"episode-repair:pending:{fid}",
                                      parent=tree.root, data={"file_name": item["file_name"], "file_name_re": renamed,
                                                            "fid": fid, "path": f"{savepath}/{item['file_name']}",
+                                                           "size": file_size_bytes(item.get("size")),
                                                            "is_dir": False, "obj_category": item.get("obj_category", "")})
                     tree_fids.add(fid)
             shared_path = savepath == "/cartoon" or sum(
@@ -2782,6 +2793,131 @@ class Quark:
             print(f"媒体检查未完成（{type(exc).__name__}）；本次不转存，也不据此判断分享无视频")
         return state
 
+    def _save_media_batch(self, items, destination_fid, pwd_id, stoken):
+        response = self.save_file([f["fid"] for f in items], [f["share_fid_token"] for f in items],
+                                  destination_fid, pwd_id, stoken)
+        if response.get("code") == 0 and (response.get("data") or {}).get("task_id") is not None:
+            response = self.query_task(response["data"]["task_id"])
+            if response.get("code") == 0:
+                return ((response.get("data") or {}).get("save_as") or {}).get("save_as_top_fids") or []
+        return []
+
+    def _upgrade_video(self, task, item, rootpath, destination_fid, pwd_id, stoken, stage, stage_name, previous_ids):
+        target = item["file_name_re"]
+        size = file_size_bytes(item.get("size"))
+
+        def contents(fid):
+            response = self.ls_dir(fid)
+            files = (response.get("data") or {}).get("list")
+            if response.get("code") != 0 or not isinstance(files, list):
+                raise ValueError("目录读取失败")
+            return files
+
+        def checked(response, message):
+            if response.get("code") != 0:
+                raise ValueError(message)
+            data = response.get("data")
+            task_id = data.get("task_id") if isinstance(data, dict) else None
+            if task_id and self.query_task(task_id).get("code") != 0:
+                raise ValueError(message)
+
+        def matches_source(f):
+            return (not f.get("dir") and file_size_bytes(f.get("size")) == size
+                    and not (item.get("md5") and f.get("md5") and item["md5"] != f["md5"]))
+
+        def versions(files):
+            matches = []
+            for f in files:
+                original = _owned_video_name(f)
+                if is_video_file(dict(f, file_name=original)) and (
+                        video_stem(original) == video_stem(target)
+                        or (f["fid"] in previous_ids and original == item["file_name"])):
+                    matches.append((f, original))
+            return matches
+
+        held = []
+        try:
+            if stage:
+                if not stage.get("dir"):
+                    raise ValueError("暂存位置被占用")
+                stage_fid = stage["fid"]
+            else:
+                result = self.mkdir(rootpath.rstrip("/") + "/" + stage_name)
+                if result.get("code") != 0:
+                    raise ValueError("无法创建暂存目录")
+                stage_fid = result["data"]["fid"]
+            if stage_fid == destination_fid or stage_fid in previous_ids:
+                raise ValueError("暂存目录 ID 不符")
+            stage_files = contents(stage_fid)
+            current = contents(destination_fid)
+            winner = next((f for f in current if f["file_name"] == target and matches_source(f)), None)
+            if winner is None:
+                if not stage_files:
+                    saved = self._save_media_batch([item], stage_fid, pwd_id, stoken)
+                    if len(saved) != 1:
+                        raise ValueError("未取得新文件 ID")
+                    stage_files = contents(stage_fid)
+                    if (len(stage_files) != 1 or str(stage_files[0]["fid"]) != str(saved[0])
+                            or stage_files[0]["fid"] in previous_ids):
+                        raise ValueError("新文件 ID 未经目录确认")
+                    if not matches_source(stage_files[0]):
+                        checked(self.delete(saved), "无法回收大小不符的暂存副本")
+                        raise ValueError("暂存大小或校验值不符，下次重新转存")
+                if (len(stage_files) != 1 or stage_files[0]["file_name"] not in (item["file_name"], target)
+                        or not matches_source(stage_files[0])):
+                    raise ValueError("暂存文件的名称或大小不符")
+                winner = stage_files[0]
+                if winner["file_name"] != target:
+                    checked(self.rename(winner["fid"], target), "新文件更名失败")
+                    stage_files = contents(stage_fid)
+                    if not any(f["fid"] == winner["fid"] and f["file_name"] == target and matches_source(f)
+                               for f in stage_files):
+                        raise ValueError("新文件更名未确认")
+                current = contents(destination_fid)
+                old = versions(current)
+                if any(f["fid"] not in previous_ids or file_size_bytes(f.get("size")) is None
+                       or file_size_bytes(f["size"]) >= size for f, _ in old):
+                    raise ValueError("目标目录已有更大、等大或大小未知的视频")
+                for f, original in old:
+                    if original.casefold() != target.casefold():
+                        continue
+                    held.append((f["fid"], original))
+                    if f["file_name"] == original:
+                        checked(self.rename(f["fid"], f"{original}.qas-{f['fid']}.bak"), "无法暂保同名旧版")
+                checked(self.move_files([winner["fid"]], destination_fid), "移动新文件失败")
+                current = contents(destination_fid)
+                if not any(f["fid"] == winner["fid"] and f["file_name"] == target and matches_source(f)
+                           for f in current):
+                    raise ValueError("目标目录中的新文件未确认")
+            held.clear()
+            if any(f["fid"] != winner["fid"] and
+                   (file_size_bytes(f.get("size")) is None or file_size_bytes(f["size"]) >= size)
+                   for f, _ in versions(current)):
+                raise ValueError("目标目录版本已变更")
+            old = [(f["fid"], original) for f, original in versions(current) if f["fid"] != winner["fid"] and f["fid"] in previous_ids
+                   and (old_size := file_size_bytes(f.get("size"))) is not None and old_size < size]
+            if old:
+                checked(self.delete([fid for fid, _ in old]), "较小旧版回收失败")
+                for fid, _ in old:
+                    for field in ("aria2_pending", "rename_pending"):
+                        task.get(field, {}).pop(str(fid), None)
+            if not contents(stage_fid):
+                checked(self.delete([stage_fid]), "空暂存目录回收失败")
+            print(f"已更新较大视频：{target}，新版本 {format_bytes(size)}")
+            return winner["fid"], [name for _, name in old] or [target]
+        except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
+            reason = str(exc) if isinstance(exc, ValueError) and not isinstance(exc, requests.RequestException) else type(exc).__name__
+            print(f"视频升级待重试：{target}（{reason}）")
+        finally:
+            for fid, original in held:
+                try:
+                    current = contents(destination_fid)
+                    if (not any(f["file_name"] == original for f in current)
+                            and any(f["fid"] == fid and f["file_name"] == f"{original}.qas-{fid}.bak" for f in current)):
+                        checked(self.rename(fid, original), "旧版还原失败")
+                except (requests.RequestException, ValueError, KeyError, TypeError):
+                    print(f"旧版仍保留在网盘：{original}，下次运行重试")
+
     def dir_check_and_save(self, task, pwd_id, stoken, pdir_fid="", subdir_path="", allowed_episode_fids=None,
                            scan_state=None, *, check_current=False, direct_only=False):
         tree = Tree()
@@ -2817,18 +2953,12 @@ class Quark:
         pattern, replace = mr.magic_regex_conv(task.get("pattern", ""), task.get("replace", ""))
         if task.get("update_subdir_resave_mode"):
             print("媒体白名单模式按文件检查子目录，不整目录删除重存")
-        planned_names = set()
+        eligible = []
         skipped_2160p = 0
-        shared_path = rootpath == "/cartoon" or sum(
-            other.get("savepath", "").rstrip("/") == rootpath.rstrip("/")
-            for other in CONFIG_DATA.get("tasklist", [])
-        ) > 1
-
-        for source_fid, path, source_files in state["directories"]:
+        for source_fid, _, source_files in state["directories"]:
             verified = (_episode_repair_files(task, source_files, set(allowed_episode_fids.values()), title_matched=True,
                                               source_season=state.get("archive_seasons", {}).get(str(source_fid)))
                         if allowed_episode_fids is not None else None)
-            eligible = []
             for item in source_files:
                 if is_media_file(item):
                     video = is_video_file(item)
@@ -2838,88 +2968,124 @@ class Quark:
                     if video and verified is not None:
                         allowed = item["fid"] in verified and verified[item["fid"]] == allowed_episode_fids.get(item["fid"])
                     if allowed:
-                        eligible.append(deepcopy(item))
+                        eligible.append(dict(item, file_name_re=mr.media_name(pattern, replace, item["file_name"])))
                 if item.get("fid") == task.get("startfid", ""):
                     break
-            if not eligible:
-                continue
-            savepath = rootpath
-            if savepath not in self.savepath_fid:
-                existing = self.get_fids([savepath])
-                if existing:
-                    self.savepath_fid[savepath] = existing[0]["fid"]
-                else:
-                    created = self.mkdir(savepath)
-                    if created.get("code") != 0:
-                        print(f"无法创建媒体目录：{savepath}；下次重试")
-                        continue
-                    self.savepath_fid[savepath] = created["data"]["fid"]
-            destination_fid = self.savepath_fid[savepath]
-            listing = self.ls_dir(destination_fid)
-            if listing.get("code") != 0:
-                print(f"无法读取保存目录：{savepath}；下次重试")
-                continue
-            existing_files = listing["data"]["list"]
-            names = [item["file_name"] for item in existing_files]
-            video_names = [item["file_name"] for item in existing_files if is_video_file(item)]
-            for item in eligible:
-                item["file_name_re"] = mr.media_name(pattern, replace, item["file_name"])
-            if re.search(r"\{I+\}", replace):
-                mr.set_dir_file_list(existing_files, replace)
-                mr.sort_file_list(eligible)
-
-            def add_saved(item, fid):
-                if tree.contains(str(fid)):
-                    return
-                if item["file_name"] != item["file_name_re"]:
-                    task.setdefault("rename_pending", {})[str(fid)] = {
-                        "original": item["file_name"], "renamed": item["file_name_re"], "path": savepath}
-                tree.create_node(self._get_file_icon(item) + item["file_name_re"], str(fid), parent=pdir_fid,
-                                 data={"file_name": item["file_name"], "file_name_re": item["file_name_re"],
-                                       "fid": str(fid), "path": f"{savepath}/{item['file_name']}",
-                                       "is_dir": False, "obj_category": item.get("obj_category", "")})
-
-            pending = []
-            reserved = set(names) | planned_names
-            for item in eligible:
-                original, renamed = item["file_name"], item["file_name_re"]
-                ignore_extension = bool(task.get("ignore_extension") and is_video_file(item))
-                comparable_names = video_names if ignore_extension else names
-                # 字幕必须按完整文件名判断，不能被同名视频的不同后缀吞掉。
-                present = next((f for f in existing_files if not f.get("dir") and f["file_name"] == original), None)
-                if present and renamed not in reserved:
-                    recorded = task.get("rename_pending", {}).get(str(present["fid"]), {})
-                    owned = (not shared_path or
-                             (item.get("md5") and item["md5"] == present.get("md5")) or
-                             (recorded.get("original") == original and recorded.get("path") == savepath))
-                    if not owned:
-                        print(f"保存目录已有同名文件 {original}，无法确认属于《{task['taskname']}》；跳过，避免改名或覆盖其他作品")
-                        continue
-                if present and renamed != original and renamed not in planned_names and not mr.is_exists(renamed, comparable_names, ignore_extension):
-                    add_saved(item, present["fid"])
-                    reserved.add(renamed)
-                    planned_names.add(renamed)
-                elif mr.is_exists(original, comparable_names, ignore_extension) or renamed in reserved or mr.is_exists(renamed, comparable_names, ignore_extension):
-                    continue
-                else:
-                    pending.append(item)
-                    reserved.add(renamed)
-                    planned_names.add(renamed)
-            for offset in range(0, len(pending), 100):
-                batch = pending[offset:offset + 100]
-                report_progress("transfer", task=task["taskname"], source="夸克网盘", query=f"本批 {len(batch)} 个媒体文件")
-                response = self.save_file([item["fid"] for item in batch], [item["share_fid_token"] for item in batch],
-                                          destination_fid, pwd_id, stoken)
-                if response.get("code") == 0:
-                    response = self.query_task(response["data"]["task_id"])
-                    saved = ((response.get("data") or {}).get("save_as") or {}).get("save_as_top_fids", [])
-                    if response.get("code") == 0 and len(saved) == len(batch):
-                        for item, fid in zip(batch, saved):
-                            add_saved(item, fid)
-                        continue
-                add_notify(f"❌《{task['taskname']}》媒体转存失败或结果不完整，下次重试")
         if skipped_2160p:
             print(f"保存规则跳过 {skipped_2160p} 个标有 2160p 的视频。若 4K 和 2160p 都要转存，请检查保存规则是否匹配两种写法。")
+        if not eligible:
+            return tree
+        if rootpath not in self.savepath_fid:
+            existing = self.get_fids([rootpath])
+            if existing:
+                self.savepath_fid[rootpath] = existing[0]["fid"]
+            else:
+                created = self.mkdir(rootpath)
+                if created.get("code") != 0:
+                    print(f"无法创建媒体目录：{rootpath}；下次重试")
+                    return tree
+                self.savepath_fid[rootpath] = created["data"]["fid"]
+        destination_fid = self.savepath_fid[rootpath]
+        listing = self.ls_dir(destination_fid)
+        if listing.get("code") != 0:
+            print(f"无法读取保存目录：{rootpath}；下次重试")
+            return tree
+        existing_files = listing["data"]["list"]
+        if re.search(r"\{I+\}", replace):
+            mr.set_dir_file_list(existing_files, replace)
+            mr.sort_file_list(eligible)
+        by_name = {item["file_name"]: item for item in existing_files}
+        names = by_name.keys()
+        shared_path = rootpath == "/cartoon" or sum(
+            other.get("savepath", "").rstrip("/") == rootpath.rstrip("/")
+            for other in CONFIG_DATA.get("tasklist", [])
+        ) > 1
+
+        def add_saved(item, fid, replaced_names=()):
+            fid = str(fid)
+            if tree.contains(fid):
+                return
+            original, renamed = item["file_name"], item["file_name_re"]
+            if original != renamed:
+                task.setdefault("rename_pending", {})[fid] = {
+                    "original": original, "renamed": renamed, "path": rootpath}
+            data = {"file_name": original, "file_name_re": renamed, "fid": fid, "path": f"{rootpath}/{original}",
+                    "is_dir": False, "obj_category": item.get("obj_category", "")}
+            if size := file_size_bytes(item.get("size")):
+                data["size"] = size
+            if replaced_names:
+                data["replaced_video_names"] = list(replaced_names)
+            tree.create_node(self._get_file_icon(item) + renamed, fid, parent=pdir_fid, data=data)
+
+        videos = {}
+        for existing in existing_files:
+            old_name = _owned_video_name(existing)
+            if is_video_file(dict(existing, file_name=old_name)):
+                videos.setdefault(video_stem(old_name), []).append(existing)
+        def recorded_video(f):
+            record = task.get("rename_pending", {}).get(str(f["fid"]), {})
+            return record.get("path") == rootpath and _owned_video_name(f) in (
+                record.get("renamed"), record.get("original"))
+
+        reserved = set()
+        pending = []
+        skipped_size = 0
+        for item in largest_video_versions(eligible):
+            original, renamed = item["file_name"], item["file_name_re"]
+            video = is_video_file(item)
+            versions = videos.get(video_stem(renamed), []) if video else []
+            present = by_name.get(original)
+            if present and present.get("dir"):
+                present = None
+            if present and renamed not in names and not versions:
+                if shared_path and not ((item.get("md5") and item["md5"] == present.get("md5")) or recorded_video(present)):
+                    print(f"保存目录已有同名文件 {original}，无法确认属于《{task['taskname']}》；跳过，避免改名或覆盖其他作品")
+                    continue
+                old_size = file_size_bytes(present.get("size"))
+                if video and old_size and (file_size_bytes(item.get("size")) or 0) > old_size:
+                    versions = [present]
+            stage_key = f"{pwd_id}/{item['fid']}/{renamed}/{item.get('size')}"
+            stage_name = ".qas-upgrade-" + hashlib.sha256(stage_key.encode()).hexdigest()[:24]
+            if video and (versions or stage_name in names):
+                incoming = file_size_bytes(item.get("size"))
+                sizes = [file_size_bytes(v.get("size")) for v in versions]
+                if incoming is None or None in sizes:
+                    print(f"保留已有视频：{renamed}，无法确认新旧文件的字节数")
+                elif incoming > max(sizes, default=0) or (stage_name in names and incoming == max(sizes)):
+                    if (shared_path and not video_name_matches_task(task["taskname"], renamed)
+                            and not all(recorded_video(v) for v in versions)):
+                        print(f"保留已有视频：共享目录中无法确认 {renamed} 属于《{task['taskname']}》")
+                        continue
+                    stage = by_name.get(stage_name)
+                    result = self._upgrade_video(task, item, rootpath, destination_fid, pwd_id, stoken,
+                                                 stage, stage_name, {v["fid"] for v in versions})
+                    if result:
+                        fid, previous = result
+                        add_saved(dict(item, file_name=renamed), fid, previous)
+                else:
+                    skipped_size += 1
+                continue
+            if renamed in reserved:
+                continue
+            if present and renamed not in names:
+                add_saved(dict(item, size=present.get("size")), present["fid"])
+            elif original in names or renamed in names:
+                continue
+            else:
+                pending.append(item)
+            reserved.add(renamed)
+
+        if skipped_size:
+            print(f"跳过 {skipped_size} 个同名视频，已有版本大小相同或更大")
+        for offset in range(0, len(pending), 100):
+            batch = pending[offset:offset + 100]
+            report_progress("transfer", task=task["taskname"], source="夸克网盘", query=f"本批 {len(batch)} 个媒体文件")
+            saved = self._save_media_batch(batch, destination_fid, pwd_id, stoken)
+            if len(saved) == len(batch):
+                for item, fid in zip(batch, saved):
+                    add_saved(item, fid)
+            else:
+                add_notify(f"❌《{task['taskname']}》媒体转存失败或结果不完整，下次重试")
         return tree
 
     def do_rename(self, tree, node_id=None, task=None):
@@ -3167,6 +3333,7 @@ def do_save(account, tasklist=[], latest=False, *, scheduled=False):
             aria2_config = task["addition"].get("aria2", {})
             retry_download = aria2_config.get("auto_download") and (
                 aria2_config.get("download_existing") or task.get("aria2_pending") or task.get("aria2_pending_dirs")
+                or task.get("aria2_pending_upgrades")
             )
             if is_new_tree or retry_download:
                 print(f"🧩 调用插件")

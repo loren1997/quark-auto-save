@@ -2,7 +2,9 @@
 
 本版在原项目基础上维护，保留上游许可证和插件。默认工作方式是：NAS 上运行订阅服务，定时将夸克分享转存到自己的夸克网盘。需要 NAS 本地文件时，可启用已有 Aria2 插件。
 
-**V3.13.21（2026-12-04）** 任务列表保留片名中已有的作品年份，无法确认的年份不会自动补写。如果分享把新集直接放在当前目录、往集按集数段放进子目录，追更会同时检查两处。升级后可继续使用原有订阅和配置。[更新、备份与回退](#6-更新备份与回退)
+**V3.13.22（2026-12-07）** 在同一保存目录中，任务按重命名后的主文件名比较视频大小。例如 `S01E21.mp4` 和 `S01E21.mkv` 会比较实际字节数，新文件更大才更新，大小相同或更小就保留原件。配套字幕单独处理。NAS 上已经下载的文件可通过[共享 Aria2 下载目录](#共享-aria2-下载目录)升级。[更新、备份与回退](#6-更新备份与回退)
+
+**V3.13.21** 任务列表保留片名中已有的作品年份，无法确认的年份不会自动补写。如果分享把新集直接放在当前目录、往集按集数段放进子目录，追更会同时检查两处。
 
 **同一任务接收 4K 和 2160p 视频。** 保存规则里的字面 `4K` 只匹配含这两个字符的文件名。要同时接收标成 `2160p` 的剧集，可将左侧匹配表达式设为 `(?i)^.*(?:4k|2160p).*\.(?:mp4|mkv|mov|avi|flv|wmv)$`。右侧重命名规则 `{TASKNAME}.S01E{E}.{EXT}` 可以原样保留。升级不会自动改写老任务的保存规则或已转存的文件。
 
@@ -55,7 +57,7 @@ V3.11 支持 Telegram 账号和频道文件夹，热门周历先显示快照再�
 
 ### 与原作者版本并行安装（推荐）
 
-使用 [维护版 V3.13.21 发布包](https://github.com/loren1997/quark-auto-save/releases/tag/maintenance-v3.13.21) 中的 `quark-auto-save-nas-docker-v3.13.21.zip`。将其中三个文件放到独立目录，例如 `/root/quark-save-gpt`；复制 `.env.example` 为 `.env` 并设置管理密码，然后运行：
+使用 [维护版 V3.13.22 发布包](https://github.com/loren1997/quark-auto-save/releases/tag/maintenance-v3.13.22) 中的 `quark-auto-save-nas-docker-v3.13.22.zip`。将其中三个文件放到独立目录，例如 `/root/quark-save-gpt`；复制 `.env.example` 为 `.env` 并设置管理密码，然后运行：
 
 
 ```sh
@@ -208,12 +210,39 @@ V3.7 已在新的公开分享中匿名读到《黑暗召唤师在地下恋爱中
 1. 系统配置 → 插件 → aria2，填写 `host_port`（如 `http://NAS局域网IP:6800`）、`secret` 和 `dir`。
 2. `dir` 是 **Aria2 进程看到的下载根目录**，默认填写 `/downloads`。热门任务的 `save_path` 为 `cartoon`，所以文件直接下载到 `/downloads/cartoon`，不再追加剧名或来源子目录。NAS 上的实际位置由 Aria2 容器的目录挂载决定。
 3. 从 V3.13.12 起，新建任务和“热门订阅通过 Aria2 下载到 NAS”默认开启下载；已有任务及待查找订阅首次升级时也会一次性开启。之后可按需关闭单个任务，其他任务及后续新任务不受影响。
-4. 本次升级只改变自动下载开关，不补交历史视频。后续新转存的视频会提交 Aria2。默认不下载字幕，需要时将该任务 `addition.aria2.download_subtitles` 设为 `true`。若之后主动将热门订阅总开关从关闭改为开启，仍保留既有的旧任务补交行为；已手动下载历史文件的用户不需要反复切换该开关。
+4. V3.13.12 的自动下载开关迁移不会补交历史视频。后续新转存的视频会提交 Aria2。默认不下载字幕，需要时将该任务 `addition.aria2.download_subtitles` 设为 `true`。若之后主动将热门订阅总开关从关闭改为开启，仍保留既有的旧任务补交行为；已手动下载历史文件的用户不需要反复切换该开关。
 5. 日志出现 `Aria2已提交` 和 `GID` 表示下载器已受理；实际进度、完成情况和磁盘路径在 Aria2 查看。RPC 未连接、任务未开启、请求被拒绝会分别提示。
 
 无法提交的文件及未扫描成功的子目录会保留到下次运行重试，即使没有新转存也会重试；不保存临时下载直链或 Cookie。普通手动任务仍使用自己的 `addition.aria2` 设置：开启 `auto_download`，需扫描旧子目录时开启 `download_subdir`，下载仍平铺到目标目录；要补交历史文件，可将 `download_existing` 设为 `true`，完成扫描后自动关闭。共享目录补交只选择能按当前任务标准命名规则确认归属的文件；不认领其他剧集或纯集号文件。重命名失败的文件保留待办，成功更名后才提交下载。显式再次补交会重新提交目录中的允许文件，适用于此前尚未下载的任务。
 
 这里不内置第二套下载器；Aria2 负责下载队列、磁盘空间和重试。夸克 Cookie、账号权限和下载直链可用性会影响实际下载。系统中“通知测试”按钮包含上游的转存/清理测试；建议验收自己的独立测试目录。
+
+### 共享 Aria2 下载目录
+
+同一批候选中的同名视频只提交最大版本。若 Aria2 运行在独立容器或另一台机器，仅有 RPC 连接时，插件无法删除已落盘的旧文件。较大的新版使用不同扩展名时，Aria2 可以下载新版，磁盘上的旧版会继续保留。遇到已知的同扩展名旧文件时，插件会等待下载目录可访问后再替换。
+
+要自动替换 NAS 上的旧视频，请把 **Aria2 实际下载根目录** 以可写方式同时挂载给主程序。例如 Aria2 的 `/downloads` 对应宿主机的 `/volume1/downloads`，那么将下面的配置合并到 `/root/quark-save-gpt/compose.override.yaml`。把 `source` 换成你的真实路径。若已有 override，请保留已有的服务、挂载和环境变量。
+
+```yaml
+services:
+  quark-auto-save:
+    volumes:
+      - type: bind
+        source: /volume1/downloads
+        target: /aria2-downloads
+        bind:
+          create_host_path: false
+    environment:
+      QAS_ARIA2_LOCAL_DIR: /aria2-downloads
+```
+
+```sh
+cd /root/quark-save-gpt
+docker compose -p qas-maintained config --quiet && docker compose -p qas-maintained up -d quark-auto-save
+docker compose -p qas-maintained exec -T quark-auto-save sh -ec 'test -d "$QAS_ARIA2_LOCAL_DIR" && test -w "$QAS_ARIA2_LOCAL_DIR" && echo "下载根目录可写"'
+```
+
+Aria2 插件里的 `dir` 仍填写 Aria2 进程使用的路径，例如 `/downloads`。相应任务的 `/downloads/cartoon` 在主程序里应是 `/aria2-downloads/cartoon`。升级现有文件时，新视频先下载到同目录的临时文件。后续运行该任务时，插件核对 Aria2 完成状态与实际文件大小，再替换旧版。以后的版本升级可继续使用这个独立的 override 文件。
 
 ### 静默运行与实时日志
 
@@ -229,19 +258,22 @@ V3.3 会迁移工厂默认设置：热门任务原 `/追更/片名` 改为 `/car
 
 ### 已安装并行发布包（`/root/quark-save-gpt`）
 
-以下命令将旧维护版更新到 **V3.13.21（2026-12-04）**。先检查 Compose 配置并拉取镜像，然后停止维护版、备份并重新启动。原有的 `.env`、Cookie、订阅、端口及 Telegram 浏览器会话卷均保留。
+以下命令将旧维护版更新到 **V3.13.22（2026-12-07）**。先检查 Compose 配置并拉取镜像，然后停止维护版、备份并重新启动。原有的 `.env`、Cookie、订阅、端口及 Telegram 浏览器会话卷均保留。
 
 ```sh
 (
 set -e
 cd /root/quark-save-gpt
-curl -fL --retry 2 https://github.com/loren1997/quark-auto-save/releases/download/maintenance-v3.13.21/compose.yaml -o compose.yaml.next
-docker compose -p qas-maintained -f compose.yaml.next config --quiet
-docker compose -p qas-maintained -f compose.yaml.next pull
-backup="backup-v3.13.21-$(date +%Y%m%d-%H%M%S)"
+curl -fL --retry 2 https://github.com/loren1997/quark-auto-save/releases/download/maintenance-v3.13.22/compose.yaml -o compose.yaml.next
+set -- -f compose.yaml.next
+if [ -f compose.override.yaml ]; then set -- "$@" -f compose.override.yaml; fi
+docker compose -p qas-maintained "$@" config --quiet
+docker compose -p qas-maintained "$@" pull
+backup="backup-v3.13.22-$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$backup"
 docker compose -p qas-maintained stop quark-auto-save
 cp -a compose.yaml .env config "$backup/"
+if [ -f compose.override.yaml ]; then cp -a compose.override.yaml "$backup/"; fi
 mv compose.yaml.next compose.yaml
 docker compose -p qas-maintained run --rm --no-deps --entrypoint python -v "$PWD:/history:ro" quark-auto-save scripts/recover_resource_history.py --root /history
 docker compose -p qas-maintained up -d

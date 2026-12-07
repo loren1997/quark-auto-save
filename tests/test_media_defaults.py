@@ -98,12 +98,15 @@ class MediaRenameDefaultsTests(unittest.TestCase):
 
     def test_runtime_migration_uses_resource_identity_when_path_and_link_change(self):
         original = {"tasklist": [self.task(savepath="/追更/测试作品", shareurl="https://pan.quark.cn/s/old",
-                                            aria2_pending=[{"fid": "old-file"}], aria2_pending_dirs=[{"fid": "old-dir"}])]}
+                                            aria2_pending=[{"fid": "old-file"}], aria2_pending_dirs=[{"fid": "old-dir"}],
+                                            aria2_video_sizes={"old": 100}, aria2_pending_upgrades={"old": {"size": 200}})]}
         current, updated = copy.deepcopy(original), copy.deepcopy(original)
         qas.apply_media_rename_defaults(updated["tasklist"][0])
         updated["tasklist"][0]["shareurl"] = "https://pan.quark.cn/s/new"
         qas.Config.merge_runtime_state(current, original, updated)
         self.assertEqual(current, updated)
+        self.assertNotIn("aria2_video_sizes", current["tasklist"][0])
+        self.assertNotIn("aria2_pending_upgrades", current["tasklist"][0])
 
     def test_runtime_migration_preserves_concurrent_rules_and_identity_edits(self):
         original = {"tasklist": [self.task(savepath="/追更/测试作品", shareurl="https://pan.quark.cn/s/old",

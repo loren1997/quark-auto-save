@@ -34,7 +34,8 @@ from run_manager import RunManager, validate_payload, history_retention_days
 parent_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, parent_dir)
 from quark_auto_save import Quark, Config, MagicRename, resource_titles_match, apply_media_rename_defaults
-from media_files import MEDIA_PATTERN, is_media_file, is_video_file
+from media_files import (MEDIA_PATTERN, file_size_bytes, is_media_file, is_video_file, largest_video_versions,
+                         video_name_matches_task, video_stem)
 from resource_search import search_resources, pansou_server
 from app.sdk.source_monitor import maintain_sources
 from app.sdk.channel_registry import ChannelRegistry
@@ -789,7 +790,10 @@ def get_share_detail():
         else:
             dir_file_list = []
             dir_filename_list = []
-        dir_video_filename_list = [item["file_name"] for item in dir_file_list if is_video_file(item)]
+        saved_videos = {}
+        for item in dir_file_list:
+            if is_video_file(item):
+                saved_videos.setdefault(video_stem(item["file_name"]), []).append(item)
 
         pattern, replace = mr.magic_regex_conv(
             task.get("pattern", ""), task.get("replace", "")
@@ -811,12 +815,7 @@ def get_share_detail():
                     if share_file["dir"] or not matched
                     else mr.media_name(pattern, replace, share_file["file_name"])
                 )
-                ignore_extension = bool(task.get("ignore_extension") and is_video_file(share_file))
-                if file_name_saved := mr.is_exists(
-                    file_name_re,
-                    dir_video_filename_list if ignore_extension else dir_filename_list,
-                    ignore_extension,
-                ):
+                if not is_video_file(share_file) and (file_name_saved := mr.is_exists(file_name_re, dir_filename_list)):
                     share_file["file_name_saved"] = file_name_saved
                 else:
                     share_file["file_name_re"] = file_name_re
@@ -825,6 +824,33 @@ def get_share_detail():
         if re.search(r"\{I+\}", replace):
             mr.set_dir_file_list(dir_file_list, replace)
             mr.sort_file_list(data["list"])
+
+        videos = [item for item in data["list"] if item.get("file_name_re") and is_video_file(item)]
+        winners = {video_stem(item["file_name_re"]): item for item in largest_video_versions(videos)}
+        rootpath = re.sub(r"/{2,}", "/", "/" + task.get("savepath", ""))
+        shared_path = rootpath.rstrip("/") == "/cartoon" or sum(
+            other.get("savepath", "").rstrip("/") == rootpath.rstrip("/") for other in config_data.get("tasklist", [])
+        ) > 1
+        for item in videos:
+            stem = video_stem(item["file_name_re"])
+            winner = winners[stem]
+            if item is not winner:
+                item["preview_skipped"] = "同名视频，本批优先 " + winner["file_name"]
+                del item["file_name_re"]
+                continue
+            size = file_size_bytes(item.get("size"))
+            for saved in saved_videos.get(stem, ()):
+                existing_size = file_size_bytes(saved.get("size"))
+                if size is None or existing_size is None or size <= existing_size:
+                    item["file_name_saved"] = saved["file_name"]
+                    del item["file_name_re"]
+                    break
+                if shared_path and not video_name_matches_task(task.get("taskname", ""), item["file_name_re"]):
+                    recorded = task.get("rename_pending", {}).get(str(saved.get("fid")), {})
+                    if recorded.get("path") != rootpath or saved["file_name"] not in (recorded.get("original"), recorded.get("renamed")):
+                        item["preview_skipped"] = "共享目录内同名视频的归属待确认"
+                        del item["file_name_re"]
+                        break
 
     if request.json.get("task"):
         preview_regex(data)

@@ -1,0 +1,176 @@
+import copy
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from treelib import Tree
+
+from plugins.aria2 import Aria2
+
+
+class Aria2VideoSizes(unittest.TestCase):
+    def setUp(self):
+        self.plugin = Aria2()
+        self.plugin.is_active = True
+        self.plugin.add_uri = Mock(return_value="123")
+        self.plugin._make_rpc_request = Mock(return_value={"result": {"status": "complete"}})
+        self.task = {"taskname": "一斩苍穹", "savepath": "/cartoon", "addition": {"aria2": {}}}
+        self.account = Mock(cookie="", USER_AGENT="test")
+        self.account.download.side_effect = lambda fids: (
+            {"code": 0, "data": [{"fid": fids[0], "download_url": "https://example.invalid/test"}]}, "")
+        self.stem = "一斩苍穹(2026).S01E21"
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.dir = self.root / "cartoon"
+        self.dir.mkdir()
+        self.enterContext(patch.dict(os.environ, {"QAS_ARIA2_LOCAL_DIR": ""}))
+
+    def submit(self, *entries):
+        tree = Tree()
+        tree.create_node("root", "root", data={"is_dir": True})
+        for fid, name, size in entries:
+            tree.create_node(fid, fid, "root", data={"is_dir": False, "fid": fid, "size": size,
+                            "path": f"/cartoon/{self.stem}.{name}"})
+        self.plugin.run(self.task, account=self.account, tree=tree if entries else None)
+
+    def test_same_batch_selects_largest_across_extensions_and_keeps_subtitles(self):
+        self.task["addition"]["aria2"]["download_subtitles"] = True
+        self.submit(("a", "mp4", 656), ("b", "mkv", 2560), ("c", "srt", 50))
+        self.assertEqual([c.args[0] for c in self.account.download.call_args_list], [["b"], ["c"]])
+        self.assertEqual(self.plugin.add_uri.call_args_list[0].args[0][1]["out"], self.stem + ".mkv")
+        self.submit(("d", "mp4", 2560), ("e", "mov", 400))
+        self.assertEqual(self.plugin.add_uri.call_count, 2)
+
+    def test_legacy_pending_size_can_be_resolved_before_larger_winner_is_queued(self):
+        self.task["aria2_pending"] = {"smaller": "/cartoon/" + self.stem + ".mp4"}
+        self.account.download.side_effect = lambda fs: ({"code": 0, "data": [{
+            "fid": fs[0], "size": 1 if fs[0] == "smaller" else 2, "download_url": "https://example.invalid"}]}, "")
+        self.submit(("larger", "mkv", 2))
+        self.plugin.add_uri.assert_called_once()
+        self.assertEqual(self.plugin.add_uri.call_args.args[0][1]["out"], self.stem + ".mkv")
+
+    def test_rpc_only_accepts_larger_different_extension_and_holds_same_extension(self):
+        self.submit(("1", "mp4", 1))
+        self.submit(("2", "mkv", 2))
+        self.submit(("3", "mkv", 3))
+        self.assertEqual(self.plugin.add_uri.call_count, 2)
+        self.assertIn("3", self.task["aria2_pending"])
+
+    def test_small_or_equal_history_skips_all_rpc(self):
+        self.submit(("1", "mkv", 20))
+        self.submit(("2", "mp4", 20), ("3", "avi", 19))
+        self.plugin._make_rpc_request.assert_not_called()
+        self.plugin.add_uri.assert_called_once()
+
+    def test_shared_directory_bare_filename_has_no_ownership(self):
+        os.environ["QAS_ARIA2_LOCAL_DIR"] = str(self.root)
+        self.stem = "01"
+        previous = self.dir / "01.mp4"
+        previous.write_bytes(b"old")
+        self.submit(("new", "mkv", 5))
+        self.plugin.add_uri.assert_not_called()
+        self.assertEqual(previous.read_bytes(), b"old")
+
+    def test_staged_completion_checks_bytes_and_removes_only_smaller_videos(self):
+        os.environ["QAS_ARIA2_LOCAL_DIR"] = str(self.root)
+        old = self.dir / (self.stem + ".mp4")
+        old.write_bytes(b"old")
+        target = self.dir / (self.stem + ".mkv")
+        target.write_bytes(b"xx")
+        subtitle = self.dir / (self.stem + ".srt")
+        subtitle.write_bytes(b"sub")
+        other = self.dir / "other.mp4"
+        other.write_bytes(b"1")
+        self.submit(("new", "mkv", 5))
+        options = self.plugin.add_uri.call_args.args[0][1]
+        stage = self.dir / options["out"]
+        stage.write_bytes(b"bad")
+        result = {"status": "complete", "totalLength": "5", "files": [{"path": "/downloads/cartoon/" + stage.name}]}
+        self.plugin._make_rpc_request.return_value = {"result": result}
+        self.submit()
+        self.assertEqual(target.read_bytes(), b"xx")
+        self.assertEqual(old.read_bytes(), b"old")
+        stage.write_bytes(b"large")
+        self.submit()
+        self.assertEqual(target.read_bytes(), b"large")
+        self.assertFalse(old.exists())
+        self.assertFalse(stage.exists())
+        self.assertTrue(other.exists())
+        self.assertTrue(subtitle.exists())
+        self.assertNotIn("aria2_pending_upgrades", self.task)
+        self.submit(("equal", "mov", 5), ("smaller", "mp4", 4))
+        self.plugin.add_uri.assert_called_once()
+
+    def test_failed_staged_upgrade_preserves_old_and_requeues(self):
+        os.environ["QAS_ARIA2_LOCAL_DIR"] = str(self.root)
+        old = self.dir / (self.stem + ".mp4")
+        old.write_bytes(b"old")
+        self.submit(("new", "mp4", 5))
+        self.plugin._make_rpc_request.return_value = {"result": {"status": "error"}}
+        self.plugin.add_uri.return_value = None
+        self.submit()
+        self.assertIn("new", self.task["aria2_pending"])
+        self.assertEqual(old.read_bytes(), b"old")
+
+    def test_lost_rpc_and_evicted_gid_have_different_retry_behaviour(self):
+        os.environ["QAS_ARIA2_LOCAL_DIR"] = str(self.root)
+        old = self.dir / (self.stem + ".mp4")
+        old.write_bytes(b"old")
+        self.submit(("new", "mkv", 10))
+        stage = self.dir / self.plugin.add_uri.call_args.args[0][1]["out"]
+        stage.write_bytes(b"partial")
+        self.plugin._make_rpc_request.return_value = {}
+        self.submit()
+        self.assertIn("aria2_pending_upgrades", self.task)
+        self.assertTrue(stage.exists())
+        self.plugin._make_rpc_request.return_value = {"error": {"code": 1, "message": "GID 123 is not found"}}
+        self.submit()
+        self.assertFalse(stage.exists())
+        self.assertEqual(old.read_bytes(), b"old")
+        self.assertNotIn("aria2_pending_upgrades", self.task)
+        self.assertIn("retry_after", self.task["aria2_pending"]["new"])
+        self.submit()
+        self.plugin.add_uri.assert_called_once()
+
+    def test_lost_add_response_recovers_gid_before_issuing_another_download(self):
+        os.environ["QAS_ARIA2_LOCAL_DIR"] = str(self.root)
+        (self.dir / (self.stem + ".mp4")).write_bytes(b"old")
+        self.plugin.add_uri.return_value = None
+        self.submit(("new", "mkv", 5))
+        self.assertIn("new", self.task["aria2_pending"])
+        options = self.plugin.add_uri.call_args.args[0][1]
+        self.plugin._make_rpc_request.return_value = {"result": {
+            "status": "waiting", "files": [{"path": options["dir"] + "/" + options["out"]}]}}
+        self.submit()
+        self.plugin.add_uri.assert_called_once()
+        self.assertNotIn("aria2_pending", self.task)
+        self.assertEqual(next(iter(self.task["aria2_pending_upgrades"].values()))["gid"], options["gid"])
+
+    def test_backfill_ignores_cloud_upgrade_staging_directory(self):
+        self.task["addition"]["aria2"].update({"download_existing": True, "download_subdir": True})
+        self.account.savepath_fid = {"/cartoon": "cartoon"}
+        self.account.ls_dir.return_value = {"code": 0, "data": {"list": [{
+            "dir": True, "file_name": ".qas-upgrade-" + "a" * 24, "fid": "internal"}]}}
+        self.submit()
+        self.account.ls_dir.assert_called_once_with("cartoon")
+
+    def test_unusable_mount_keeps_new_tree_for_retry_and_never_writes(self):
+        os.environ["QAS_ARIA2_LOCAL_DIR"] = str(self.root)
+        self.task["addition"]["aria2"]["save_path"] = "../escape"
+        self.submit(("new", "mkv", 5))
+        self.plugin.add_uri.assert_not_called()
+        self.assertIn("new", self.task["aria2_pending"])
+
+    def test_persisted_staging_data_cannot_point_outside_matching_task(self):
+        os.environ["QAS_ARIA2_LOCAL_DIR"] = str(self.root)
+        old = self.dir / (self.stem + ".mp4")
+        old.write_bytes(b"old")
+        self.submit(("new", "mkv", 5))
+        key = next(iter(self.task["aria2_pending_upgrades"]))
+        record = self.task["aria2_pending_upgrades"][key]
+        record["stage"] = "../elsewhere"
+        saved = copy.deepcopy(record)
+        self.submit()
+        self.assertEqual(old.read_bytes(), b"old")
+        self.assertEqual(record, saved)

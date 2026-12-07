@@ -604,6 +604,26 @@ class AppIntegrationTests(unittest.TestCase):
                 self.assertTrue(response.json["success"])
                 self.assertEqual(response.json["data"]["list"][0]["file_name_re"], filename)
 
+    def test_preview_selects_largest_renamed_video_and_requires_strict_upgrade(self):
+        name = "一斩苍穹(2026).S01E21"
+        task = {"taskname": "一斩苍穹(2026)", "savepath": "/cartoon", "pattern": r"^.+\.(mp4|mkv)$",
+                "replace": "{TASKNAME}.S01E{E}.{EXT}"}
+        for old_size, upgrade in ((600, True), (2560, False), (4000, False), (None, False)):
+            files = [{"file_name": filename, "size": size, "dir": False, "obj_category": "video"}
+                     for filename, size in (("第21集.mp4", 656), ("21.mkv", "2560"))]
+            with self.subTest(old_size=old_size), \
+                    patch.object(web.Quark, "get_detail", return_value={"code": 0, "data": {"list": files}}), \
+                    patch.object(web.Quark, "get_fids", return_value=[{"fid": "dir"}]), \
+                    patch.object(web.Quark, "ls_dir", return_value={"data": {"list": [
+                        {"file_name": name + ".mp4", "size": old_size}]}}):
+                preview = self.client.post("/get_share_detail", json={
+                    "shareurl": "https://pan.quark.cn/s/test", "stoken": "test", "task": task,
+                }).json["data"]["list"]
+            self.assertIn("preview_skipped", preview[0])
+            self.assertNotIn("file_name_re", preview[0])
+            key = "file_name_re" if upgrade else "file_name_saved"
+            self.assertEqual(preview[1][key], name + (".mkv" if upgrade else ".mp4"))
+
     def test_subscription_failure_returns_reason_and_saves_retry_intent(self):
         self.find.return_value = {"success": False, "candidate": None,
                                   "error": "搜索源暂不可用", "code": "unavailable",
