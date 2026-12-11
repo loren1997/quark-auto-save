@@ -587,7 +587,8 @@
                   <div class="col-auto">
                     <button type="button" class="btn btn-outline-primary btn-sm" @click="copyTaskToClipboard(index)" title="复制任务参数到粘贴板"><i class=" bi bi-clipboard-check-fill"></i></button>
                     <button class="btn btn-warning btn-sm" v-if="task.shareurl_ban" :title="task.shareurl_ban" disabled><i class="bi bi-exclamation-triangle-fill"></i></button>
-                    <button type="button" class="btn btn-outline-primary btn-sm" @click="runScriptNow(index)" title="查找最新有效链接后运行；未找到则保留原链接"><i class="bi bi-play-fill"></i></button>
+                    <button type="button" class="btn btn-outline-primary btn-sm" :disabled="runRequestPending || !!backgroundRun || !task.shareurl" @click="runScriptNow(index, 'original')" title="直接使用此任务当前的分享链接运行"><i class="bi bi-play-fill" aria-hidden="true"></i>运行原链接</button>
+                    <button type="button" class="btn btn-outline-primary btn-sm" :disabled="runRequestPending || !!backgroundRun" @click="runScriptNow(index)" title="查找最新有效链接后运行；未找到则保留原链接">换源运行</button>
                     <button type="button" class="btn btn-outline-danger btn-sm" @click="removeTask(index)" title="删除此任务"><i class="bi bi-trash3-fill"></i></button>
                   </div>
                 </div>
@@ -1216,7 +1217,7 @@
           return {queued: '排队中', running: '运行中', waiting: '等待自动查找', succeeded: '运行结束', failed: '运行失败', interrupted: '已中断'}[status] || status;
         },
         runTriggerLabel(trigger) {
-          return {manual: '手动运行', scheduled: '定时运行', discovery: '热门订阅'}[trigger] || '运行';
+          return {manual: '手动运行', manual_original: '运行原链接', scheduled: '定时运行', discovery: '热门订阅'}[trigger] || '运行';
         },
         runStageLabel(run) {
           if (run.status === 'queued') return '排队中，等待前一项完成';
@@ -1438,7 +1439,7 @@
             this.formData.cookie.splice(index, 1);
         },
         testPush() {
-          this.runScriptNow(1, true);
+          this.runScriptNow(null, 'test');
         },
         addPush() {
           key = prompt("增加的键名", "");
@@ -1539,15 +1540,16 @@
         clearData(target) {
           this[target] = "";
         },
-        async runScriptNow(task_index = null, test = false) {
+        async runScriptNow(task_index = null, mode = 'latest') {
           let body = {};
-          if (test) {
+          if (mode === 'test') {
             body = {quark_test: true, cookie: this.formData.cookie, push_config: this.formData.push_config};
           } else if (task_index != null) {
             const task = {...this.formData.tasklist[task_index]};
             delete task.runweek;
             delete task.enddate;
             body = {tasklist: [task]};
+            if (mode === 'original') body.source_mode = 'original';
           } else if (this.configModified && !confirm('配置已修改但未保存，是否继续运行？')) {
             return;
           }

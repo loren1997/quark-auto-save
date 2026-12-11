@@ -36,7 +36,7 @@ def history_retention_days(settings):
 
 
 def validate_payload(payload):
-    allowed = {"tasklist", "quark_test", "cookie", "push_config", "discovery_id", "shareurl"}
+    allowed = {"tasklist", "quark_test", "cookie", "push_config", "discovery_id", "shareurl", "source_mode"}
     if not isinstance(payload, dict) or set(payload) - allowed:
         raise ValueError("运行参数必须是 JSON 对象，且只包含允许的任务参数")
     if len(json.dumps(payload, ensure_ascii=False).encode()) > 256 * 1024:
@@ -56,6 +56,10 @@ def validate_payload(payload):
             or any(not isinstance(task, dict) or not isinstance(task.get("taskname"), str)
                    or len(task["taskname"]) > 300 for task in tasks)):
         raise ValueError("任务列表格式不正确")
+    if "source_mode" in payload:
+        if (payload["source_mode"] != "original" or set(payload) != {"tasklist", "source_mode"}
+                or len(tasks) != 1 or not isinstance(tasks[0].get("shareurl"), str) or not tasks[0]["shareurl"].strip()):
+            raise ValueError("运行原链接需要选择一个带分享链接的任务")
     if "cookie" in payload and (not isinstance(payload["cookie"], list)
             or any(not isinstance(item, str) or len(item) > 20000 for item in payload["cookie"])):
         raise ValueError("Cookie 参数格式不正确")
@@ -246,6 +250,10 @@ class RunManager:
 
     def start(self, payload, trigger="manual"):
         payload = validate_payload(payload)
+        if payload.get("source_mode") == "original":
+            if trigger != "manual":
+                raise ValueError("运行原链接仅适用于手动任务")
+            trigger = "manual_original"
         with self.condition:
             self._refresh_other_runs()
             if "discovery_id" in payload:
@@ -416,7 +424,9 @@ class RunManager:
                                    PUSH_CONFIG=json.dumps(payload.get("push_config", {})))
             elif payload.get("tasklist"):
                 environment["TASKLIST"] = json.dumps(payload["tasklist"], ensure_ascii=False)
-            if record["trigger"] == "manual" and not payload.get("quark_test") and "discovery_id" not in payload:
+            if record["trigger"] == "manual_original":
+                environment["QAS_MANUAL_RUN"] = "original"
+            elif record["trigger"] == "manual" and not payload.get("quark_test") and "discovery_id" not in payload:
                 environment["QAS_MANUAL_RUN"] = "1"
             with self.condition:
                 record.update(status="running", started_at=now())

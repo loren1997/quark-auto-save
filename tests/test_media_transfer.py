@@ -135,6 +135,57 @@ class MediaTransferTests(unittest.TestCase):
             self.account.do_save_task(self.task, latest=True)
         self.assertEqual(self.saved, [(["v", "s"], "original")])
 
+    def test_manual_original_runs_saved_folder_and_does_not_search_for_episode_gaps(self):
+        folder = "a" * 32
+        self.task.update(shareurl=f"https://pan.quark.cn/s/original?pwd=ABCD#/list/share/{folder}",
+                         resource_id="bangumi:42", resource_type="anime", shareurl_ban="旧失效记录",
+                         pattern=qas.MEDIA_PATTERN, replace="{TASKNAME}.S01E{E}.{EXT}")
+        self.source[folder] = [file("v1", "01.mp4"), file("v3", "03.mp4"), file("s", "03.srt")]
+        url = self.task["shareurl"]
+
+        def detail(share, token, fid, **kwargs):
+            self.assertEqual((share, token, fid), ("original", "token", folder))
+            return {"code": 0, "data": {"list": copy.deepcopy(self.source[fid]),
+                    "full_path": [file(folder, "本季", True)]}}
+
+        with patch.object(self.account, "get_detail", side_effect=detail), \
+                patch.object(self.account, "_video_leaf_folders") as leaves, \
+                patch.object(self.account, "repair_share") as repair, \
+                patch.object(self.account, "find_valid_resource") as find, \
+                patch.object(self.account, "repair_episode_gaps") as gaps:
+            tree = self.account.do_save_task(self.task, original_only=True)
+        self.account.get_stoken.assert_called_once_with("original", "ABCD")
+        leaves.assert_not_called()
+        repair.assert_not_called()
+        find.assert_not_called()
+        gaps.assert_not_called()
+        self.assertEqual(self.saved, [(["v1", "v3", "s"], "original")])
+        self.assertTrue(tree)
+        self.assertEqual({f["file_name"] for f in self.target},
+                         {"测试剧.S01E01.mp4", "测试剧.S01E03.mp4", "测试剧.S01E03.srt"})
+        self.assertNotIn("shareurl_ban", self.task)
+        self.assertEqual(self.task["shareurl"], url)
+
+    def test_original_mode_requires_readable_video_share_before_running_pending_downloads(self):
+        self.task.update(aria2_pending={"v": "/cartoon/01.mp4"}, addition={"aria2": {"auto_download": True}})
+        self.target = [file("saved-v", "01.mp4")]
+        self.source[""] = [file("v", "01.mp4")]
+        plugin = Mock(spec=["is_active", "run"], is_active=True)
+        plugin.run.return_value = None
+        with patch.object(qas.Config, "load_plugins", return_value=({"aria2": plugin}, {}, {})), \
+                patch.object(self.account, "update_savepath_fid"), patch.object(self.account, "repair_share") as repair:
+            for listing in ({"code": 0, "data": {"list": [file("sub", "01.srt")]}},
+                            {"code": 404, "message": "分享已取消"}, {"code": 0, "data": {"truncated": True, "list": []}}):
+                with self.subTest(listing=listing), patch.object(self.account, "get_detail", return_value=listing):
+                    qas.do_save(self.account, [self.task], original_only=True)
+                    plugin.run.assert_not_called()
+                    self.assertEqual(self.task["aria2_pending"], {"v": "/cartoon/01.mp4"})
+            qas.do_save(self.account, [self.task], original_only=True)
+        plugin.run.assert_called_once()
+        self.assertIs(plugin.run.call_args.kwargs["tree"], False)
+        self.assertEqual(self.saved, [])
+        repair.assert_not_called()
+
     def test_partial_scan_never_saves_subtitles_or_requests_replacement(self):
         for response in ({"code": 503}, {"code": 0, "data": {"list": [], "truncated": True}}):
             with self.subTest(response=response), patch.object(self.account, "get_detail", side_effect=[

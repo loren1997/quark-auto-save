@@ -88,6 +88,8 @@ def main():
                       stage="search", source="站内搜索 Meijusou", query="测试动漫 第2集",
                       created_at="2026-11-10T01:00:00+08:00", started_at="2026-11-10T01:00:00+08:00",
                       finished_at=None, error="", exit_code=None, discovery_id=payload.get("discovery_id", ""))
+        if payload.get("source_mode") == "original":
+            record["trigger"] = "manual_original"
         if "discovery_id" in payload and any(row["status"] == "running" for row in records):
             record.update(status="queued", started_at=None)
         records.insert(0, record)
@@ -336,6 +338,19 @@ def main():
                 assert "ui-test-only-secret" not in json.dumps(runs)
                 finish_run()
                 page.wait_for_function("!app.backgroundRun")
+
+                row = page.locator(".task").filter(has_text="测试动漫")
+                assert page.locator(".task").filter(has_text="已有任务").get_by_role("button", name="运行原链接").is_disabled()
+                row.get_by_role("button", name="运行原链接", exact=True).click()
+                page.wait_for_function("app.backgroundRun && !app.runRequestPending")
+                assert runs[-1] == {"tasklist": [retry], "source_mode": "original"}
+                assert retry["shareurl"]
+                assert row.get_by_role("button", name="运行原链接").is_disabled()
+                page.locator("a.nav-link").filter(has_text="运行日志").click()
+                assert "运行原链接" in page.locator("#run-history option:checked").inner_text()
+                finish_run()
+                page.wait_for_function("!app.backgroundRun")
+                page.get_by_role("link", name="任务列表").click()
 
                 # Running everything passes no task overrides, preserving saved weekdays.
                 page.wait_for_function("!app.configModified")

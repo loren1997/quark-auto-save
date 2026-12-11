@@ -2,7 +2,9 @@
 
 本版在原项目基础上维护，保留上游许可证和插件。默认工作方式是：NAS 上运行订阅服务，定时将夸克分享转存到自己的夸克网盘。需要 NAS 本地文件时，可启用已有 Aria2 插件。
 
-**V3.13.22（2026-12-07）** 在同一保存目录中，任务按重命名后的主文件名比较视频大小。例如 `S01E21.mp4` 和 `S01E21.mkv` 会比较实际字节数，新文件更大才更新，大小相同或更小就保留原件。配套字幕单独处理。NAS 上已经下载的文件可通过[共享 Aria2 下载目录](#共享-aria2-下载目录)升级。[更新、备份与回退](#6-更新备份与回退)
+**V3.13.23（2026-12-12）** 在任务列表点击“运行原链接”，会立即从分享链接栏中指定的目录开始，沿用任务的文件筛选、命名和下载设置。链接失效时，运行日志会列出原因。遇到缺集时，本次只处理该分享中已有的集数。需要搜索最新有效分享时，点同一行的“换源运行”。[更新、备份与回退](#6-更新备份与回退)
+
+**V3.13.22** 在同一保存目录中，任务按重命名后的主文件名比较视频大小。例如 `S01E21.mp4` 和 `S01E21.mkv` 会比较实际字节数，新文件更大才更新，大小相同或更小就保留原件。配套字幕单独处理。NAS 上已经下载的文件可通过[共享 Aria2 下载目录](#共享-aria2-下载目录)升级。
 
 **V3.13.21** 任务列表保留片名中已有的作品年份，无法确认的年份不会自动补写。如果分享把新集直接放在当前目录、往集按集数段放进子目录，追更会同时检查两处。
 
@@ -26,7 +28,7 @@ docker compose -p qas-maintained exec -T quark-auto-save python scripts/probe_in
 
 V3.13.12 将所有任务的 `auto_download` 默认设为开启，升级首次启动时一次性开启已有任务及待查找订阅；此后手动关闭的任务会保留关闭设置。本次升级不启用历史补下载，已转存的视频不会因此重新入队；原有失败重试和用户明确设置的补下载继续生效。Aria2 仍需配置并保持可用。升级包同时更新主程序和 Telegram Web 两个镜像，并包含 V3.13.11 的资源搜索修复。
 
-手动运行单个任务会重新搜索，即使原链接仍有效或已关闭定时换源。本轮重新查询索引、网页和 Telegram，汇总候选后按来源发布时间由新到旧验证，未标注时间的排在后面。每条候选都要匹配资源帖标题，并确认分享内有可读取的视频。找到有效分享后使用对应的视频目录，保留命名、保存路径及下载设置。同一链接再次入选时保留文件起始边界。未找到时保留原链接设置，复查目录后再转存。旧版自动选中的原链接若缺少可核对的帖子标题，本轮跳过转存，等下一次任务运行时重新搜帖。用户明确配置的原链接仍按原任务执行。开启删除子目录重存的任务仍禁止自动替换链接。
+选择手动查找最新资源时，即使原链接仍有效或已关闭定时换源，本轮也会重新查询索引、网页和 Telegram，汇总候选后按来源发布时间由新到旧验证，未标注时间的排在后面。每条候选都要匹配资源帖标题，并确认分享内有可读取的视频。找到有效分享后使用对应的视频目录，保留命名、保存路径及下载设置。同一链接再次入选时保留文件起始边界。未找到时保留原链接设置，复查目录后再转存。旧版自动选中的原链接若缺少可核对的帖子标题，本轮跳过转存，等下一次任务运行时重新搜帖。用户明确配置的原链接仍按原任务执行。开启删除子目录重存的任务仍禁止自动替换链接。
 
 “最新”指当前来源在本轮搜索范围内返回的候选；无法证明未被索引或缺少发布时间的资源是否更新。启用自动换源后，定时任务在选定星期的每次运行都会重新查找，包括原分享仍有效时。任务单独设置的 `auto_repair` 优先于全局开关。归档直链及机器人富文本取链继续可用，限流等待不会被手动刷新绕过。
 
@@ -57,7 +59,7 @@ V3.11 支持 Telegram 账号和频道文件夹，热门周历先显示快照再�
 
 ### 与原作者版本并行安装（推荐）
 
-使用 [维护版 V3.13.22 发布包](https://github.com/loren1997/quark-auto-save/releases/tag/maintenance-v3.13.22) 中的 `quark-auto-save-nas-docker-v3.13.22.zip`。将其中三个文件放到独立目录，例如 `/root/quark-save-gpt`；复制 `.env.example` 为 `.env` 并设置管理密码，然后运行：
+使用 [维护版 V3.13.23 发布包](https://github.com/loren1997/quark-auto-save/releases/tag/maintenance-v3.13.23) 中的 `quark-auto-save-nas-docker-v3.13.23.zip`。将其中三个文件放到独立目录，例如 `/root/quark-save-gpt`；复制 `.env.example` 为 `.env` 并设置管理密码，然后运行：
 
 
 ```sh
@@ -258,18 +260,18 @@ V3.3 会迁移工厂默认设置：热门任务原 `/追更/片名` 改为 `/car
 
 ### 已安装并行发布包（`/root/quark-save-gpt`）
 
-以下命令将旧维护版更新到 **V3.13.22（2026-12-07）**。先检查 Compose 配置并拉取镜像，然后停止维护版、备份并重新启动。原有的 `.env`、Cookie、订阅、端口及 Telegram 浏览器会话卷均保留。
+以下命令将旧维护版更新到 **V3.13.23（2026-12-12）**。先检查 Compose 配置并拉取镜像，然后停止维护版、备份并重新启动。原有的 `.env`、Cookie、订阅、端口及 Telegram 浏览器会话卷均保留。
 
 ```sh
 (
 set -e
 cd /root/quark-save-gpt
-curl -fL --retry 2 https://github.com/loren1997/quark-auto-save/releases/download/maintenance-v3.13.22/compose.yaml -o compose.yaml.next
+curl -fL --retry 2 https://github.com/loren1997/quark-auto-save/releases/download/maintenance-v3.13.23/compose.yaml -o compose.yaml.next
 set -- -f compose.yaml.next
 if [ -f compose.override.yaml ]; then set -- "$@" -f compose.override.yaml; fi
 docker compose -p qas-maintained "$@" config --quiet
 docker compose -p qas-maintained "$@" pull
-backup="backup-v3.13.22-$(date +%Y%m%d-%H%M%S)"
+backup="backup-v3.13.23-$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$backup"
 docker compose -p qas-maintained stop quark-auto-save
 cp -a compose.yaml .env config "$backup/"

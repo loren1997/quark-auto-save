@@ -2,6 +2,7 @@ import contextlib
 from copy import deepcopy
 from datetime import datetime
 import io
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -59,6 +60,53 @@ class TaskScheduleTests(unittest.TestCase):
         listing.assert_not_called()
         self.assertEqual(self.task, before)
         self.assertIn("待换源", self.output.getvalue())
+
+    def test_manual_original_cli_runs_one_task_off_schedule_without_changing_its_schedule(self):
+        self.task.update(enddate="2026-11-01", startfid="keep-boundary")
+        other = dict(self.task, taskname="其他作品")
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            config_path = str(Path(directory) / "config.json")
+            qas.Config.write_json(config_path, {"tasklist": [self.task, other], "cookie": "fixture"})
+            stack.enter_context(patch.dict(os.environ, {"TASKLIST": json.dumps([self.task]), "QAS_MANUAL_RUN": "original"}, clear=True))
+            stack.enter_context(patch.object(qas.sys, "argv", ["quark_auto_save.py", config_path]))
+            stack.enter_context(patch.object(qas, "verify_account", side_effect=lambda a: setattr(a, "is_active", True)))
+            stack.enter_context(patch.object(qas.Quark, "update_savepath_fid"))
+            stack.enter_context(patch.object(qas.Config, "load_plugins", return_value=({}, {}, {})))
+            retry = stack.enter_context(patch.object(qas, "retry_pending_subscriptions"))
+            save = stack.enter_context(patch.object(qas.Quark, "do_save_task", return_value=False))
+            qas.main()
+            saved = qas.Config.read_json(config_path)["tasklist"]
+        retry.assert_not_called()
+        save.assert_called_once()
+        self.assertEqual(save.call_args.args[0]["taskname"], self.task["taskname"])
+        self.assertEqual(save.call_args.kwargs, {"original_only": True})
+        for key in ("shareurl", "startfid", "runweek", "enddate"):
+            self.assertEqual(saved[0][key], self.task[key])
+        self.assertEqual(saved[1]["taskname"], other["taskname"])
+
+    def test_manual_original_empty_selection_cannot_run_every_task(self):
+        for raw in ("", "[]", "not-json", json.dumps([self.task, self.task])):
+            with self.subTest(raw=raw), patch.dict(os.environ, {"QAS_MANUAL_RUN": "original", "TASKLIST": raw}, clear=True), \
+                    patch.object(qas, "retry_pending_subscriptions") as retry, patch.object(qas, "do_save") as save:
+                qas.main()
+                retry.assert_not_called()
+                save.assert_not_called()
+
+    def test_manual_original_rechecks_expired_link_and_retains_pending_downloads(self):
+        del self.task["runweek"]
+        self.task["aria2_pending"] = {"pending": "/cartoon/待下载.mp4"}
+        self.task["addition"]["aria2"]["download_existing"] = True
+        plugin = SimpleNamespace(is_active=True, run=Mock())
+        with patch.object(qas.Config, "load_plugins", return_value=({"aria2": plugin}, {}, {})), \
+                patch.object(self.account, "update_savepath_fid"), patch.object(self.account, "repair_share") as repair, \
+                patch.object(self.account, "get_stoken", return_value={"status": 404, "code": 41012, "message": "分享已取消"}) as token:
+            qas.do_save(self.account, [self.task], original_only=True)
+        token.assert_called_once_with("oldshare", "")
+        repair.assert_not_called()
+        plugin.run.assert_not_called()
+        self.assertIn("原链接验证失败：分享已取消", self.output.getvalue())
+        self.assertEqual(self.task["aria2_pending"], {"pending": "/cartoon/待下载.mp4"})
+        self.assertTrue(self.task["addition"]["aria2"]["download_existing"])
 
     def test_scheduled_config_run_refreshes_each_friday_and_falls_back_to_last_saved_source(self):
         task = deepcopy(self.task)

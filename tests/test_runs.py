@@ -422,6 +422,31 @@ class BackgroundRunApiTests(RunFixture):
                               ("/api/runs/" + "a" * 32, "get"), ("/run_script_now", "post")):
             self.assertEqual(getattr(self.client, method)(route).status_code, 401)
 
+    def test_original_link_run_passes_the_selected_task_and_records_its_mode(self):
+        url = "https://pan.quark.cn/s/example#/list/share/folder"
+        task = {"taskname": "指定作品", "shareurl": url}
+        self.script.write_text(
+            "import json, os\n"
+            "print(os.environ.get('QAS_MANUAL_RUN'))\n"
+            f"print(json.loads(os.environ['TASKLIST']) == {[task]!r})\n", encoding="utf-8")
+        response = self.client.post("/api/runs", json={"source_mode": "original", "tasklist": [task]})
+        self.assertEqual(response.status_code, 202)
+        record = response.json["data"]
+        self.assertEqual((record["trigger"], record["task"]), ("manual_original", task["taskname"]))
+        finished = self.finish(self.web_manager, record["id"])
+        self.assertEqual([line["text"] for line in finished["logs"]], ["original", "True"])
+        self.assertEqual(self.client.get(f"/api/runs/{record['id']}").json["data"]["trigger"], "manual_original")
+
+    def test_original_link_rejects_ambiguous_runs_before_starting_a_process(self):
+        task = {"taskname": "指定作品", "shareurl": "https://pan.quark.cn/s/example"}
+        for changes in ({}, {"tasklist": [task, task]}, {"tasklist": [{"taskname": "缺链接"}]},
+                        {"tasklist": [task], "quark_test": True}, {"discovery_id": "anime:1"},
+                        {"tasklist": [task], "source_mode": "invalid"}):
+            with self.subTest(changes=changes):
+                result = self.client.post("/api/runs", json={"source_mode": "original", **changes})
+                self.assertEqual(result.status_code, 400)
+        self.assertEqual(self.web_manager.list(), [])
+
     def test_retention_settings_validate_and_persist_without_touching_tasks(self):
         with patch.object(web, "reload_tasks", return_value=True):
             for value in (0, 366, True, "7", 1.5, None):

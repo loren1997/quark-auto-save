@@ -2656,20 +2656,29 @@ class Quark:
         except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
             print(f"补集暂未完成（{type(exc).__name__}）；保留原订阅和已有文件")
 
-    def do_save_task(self, task, latest=False):
+    def do_save_task(self, task, latest=False, *, original_only=False):
         if not task_is_due(task):
             print("任务不在运行周期内，跳过；失效分享将在任务运行日复查并自动换源")
             return
         apply_media_rename_defaults(task)
-        replacement = self.repair_share(task, reason="查找最新有效资源", latest=True) if latest else None
+        if original_only:
+            print("手动运行原链接：使用任务当前的分享链接和转存规则")
+        replacement = self.repair_share(task, reason="查找最新有效资源", latest=True) if latest and not original_only else None
         report_progress("verify", task=task.get("taskname", ""), source="搜索结果" if replacement else "当前分享")
         # Recheck historical bans: older versions also banned temporary login errors.
-        repaired = latest
-        pwd_id, passcode, pdir_fid, _ = self.extract_url(task["shareurl"])
+        repaired = latest or original_only
+        shareurl = task["shareurl"]
+        if original_only:
+            from app.sdk.common import normalize_share_url
+            shareurl = normalize_share_url(shareurl)
+            if not shareurl:
+                print("原链接验证失败：请检查任务中的夸克分享链接")
+                return
+        pwd_id, passcode, pdir_fid, _ = self.extract_url(shareurl)
         try:
             token = {"status": 200, "data": {"stoken": replacement["stoken"]}} if replacement else self.get_stoken(pwd_id, passcode)
         except (requests.RequestException, ValueError) as exc:
-            print(f"跳过任务：分享验证暂不可用（{type(exc).__name__}）")
+            print(f"分享验证失败（{type(exc).__name__}），保留原链接，下次重试")
             return
         stoken = (token.get("data") or {}).get("stoken")
         if token.get("status") != 200 or not stoken:
@@ -2678,6 +2687,9 @@ class Quark:
                 if task.get("shareurl_ban") != message:
                     add_notify(f"❌《{task['taskname']}》：{message}\n")
                 task["shareurl_ban"] = message
+                if original_only:
+                    print(f"原链接验证失败：{message}")
+                    return
                 replacement = None if latest else self.repair_share(task)
                 if not replacement:
                     return
@@ -2686,7 +2698,7 @@ class Quark:
                 )
                 repaired = True
             else:
-                print(f"跳过任务：{message}；保留原订阅，下次重试")
+                print(f"分享验证失败：{message}；保留原订阅，下次重试")
                 return
         else:
             task.pop("shareurl_ban", None)
@@ -2695,7 +2707,8 @@ class Quark:
         auto_selected = task.get("resource_id") or any(
             isinstance(entry, dict) and entry.get("to_id") == pwd_id for entry in task.get("repair_history", [])
         )
-        check_current = not replacement and (latest or auto_selected) and not task.get("update_subdir_resave_mode")
+        check_current = (not original_only and not replacement and (latest or auto_selected)
+                         and not task.get("update_subdir_resave_mode"))
         if check_current and auto_selected:
             from app.sdk.common import normalize_share_url
             current_url = normalize_share_url(task["shareurl"])
@@ -2711,6 +2724,10 @@ class Quark:
         updated_tree = self.dir_check_and_save(task, pwd_id, stoken, pdir_fid, scan_state=scan_state,
                                               check_current=bool(check_current), direct_only=bool(replacement))
         no_video = scan_state.get("complete") and not scan_state.get("has_video")
+        if original_only and (not scan_state.get("complete") or no_video):
+            reason = task.get("shareurl_ban") or ("分享内没有视频文件" if no_video else "无法完整读取分享目录")
+            print(f"原链接转存未完成：{reason}")
+            return
         if not repaired and (no_video or is_expired_share({"message": task.get("shareurl_ban", "")})):
             reason = "分享不含视频" if no_video else "分享已失效"
             replacement = self.repair_share(task, reason=reason)
@@ -2719,7 +2736,8 @@ class Quark:
                     task, replacement["pwd_id"], replacement["stoken"], replacement["pdir_fid"], direct_only=True
                 )
         self.do_rename(updated_tree, task=task)
-        self.repair_episode_gaps(task, updated_tree)
+        if not original_only:
+            self.repair_episode_gaps(task, updated_tree)
         if updated_tree.size(1) > 0:
             self.do_rename(updated_tree, task=task)
             print()
@@ -3267,7 +3285,7 @@ def retry_pending_subscriptions(account, config_path):
     return promoted
 
 
-def do_save(account, tasklist=[], latest=False, *, scheduled=False):
+def do_save(account, tasklist=[], latest=False, *, scheduled=False, original_only=False):
     print(f"🧩 载入插件")
     plugins, CONFIG_DATA["plugins"], task_plugins_config = Config.load_plugins(
         CONFIG_DATA.get("plugins", {})
@@ -3310,7 +3328,10 @@ def do_save(account, tasklist=[], latest=False, *, scheduled=False):
             print("任务不在运行周期内，跳过" + ("；已失效分享待换源，等待任务运行日" if task.get("shareurl_ban") else ""))
         else:
             refresh = latest or (scheduled and task.get("auto_repair", CONFIG_DATA.get("auto_repair", True)))
-            is_new_tree = account.do_save_task(task, latest=refresh)
+            is_new_tree = (account.do_save_task(task, original_only=True) if original_only
+                           else account.do_save_task(task, latest=refresh))
+            if original_only and is_new_tree is None:
+                continue
 
             # 补充任务的插件配置
             def merge_dicts(a, b):
@@ -3397,6 +3418,13 @@ def main():
             tasklist_from_env = json.loads(tasklist_json)
         except Exception as e:
             print(f"从环境变量解析任务列表失败 {e}")
+    manual_mode = os.environ.get("QAS_MANUAL_RUN")
+    if manual_mode == "original" and (not isinstance(tasklist_from_env, list) or len(tasklist_from_env) != 1
+                                      or not isinstance(tasklist_from_env[0], dict)
+                                      or not isinstance(tasklist_from_env[0].get("shareurl"), str)
+                                      or not tasklist_from_env[0]["shareurl"].strip()):
+        print("运行原链接失败：请选择一个带分享链接的任务")
+        return
     # 检查本地文件是否存在，如果不存在就下载
     if not os.path.exists(config_path):
         if os.environ.get("QUARK_COOKIE"):
@@ -3450,7 +3478,12 @@ def main():
         # 任务列表
         if tasklist_from_env:
             originals = deepcopy(tasklist_from_env)
-            do_save(accounts[0], tasklist_from_env, **({"latest": True} if os.environ.get("QAS_MANUAL_RUN") == "1" else {}))
+            if manual_mode == "original":
+                tasklist_from_env[0].pop("runweek", None)
+                tasklist_from_env[0].pop("enddate", None)
+                do_save(accounts[0], tasklist_from_env, original_only=True)
+            else:
+                do_save(accounts[0], tasklist_from_env, **({"latest": True} if manual_mode == "1" else {}))
             for original, updated in zip(originals, tasklist_from_env):
                 Config.merge_task_state(CONFIG_DATA, original, updated)
         else:
@@ -3462,7 +3495,7 @@ def main():
             latest_cookies = Config.get_cookies(CONFIG_DATA.get("cookie")) or []
             if (latest_cookies and isinstance(latest_cookies[0], str)
                     and latest_cookies[0].strip() == cookies[0].strip()):
-                run_options = {"latest": True} if os.environ.get("QAS_MANUAL_RUN") == "1" else {"scheduled": True}
+                run_options = {"latest": True} if manual_mode == "1" else {"scheduled": True}
                 do_save(accounts[0], CONFIG_DATA.get("tasklist", []), **run_options)
             else:
                 print("运行期间 Cookie 已修改，本轮停止转存，下次运行将重新验证账号")
