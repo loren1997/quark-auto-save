@@ -59,7 +59,7 @@ V3.11 支持 Telegram 账号和频道文件夹，热门周历先显示快照再�
 
 ### 与原作者版本并行安装（推荐）
 
-使用 [维护版 V3.13.23 发布包](https://github.com/loren1997/quark-auto-save/releases/tag/maintenance-v3.13.23) 中的 `quark-auto-save-nas-docker-v3.13.23.zip`。将其中三个文件放到独立目录，例如 `/root/quark-save-gpt`；复制 `.env.example` 为 `.env` 并设置管理密码，然后运行：
+首次安装请先下载 [维护版 V3.13.22 的 NAS 安装包](https://github.com/loren1997/quark-auto-save/releases/download/maintenance-v3.13.22/quark-auto-save-nas-docker-v3.13.22.zip)。将其中三个文件放到 `/root/quark-save-gpt`，复制 `.env.example` 为 `.env` 并设置管理密码，然后启动服务。
 
 
 ```sh
@@ -70,7 +70,7 @@ docker compose -p qas-maintained pull
 docker compose -p qas-maintained up -d
 ```
 
-发布包默认端口 **5006**，项目名 `qas-maintained`，没有固定容器名；与原版使用不同目录和数据卷。已有维护版的 `.env` 和 `config/` 必须保留，不要重新复制模板。更新方法见第 6 节。
+V3.13.22 启动后，按[第 6 节](#6-更新备份与回退)更新到 V3.13.23。发布包默认端口 **5006**，项目名 `qas-maintained`，与原版使用不同目录和数据卷。已有维护版的安装请保留原来的 `.env` 和 `config/`。
 
 ### 从源码构建
 
@@ -136,7 +136,7 @@ V3.8.1 在不同订阅和进程间共享来源冷却：超时默认 60 秒、HTT
 
 资源线索保存在 `config/quark_config.resources.json`。删除任务后仍可用它们重新搜索。复查历史链接时，程序需要重新确认作品归属。只有任务名和纯集号目录的旧记录会继续走实时搜索，取得与链接对应的片名介绍后再验证。
 
-第 6 节的更新命令会自动读取安装目录下的当前配置与 `backup-v*/config/quark_config.json`，按修改时间最多检查 10 份配置，导入其中的资源线索。它只写入独立线索文件，不恢复订阅、Cookie 或其他旧设置；以后备份时保留整个 `config/` 即可。
+需要合并旧备份中的线索时，可单独运行[历史线索恢复命令](#从备份导入资源线索)。它按修改时间最多读取 10 份配置，将找到的线索写入当前资源线索文件。备份时请保留整个 `config/`。
 
 在一次自动查找中会记住失败的索引来源，后续译名查询不再重复等待该来源；其他健康来源继续查询。后续任务在来源冷却到期后重新尝试，不会修改或永久禁用搜索配置。日志保留首次超时等失败原因。
 
@@ -148,7 +148,7 @@ V3.8.1 在不同订阅和进程间共享来源冷却：超时默认 60 秒、HTT
 
 网页搜索使用独立请求，不使用账号 Cookie、`.netrc` 或操作系统保存的代理配置；NAS 必须能访问对应搜索引擎和网页。可在容器环境中显式设置 `HTTP_PROXY` / `HTTPS_PROXY` 使用自己信任的代理，代理负责最终域名解析和转发。网络受限时也可在系统配置关闭“网页搜索”，继续使用自托管 PanSou/CloudSaver。网页来源及真实标题会保留，自动订阅仍检查夸克分享中的实际文件。
 
-使用仓库或发布包的 Compose 时，可在 `.env` 增加 `QAS_PROXY=http://你的代理局域网地址:端口`，然后 `docker compose -p qas-maintained up -d` 重建容器；V3.8.1 会让应用与 PanSou 同时使用该代理。默认不启用代理；不要把 NAS 以外的代理写成 `127.0.0.1`，该地址在容器内指向容器自身。代理不能保证解除网站验证码或封禁。
+使用并行安装包时，可在 `.env` 增加 `QAS_PROXY=http://你的代理局域网地址:端口`。V3.13.23 本地构建版在安装目录执行 `docker compose -p qas-maintained up -d --no-deps pansou telegram-web`，再执行 `sh qas-original-link-v3.13.23/install.sh`，让各服务采用新代理。V3.13.22 预构建安装可执行 `docker compose -p qas-maintained up -d`。默认不启用代理，容器内的 `127.0.0.1` 指向容器自身，请填写代理的局域网地址。
 
 “每次定时运行时查找最新有效分享”默认启用。任务在选定星期运行时都会重新查找。只有字幕的分享会跳过。登录、提取码、网络、限流等错误或未完成的目录扫描会记录原因，保留原订阅供下次重试。
 
@@ -238,9 +238,11 @@ services:
       QAS_ARIA2_LOCAL_DIR: /aria2-downloads
 ```
 
+在 V3.13.23 本地构建版上执行以下命令应用挂载。使用 V3.13.22 预构建镜像时，将第二行换为 `docker compose -p qas-maintained up -d --no-deps quark-auto-save`。
+
 ```sh
 cd /root/quark-save-gpt
-docker compose -p qas-maintained config --quiet && docker compose -p qas-maintained up -d quark-auto-save
+sh qas-original-link-v3.13.23/install.sh
 docker compose -p qas-maintained exec -T quark-auto-save sh -ec 'test -d "$QAS_ARIA2_LOCAL_DIR" && test -w "$QAS_ARIA2_LOCAL_DIR" && echo "下载根目录可写"'
 ```
 
@@ -260,32 +262,32 @@ V3.3 会迁移工厂默认设置：热门任务原 `/追更/片名` 改为 `/car
 
 ### 已安装并行发布包（`/root/quark-save-gpt`）
 
-以下命令将旧维护版更新到 **V3.13.23（2026-12-12）**。先检查 Compose 配置并拉取镜像，然后停止维护版、备份并重新启动。原有的 `.env`、Cookie、订阅、端口及 Telegram 浏览器会话卷均保留。
+以下命令适用于已安装 V3.13.22 的 `qas-maintained` 部署。本次发布未生成 V3.13.23 预构建镜像。NAS 使用上一版主程序镜像 `sha-63b78d3` 作为基座，在本地构建，只重建 `quark-auto-save` 服务。请等待当前转存任务结束。备份可使用 NAS 快照，包含安装目录里的 `config/`、`.env`、`compose.yaml` 和已有的 Compose 覆盖文件。
 
 ```sh
 (
 set -e
 cd /root/quark-save-gpt
-curl -fL --retry 2 https://github.com/loren1997/quark-auto-save/releases/download/maintenance-v3.13.23/compose.yaml -o compose.yaml.next
-set -- -f compose.yaml.next
-if [ -f compose.override.yaml ]; then set -- "$@" -f compose.override.yaml; fi
-docker compose -p qas-maintained "$@" config --quiet
-docker compose -p qas-maintained "$@" pull
-backup="backup-v3.13.23-$(date +%Y%m%d-%H%M%S)"
-mkdir -p "$backup"
-docker compose -p qas-maintained stop quark-auto-save
-cp -a compose.yaml .env config "$backup/"
-if [ -f compose.override.yaml ]; then cp -a compose.override.yaml "$backup/"; fi
-mv compose.yaml.next compose.yaml
-docker compose -p qas-maintained run --rm --no-deps --entrypoint python -v "$PWD:/history:ro" quark-auto-save scripts/recover_resource_history.py --root /history
-docker compose -p qas-maintained up -d
-docker compose -p qas-maintained ps
+pkg=quark-auto-save-nas-local-build-v3.13.23.zip
+curl -fL --retry 2 "https://github.com/loren1997/quark-auto-save/releases/download/maintenance-v3.13.23/$pkg" -o "$pkg"
+printf '%s  %s\n' c4ee507bab92bc47068fabba9a41af429dede22345fb26a609b8b7a92717ea5a "$pkg" | sha256sum -c -
+unzip -o "$pkg"
+sh qas-original-link-v3.13.23/install.sh
 )
 ```
 
-导入步骤以只读方式挂载安装目录，输出读取的配置份数和新增线索数，不需要手动粘贴旧分享链接。若旧任务已删除，当前配置及保留的备份中也没有该链接，就仍需由搜索渠道重新发现；导入不会恢复旧任务。
+脚本加载现有 `compose.yaml`、`.env` 和已有的 `compose.override.yaml` 或 `compose.override.yml`，保留配置、下载目录挂载和 Telegram Web 会话。更新后强制刷新浏览器，在任务列表确认显示“运行原链接”。容器正常重启会沿用本地镜像；以后需要用 Compose 重新创建主程序时，请再次运行上面的 `install.sh` 以加载本地镜像配置。
 
-更新后强制刷新浏览器页面。默认仍访问 `http://NAS局域网IP:5006`；如果 `.env` 改过 `QAS_PORT`，继续使用该端口。需要回退时停止维护版，将这次备份中的 `compose.yaml`、`.env` 和 `config/` 恢复到原位置后重新 `up -d`。
+需要回退主程序到 V3.13.22 时，在 `/root/quark-save-gpt` 执行 `docker compose -p qas-maintained up -d --no-deps quark-auto-save`。该命令按原有 Compose 配置重新创建主程序。
+
+### 从备份导入资源线索
+
+已有订阅与资源线索保存在持久化的 `config/` 中。若另有旧备份需要合并，可在升级后单独运行以下命令。程序读取安装目录和 `backup-v*/config/quark_config.json`，输出检查的配置份数及新增线索数。
+
+```sh
+cd /root/quark-save-gpt
+docker compose -p qas-maintained run --rm --no-deps --entrypoint python -v "$PWD:/history:ro" quark-auto-save scripts/recover_resource_history.py --root /history
+```
 
 ### 从源码构建的安装
 
