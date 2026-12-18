@@ -162,7 +162,7 @@ class DownloadFollowupTests(unittest.TestCase):
         binding = {"part": ".qas-tls-" + "1" * 32 + ".part", "gid": self.gid,
                    "fid": "f", "md5": "a" * 32, "size": 20}
 
-        def interrupted(config, gid, download, *, before_publish, deadline, checkpoint, remember):
+        def interrupted(config, gid, download, *, before_publish, deadline, checkpoint, remember, check_current):
             if checkpoint is None:
                 remember(binding)
             else:
@@ -195,7 +195,7 @@ class DownloadFollowupTests(unittest.TestCase):
     def test_config_changes_while_streaming_prevent_publication(self):
         self.prepare_tls()
 
-        def change(config, gid, download, *, before_publish, deadline, checkpoint, remember):
+        def change(config, gid, download, *, before_publish, deadline, checkpoint, remember, check_current):
             current = qas.Config.read_json(self.path)
             self.assertIsNone(qas.next_tls_recovery(current))
             current["tasklist"][0]["addition"]["aria2"]["save_path"] = "changed"
@@ -209,6 +209,91 @@ class DownloadFollowupTests(unittest.TestCase):
         self.assertEqual(saved["addition"]["aria2"]["save_path"], "changed")
         self.assertNotIn("aria2_video_sizes", saved)
         self.assertTrue(saved["aria2_tls_failures"][self.key]["failed"])
+
+    def prepare_replacement(self):
+        self.prepare_tls()
+        self.receipt.update(failed=True, checkpoint={"fid": "f", "gid": self.gid})
+        self.replacement = {"path": "/cartoon/测试.mp4", "size": 21, "replaced_video_names": ["测试.mp4"]}
+        self.task["aria2_pending"]["newfile"] = self.replacement
+        self.download.return_value = ({"code": 0, "data": [{
+            "download_url": "https://example.invalid/video", "fid": "newfile", "file_name": "测试.mp4", "size": 21}]}, "")
+        qas.Config.write_json(self.path, self.config)
+
+    def test_failed_tls_releases_only_the_verified_replacement(self):
+        self.prepare_replacement()
+        web.run_download_monitor()
+        self.manager.start.assert_called_once_with({}, trigger="downloads")
+        qas.main()
+        self.download.assert_called_once_with(["newfile"])
+        self.add.assert_called_once()
+        saved = qas.Config.read_json(self.path)["tasklist"][0]
+        self.assertNotIn("aria2_tls_failures", saved)
+        self.assertEqual(saved["aria2_pending"], {"unrelated": "/cartoon/其他.mp4"})
+        self.assertEqual(saved["aria2_pending_dirs"], self.task["aria2_pending_dirs"])
+        self.assertEqual(saved["aria2_tracking"]["newfile"]["gid"], "new")
+        self.assertEqual(saved["aria2_tracking"]["newfile"]["size"], 21)
+        self.assertNotIn("checkpoint", saved["aria2_tracking"]["newfile"])
+
+    def test_replacement_failure_preserves_pending_without_repeated_monitor_work(self):
+        self.prepare_replacement()
+        for missing in ("fid", "file_name", "size"):
+            with self.subTest(missing=missing):
+                qas.Config.write_json(self.path, self.config)
+                self.download.reset_mock()
+                item = self.download.return_value[0]["data"][0]
+                with patch.dict(item):
+                    del item[missing]
+                    qas.main()
+                    qas.main()
+                web.run_download_monitor()
+                self.download.assert_called_once_with(["newfile"])
+                self.add.assert_not_called()
+                self.manager.start.assert_not_called()
+                saved = qas.Config.read_json(self.path)["tasklist"][0]
+                self.assertEqual(saved["aria2_tls_failures"][self.key], self.receipt)
+                self.assertTrue(saved["aria2_pending"]["newfile"]["tls_replacement_attempted"])
+
+    def test_replacement_requires_failed_receipt_unique_larger_version_and_same_folder(self):
+        self.prepare_replacement()
+        for mapping, options in (
+                (self.receipt, {"failed": False}), (self.receipt, {"cancelled": True}),
+                (self.receipt, {"confirmed": True}), (self.receipt, {"gid": "invalid"}),
+                (self.replacement, {"size": 20}), (self.replacement, {"cancelled": True}),
+                (self.replacement, {"path": "/other/测试.mp4"}), (self.replacement, {"path": "/cartoon/其他.mp4"}),
+                (self.replacement, {"replaced_video_names": []}),
+                (self.replacement, {"replaced_video_names": ["其他.mp4"]}),
+                (self.task["addition"]["aria2"], {"pause": True}),
+                (self.task["addition"]["aria2"], {"auto_download": False}),
+                (self.task["addition"]["aria2"], {"save_path": "other"}),
+                (self.task, {"aria2_video_sizes": {self.key: {"cancelled": True}}}),
+                (self.task, {"aria2_pending_upgrades": {self.key: {}}}),
+                (self.task, {"aria2_tracking": {"another": {"name": "测试.mkv"}}}),
+                (self.task["aria2_pending"], {"second": self.replacement.copy()}),
+                (os.environ, {"QAS_ARIA2_LOCAL_DIR": ""}), (os.environ, {"PLUGIN_FLAGS": "-aria2"})):
+            with self.subTest(options=options), patch.dict(mapping, options):
+                self.assertFalse(any(retries for _, retries in qas.download_followups(self.config)))
+
+    def test_larger_replacement_arriving_during_recovery_stops_old_publication(self):
+        self.prepare_tls()
+        published = []
+
+        def change(config, gid, download, *, before_publish, **kwargs):
+            current = qas.Config.read_json(self.path)
+            current["tasklist"][0]["aria2_pending"]["newfile"] = {
+                "path": "/cartoon/测试.mkv", "size": 21, "replaced_video_names": ["测试.mp4"]}
+            qas.Config.write_json(self.path, current)
+            self.assertEqual(list(qas.download_followups(current)), [])
+            before_publish()
+            published.append(gid)
+
+        with patch.object(tls, "recover", side_effect=change), contextlib.redirect_stdout(io.StringIO()) as logs:
+            self.assertFalse(qas.recover_tls_download(self.path))
+        self.assertEqual(published, [])
+        self.assertIn("停止发布旧版", logs.getvalue())
+        saved = qas.Config.read_json(self.path)
+        self.assertNotIn("aria2_video_sizes", saved["tasklist"][0])
+        self.assertTrue(saved["tasklist"][0]["aria2_tls_failures"][self.key]["failed"])
+        self.assertEqual(list(next(qas.download_followups(saved))[1]), ["newfile"])
 
     def test_recovery_rejects_unrelated_history_paused_disabled_and_conflicting_tasks(self):
         self.prepare_tls()

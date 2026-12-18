@@ -8,6 +8,7 @@ new Env('夸克自动追更');
 0 8,18,20 * * * quark_auto_save.py
 """
 import os
+import posixpath
 import re
 import sys
 import json
@@ -3661,6 +3662,29 @@ def _can_recover_tls(task, key, record):
             and record["fid"] not in task.get("aria2_tracking", {}))
 
 
+def _tls_replacements(config, task, record):
+    """仅匹配转存升级已明确替换的旧文件，不把同名历史待办当成换版。"""
+    from scripts.recover_aria2_tls import RecoveryError, select_target
+
+    try:
+        target = select_target(config, record["gid"])
+    except (RecoveryError, KeyError, TypeError, AttributeError):
+        return
+    if not target.from_tls_failure:
+        return
+    for fid, entry in task.get("aria2_pending", {}).items():
+        if (not isinstance(entry, dict) or not isinstance(entry.get("path"), str)
+                or not isinstance(fid, str) or not fid.strip() or fid in ("0", target.fid)
+                or not isinstance(entry.get("replaced_video_names"), list)
+                or target.name not in entry["replaced_video_names"]
+                or (file_size_bytes(entry.get("size")) or 0) <= target.size):
+            continue
+        folder, name = posixpath.split(entry["path"])
+        if (folder == target.cloud_dir and not re.search(r"[\\:\x00-\x1f]", name)
+                and is_video_file({"file_name": name}) and video_stem(name) == video_stem(target.name)):
+            yield fid, entry
+
+
 def next_tls_recovery(config):
     """只处理本程序明确记录的零字节握手中断，不从旧下载历史或待提交队列推断。"""
     if (not os.environ.get("QAS_ARIA2_LOCAL_DIR") or "-aria2" in os.environ.get("PLUGIN_FLAGS", "").split(",")
@@ -3725,8 +3749,7 @@ def _recover_tls_download(config_path):
     try:
         # 网络传输不占配置锁。最后核对、发布本地文件和写入完成记录期间阻止并发配置修改。
         with ExitStack() as stack:
-            def before_publish():
-                stack.enter_context(Config.locked(config_path))
+            def check_current():
                 current = Config.read_json(config_path)
                 other = claimed_task(current)
                 if (not other or any(other.get(k) != task.get(k) for k in ("taskname", "savepath"))
@@ -3736,9 +3759,15 @@ def _recover_tls_download(config_path):
                         or current.get("plugins", {}).get("aria2") != config["plugins"]["aria2"]
                         or not _can_recover_tls(other, key, record)):
                     raise RecoveryError("任务、账号或下载状态已变化，停止写入")
+                if any(_tls_replacements(current, other, record)):
+                    raise RecoveryError("网盘已有更大版本待下载，停止发布旧版")
+
+            def before_publish():
+                stack.enter_context(Config.locked(config_path))
+                check_current()
 
             target = recover(config, record["gid"], True, before_publish=before_publish,
-                             checkpoint=checkpoint, remember=remember,
+                             checkpoint=checkpoint, remember=remember, check_current=check_current,
                              deadline=time.monotonic() + record["attempt_timeout"])
             current = Config.read_json(config_path)
             other = claimed_task(current)
@@ -3763,7 +3792,7 @@ def _recover_tls_download(config_path):
 
 
 def download_followups(config):
-    """只复核已提交的下载；新转存和历史补交仍由原任务的运行周期控制。"""
+    """复核已提交的下载，并放行因旧版 HTTPS 恢复而暂挂的明确换版。"""
     if "-aria2" in os.environ.get("PLUGIN_FLAGS", "").split(","):
         return
     has_mount = bool(os.environ.get("QAS_ARIA2_LOCAL_DIR"))
@@ -3777,6 +3806,21 @@ def download_followups(config):
         retries = {fid: entry for fid, entry in pending.items()
                    if isinstance(entry, dict) and entry.get("attempt") and "retry_stage" in entry
                    and (not entry["retry_stage"] or has_mount) and entry.get("retry_after", 0) <= now}
+        if has_mount and pending:
+            tracking = task.get("aria2_tracking", {})
+            for key, record in task.get("aria2_tls_failures", {}).items():
+                if (not _can_recover_tls(task, key, record) or record.get("failed") is not True
+                        or any(isinstance(row, dict) and isinstance(row.get("name"), str)
+                               and video_stem(row["name"]) == video_stem(record["name"]) for row in tracking.values())):
+                    continue
+                replacements = list(_tls_replacements(config, task, record))
+                if len(replacements) != 1:
+                    continue
+                fid, entry = replacements[0]
+                if (fid not in tracking and fid not in task.get("rename_pending", {})
+                        and not any(entry.get(k) for k in ("cancelled", "confirmed", "stage", "attempt",
+                                                         "tls_replacement_attempted"))):
+                    retries[fid] = entry
         if retries or task.get("aria2_tracking") or (has_mount and task.get("aria2_pending_upgrades")):
             yield task, retries
 
@@ -3796,6 +3840,10 @@ def check_downloads(config_path):
     for task, retries in download_followups(config):
         work = deepcopy(task)
         work["aria2_pending"] = deepcopy(retries)
+        # 换版暂挂项尚未提交过。若本次补交失败，保留它等原任务运行，不再每两分钟尝试。
+        for entry in work["aria2_pending"].values():
+            if not entry.get("attempt"):
+                entry["tls_replacement_attempted"] = True
         work.pop("aria2_pending_dirs", None)
         work.setdefault("addition", {}).setdefault("aria2", {})["download_existing"] = False
         shared = sum(other.get("savepath", "").rstrip("/") == task["savepath"].rstrip("/")

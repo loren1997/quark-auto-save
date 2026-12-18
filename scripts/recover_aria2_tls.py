@@ -282,7 +282,7 @@ def recovery_timeout(size):
 RANGE_SIZE = 16 * 1024 * 1024
 
 
-def stream_video(output, account, target, link, deadline, digest):
+def stream_video(output, account, target, link, deadline, digest, check_current=None):
     url, cookie, expected = link
     initial = last_size = output.tell()
     last_update = time.monotonic()
@@ -330,6 +330,8 @@ def stream_video(output, account, target, link, deadline, digest):
                 progress = done * 10000 // target.size
                 now = time.monotonic()
                 if progress >= milestone * 100 or now - last_update >= 20:
+                    if check_current is not None:
+                        check_current()
                     rate = (done - last_size) / max(now - last_update, 0.001) / 1024
                     percent = f"{progress / 100:.2f}" if progress < 10000 else "100"
                     print(f"已下载 {percent}% · {done / 2**20:.2f} MiB / {target.size / 2**20:.2f} MiB · {rate:.1f} KiB/s",
@@ -369,13 +371,14 @@ def copy_checkpoint(checkpoint, target, md5, folder, output, digest, deadline):
     return source, info
 
 
-def recover(config, suffix, download, *, before_publish=None, deadline=None, checkpoint=None, remember=None):
+def recover(config, suffix, download, *, before_publish=None, deadline=None, checkpoint=None, remember=None,
+            check_current=None):
     """成功返回已核对的 Target。deadline 使用 time.monotonic() 的绝对时间。"""
     try:
         if deadline is None:
             deadline = time.monotonic() + recovery_timeout(select_target(config, suffix).size)
         remaining(deadline)
-        return _recover(config, suffix, download, before_publish, deadline, checkpoint, remember)
+        return _recover(config, suffix, download, before_publish, deadline, checkpoint, remember, check_current)
     except RecoveryError:
         raise
     except requests.RequestException as exc:
@@ -386,7 +389,7 @@ def recover(config, suffix, download, *, before_publish=None, deadline=None, che
         raise RecoveryError(f"恢复检查未通过（{type(exc).__name__}）") from None
 
 
-def _recover(config, suffix, download, before_publish, deadline, checkpoint, remember):
+def _recover(config, suffix, download, before_publish, deadline, checkpoint, remember, check_current):
     target = select_target(config, suffix)
     plugin = Aria2(deadline=deadline, **config["plugins"]["aria2"])
     if not plugin.is_active:
@@ -399,6 +402,8 @@ def _recover(config, suffix, download, before_publish, deadline, checkpoint, rem
         raise RecoveryError("未配置夸克账号")
     account = Quark(cookies[0])
     account.deadline = deadline
+    if check_current is not None:
+        check_current()
     target, link = fresh_link(account, target)
     remaining(deadline)
     if not download:
@@ -421,7 +426,7 @@ def _recover(config, suffix, download, before_publish, deadline, checkpoint, rem
                               "fid": target.fid, "size": target.size})
             for attempt in range(2):
                 try:
-                    stream_video(output, account, target, link, deadline, digest)
+                    stream_video(output, account, target, link, deadline, digest, check_current)
                     break
                 except requests.RequestException as exc:
                     remaining(deadline)

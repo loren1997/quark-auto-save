@@ -583,6 +583,18 @@ class RecoveryTests(unittest.TestCase):
             tls.recover(self.config, self.gid, True)
         self.assertNotIn("private", str(error.exception) + self.stderr.getvalue() + self.stdout.getvalue())
         self.assertEqual(list(self.folder.iterdir()), [])
+    def test_superseded_transfer_stops_during_progress(self):
+        def data():
+            yield self.content[:5]
+            self.fail("不应继续读取已替换的旧文件")
+
+        self.response.iter_content.return_value = data()
+        check = Mock(side_effect=[None, tls.RecoveryError("停止发布旧版")])
+        with self.assertRaisesRegex(tls.RecoveryError, "停止发布旧版"):
+            tls.recover(self.config, self.gid, True, check_current=check)
+        self.assertEqual(check.call_count, 2)
+        self.assertEqual(list(self.folder.iterdir()), [])
+
     def test_failed_publication_keeps_verified_temporary_download(self):
         with patch.object(tls, "publish_download", side_effect=OSError(22, "private")):
             with self.assertRaisesRegex(tls.RecoveryError, "错误码 22"):

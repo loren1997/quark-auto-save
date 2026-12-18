@@ -783,8 +783,10 @@ class Aria2:
                         pending.pop(fid)
                 gid, confirmed = recovered_gid, True
                 if not recovered_gid:
+                    verify_identity = fid == manual_fid or (
+                        isinstance(entry, dict) and entry.get("tls_replacement_attempted") is True)
                     gid, confirmed = self._submit_file(account, fid, entry, name, remote_dir, task_config, stage,
-                                                       verify_identity=fid == manual_fid)
+                                                       verify_identity=verify_identity)
                 if gid:
                     if fid == manual_fid:
                         # 跟踪新 GID，禁止后续手动运行借旧回执反复重建已取消的下载。
