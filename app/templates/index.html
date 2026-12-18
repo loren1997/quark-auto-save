@@ -96,6 +96,13 @@
               <div class="col-auto"><button type="button" class="btn btn-outline-primary" :disabled="runsLoading" @click="refreshRuns()">刷新日志</button></div>
             </div>
             <p class="text-muted">任务在后台执行，关闭页面不会中断。这里记录手动、订阅和定时运行；显示的下载阶段表示提交给下载器，实际进度请在 Aria2 查看。</p>
+            <p v-if="downloadSummary" class="small" id="download-summary">
+              主程序共享下载目录{{ downloadSummary.local }} · 待提交 {{ downloadSummary.pending }} 个 ·
+              跟踪中 {{ downloadSummary.tracking }} 个
+              <span v-if="downloadSummary.tls_failures" class="text-danger">
+                · TLS 握手中断记录 {{ downloadSummary.tls_failures }} 条，恢复所需的 GID 尾号见下载复核日志
+              </span>
+            </p>
             <div class="form-inline mb-3">
               <label for="run-retention-days" class="mr-2">历史日志保留</label>
               <input id="run-retention-days" type="number" min="1" max="365" step="1" class="form-control mr-2" style="width: 100px" v-model.number="formData.run_history.retention_days">
@@ -940,6 +947,7 @@
           runweek: [1, 2, 3, 4, 5, 6, 7]
         },
         runs: [],
+        downloadSummary: null,
         pendingSubscriptions: [],
         selectedRunId: '',
         runDetail: null,
@@ -1269,6 +1277,7 @@
             if (!response.data.success) throw new Error(response.data.message || '读取运行记录失败');
             const previous = new Map(this.runs.map(run => [run.id, run.status]));
             this.runs = response.data.data;
+            this.downloadSummary = response.data.downloads || null;
             const finished = this.runs.find(run => ['queued', 'running'].includes(previous.get(run.id)) && !this.isRunActive(run));
             if (finished) {
               this.runNotice = `${finished.task || '任务'}：${this.runStatusLabel(finished.status)}，结果见运行日志`;

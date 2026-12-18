@@ -67,6 +67,54 @@ class Aria2Tests(unittest.TestCase):
         self.assertIn("下载记录已失效", self.output.getvalue())
         self.plugin.add_uri.assert_called_once()
 
+    def test_only_confirmed_zero_byte_tls_io_gets_two_refreshes_and_a_recovery_receipt(self):
+        self.tree.get_node("share-01").data["size"] = 100
+        self.plugin.add_uri.side_effect = ["a"*16, "b"*16, "c"*16]
+        self.plugin.run(self.task, account=self.account, tree=self.tree)
+        failure = {"status": "error", "errorCode": "1", "completedLength": "0",
+                   "errorMessage": "SSL/TLS handshake failure: SSL I/O error",
+                   "files": [{"path": "/downloads/追更/测试剧/01.mkv"}]}
+        self.plugin._make_rpc_request = Mock(return_value={"result": failure})
+        for attempt in range(3):
+            self.task["aria2_tracking"]["saved-01"]["submitted_at"] = 1
+            self.plugin.run(self.task, account=self.account)
+            self.assertIn("errorMessage", self.plugin._make_rpc_request.call_args.args[1][1])
+        self.assertNotIn("aria2_tracking", self.task)
+        self.assertNotIn("aria2_pending", self.task)
+        self.assertNotIn("aria2_video_sizes", self.task)
+        self.assertEqual(self.task["aria2_tls_failures"], {
+            "/downloads/追更/测试剧/01": {"gid": "c"*16, "fid": "saved-01", "size": 100, "name": "01.mkv"}})
+        self.plugin.run(self.task, account=self.account)
+        self.assertEqual(self.plugin.add_uri.call_count, 3)
+        opts = [c.args[0][1] for c in self.plugin.add_uri.call_args_list]
+        self.assertEqual([o["split"] for o in opts], ["4", "4", "1"])
+        self.assertEqual(opts[-1]["async-dns"], "false")
+        self.assertTrue(all(o.get("check-certificate") != "false" for o in opts))
+        self.assertIn("TLS 握手", self.output.getvalue())
+        self.assertNotIn("PRIVATE_COOKIE", json.dumps(self.task))
+
+    def test_generic_code_one_or_partial_transfer_never_triggers_tls_retry(self):
+        for message, received, file_received in (
+            ("SSL/TLS handshake failure: certificate verify failed PRIVATE_COOKIE", "0", "0"),
+            ("SSL/TLS handshake failure: SSL I/O error", "55", "0"),
+            ("SSL/TLS handshake failure: SSL I/O error", "0", "55"),
+            ("SSL/TLS handshake failure: SSL I/O error", "0", None),
+            ("unexpected error PRIVATE_COOKIE", "0", "0"),
+        ):
+            with self.subTest(message=message, received=received, file_received=file_received):
+                task = copy.deepcopy(self.task)
+                self.plugin.add_uri.reset_mock()
+                self.plugin.run(task, account=self.account, tree=self.tree)
+                detail = {"path": "/downloads/追更/测试剧/01.mkv", "completedLength": file_received}
+                status = {"status": "error", "errorCode": "1", "completedLength": received,
+                          "errorMessage": message, "files": [detail] if file_received is not None else []}
+                self.plugin._make_rpc_request = Mock(return_value={"result": status})
+                self.plugin.run(task, account=self.account)
+                self.plugin.add_uri.assert_called_once()
+                self.assertNotIn("aria2_pending", task)
+                self.assertNotIn("aria2_tls_failures", task)
+                self.assertNotIn("PRIVATE_COOKIE", self.output.getvalue())
+
     def test_lost_add_response_is_reconciled_without_submitting_twice(self):
         plugin = Aria2()
         plugin.is_active = True

@@ -498,12 +498,32 @@ def start_requested_run():
         return None, (jsonify(success=False, message="无法启动后台任务，请检查配置目录权限"), 500)
 
 
+def download_summary():
+    """仅显示队列计数与当前容器的目录权限，不在日志接口返回路径或凭据。"""
+    try:
+        current = Config.read_json(CONFIG_PATH)
+        if not aria2_download_configured(current):
+            return None
+        local = os.environ.get("QAS_ARIA2_LOCAL_DIR", "")
+        access = "未配置"
+        if local:
+            access = ("可读写" if os.path.isdir(local) and not os.path.islink(local)
+                      and os.access(local, os.R_OK | os.W_OK | os.X_OK) else "不可用")
+        def count(field):
+            return sum(len(t.get(field) or {}) for t in current.get("tasklist", []))
+        return {"local": access, "pending": count("aria2_pending"),
+                "tracking": count("aria2_tracking") + count("aria2_pending_upgrades"),
+                "tls_failures": count("aria2_tls_failures")}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
 @app.route("/api/runs", methods=["GET", "POST"])
 def runs():
     if not is_login():
         return jsonify(success=False, message="未登录"), 401
     if request.method == "GET":
-        return jsonify(success=True, data=get_run_manager().list())
+        return jsonify(success=True, data=get_run_manager().list(), downloads=download_summary())
     record, error = start_requested_run()
     return error if error else (jsonify(success=True, data=record), 202)
 

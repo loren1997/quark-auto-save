@@ -43,6 +43,30 @@ class DownloadFollowupTests(unittest.TestCase):
                        "plugins": {"aria2": {"dir": "/downloads", "host_port": "localhost:6800", "secret": "fixture"}}}
         qas.Config.write_json(self.path, self.config)
 
+    def test_download_summary_exposes_counts_and_local_access_only(self):
+        self.assertEqual(web.download_summary(), {"local": "未配置", "tracking": 1, "pending": 1, "tls_failures": 0})
+        os.environ["QAS_ARIA2_LOCAL_DIR"] = self.path
+        self.assertEqual(web.download_summary()["local"], "不可用")
+        os.environ["QAS_ARIA2_LOCAL_DIR"] = str(Path(self.path).parent)
+        self.assertEqual(web.download_summary()["local"], "可读写")
+
+    def test_tls_exhaustion_persists_a_receipt_but_does_not_repeat_monitor_forever(self):
+        self.task["aria2_tracking"]["f"]["attempt"] = 2
+        qas.Config.write_json(self.path, self.config)
+        self.statuses.return_value = {"old": {"result": {
+            "status": "error", "errorCode": "1", "completedLength": "0",
+            "errorMessage": "SSL/TLS handshake failure: SSL I/O error",
+            "files": [{"path": "/downloads/cartoon/测试.mp4"}]}}}
+        qas.main()
+        self.assertEqual(web.download_summary()["tls_failures"], 1)
+        self.assertEqual(web.download_summary()["tracking"], 0)
+        saved = qas.Config.read_json(self.path)["tasklist"][0]
+        self.assertEqual(saved["aria2_tls_failures"]["/downloads/cartoon/测试"]["gid"], "old")
+        self.assertNotIn("aria2_tls_failures", web.editable_config({"tasklist": [saved]})["tasklist"][0])
+        web.run_download_monitor()
+        self.manager.start.assert_not_called()
+        self.download.assert_not_called()
+
     def test_monitor_ignores_outstanding_jobs_and_unrelated_pending(self):
         for state in ("waiting", "paused", "active"):
             self.statuses.return_value = {"old": {"result": {"status": state}}}

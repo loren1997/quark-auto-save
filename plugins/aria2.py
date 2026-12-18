@@ -196,6 +196,16 @@ class Aria2:
     def _error_code(value):
         return str(value) if re.fullmatch(r"-?[0-9]{1,6}", str(value)) else "未知"
 
+    @staticmethod
+    def _tls_interrupted(status):
+        # 代码 1 也包含证书验证失败及本地错误。仅识别实测的 TLS 传输中断，不输出错误原文。
+        files = status.get("files") or []
+        return (status.get("status") == "error" and str(status.get("errorCode")) == "1"
+                and str(status.get("completedLength")) == "0"
+                and len(files) == 1 and str(files[0].get("completedLength", 0)) == "0"
+                and str(status.get("errorMessage", "")).strip().casefold()
+                == "ssl/tls handshake failure: ssl i/o error")
+
     def _retry_download(self, record, pending, temporary=None):
         attempt = record.get("attempt", 0) + 1
         if attempt > self._max_refreshes:
@@ -225,7 +235,7 @@ class Aria2:
                     records.append(previous)
         gids = list(dict.fromkeys(r["gid"] for r in records
                                   if isinstance(r, dict) and isinstance(r.get("gid"), str) and r["gid"]))
-        fields = ["status", "files", "totalLength", "errorCode", "completedLength", "downloadSpeed"]
+        fields = ["status", "files", "totalLength", "errorCode", "errorMessage", "completedLength", "downloadSpeed"]
         return self.statuses_by_gid(gids, fields)
 
     def statuses_by_gid(self, gids, fields):
@@ -273,11 +283,15 @@ class Aria2:
             print(f"Aria2下载: 已取消，停止跟踪 {name}")
         elif state == "error":
             code = self._error_code(status.get("errorCode"))
-            print(f"Aria2下载: 下载失败（错误码 {code}）{name}")
+            tls_io = self._tls_interrupted(status)
+            reason = "，TLS 握手时连接中断，未收到数据" if tls_io else ""
+            print(f"Aria2下载: 下载失败（错误码 {code}{reason}）{name}")
             if temporary is not None and not files and (temporary.exists() or Path(str(temporary) + ".aria2").exists()):
                 print(f"Aria2下载: 失败记录缺少文件路径，保留暂存文件 {name}")
-            elif code in self._retryable_errors:
+            elif code in self._retryable_errors or tls_io:
                 self._retry_download(record, pending, temporary)
+                if tls_io and record["fid"] in pending:
+                    pending[record["fid"]]["tls_retry"] = True
         elif state in ("paused", "waiting"):
             label = "已暂停" if state == "paused" else "排队中"
             print(f"Aria2下载: {label} {name}")
@@ -302,12 +316,17 @@ class Aria2:
                 pending.pop(fid, None)
                 status = self._poll_download(record, remote_dir, pending, statuses)
                 state = status.get("status")
+                key = posixpath.join(remote_dir, _video_stem(name))
+                if (self._tls_interrupted(status) and self._entry_size(record)
+                        and record.get("attempt", 0) >= self._max_refreshes):
+                    task.setdefault("aria2_tls_failures", {})[key] = {
+                        k: record[k] for k in ("gid", "name", "size", "fid")}
+                    print(f"Aria2下载: TLS 换链已达上限，可按 GID 尾号 {record['gid'][-5:]} 单独核验恢复 {name}")
                 if state == "complete":
                     size = file_size_bytes(status.get("totalLength"))
                     if not size or (record["size"] and size != record["size"]):
                         print(f"Aria2下载: 完成记录大小与网盘不符，请检查 {name}")
                     else:
-                        key = posixpath.join(remote_dir, _video_stem(name))
                         task.setdefault("aria2_video_sizes", {})[key] = {
                             "size": size, "name": name, "gid": record["gid"], "confirmed": True}
                         print(f"Aria2下载: 已确认下载完成 {name}")
@@ -606,6 +625,10 @@ class Aria2:
                 if not recovered_gid:
                     gid, confirmed = self._submit_file(account, fid, entry, name, remote_dir, task_config, stage)
                 if gid:
+                    if key and task.get("aria2_tls_failures"):
+                        task["aria2_tls_failures"].pop(key, None)
+                        if not task["aria2_tls_failures"]:
+                            task.pop("aria2_tls_failures")
                     record = {"gid": gid, "name": name, "size": size, "path": file_path, "fid": fid,
                               "attempt": attempt, "submitted_at": time.time(), "dir": remote_dir}
                     if stage:
@@ -655,6 +678,8 @@ class Aria2:
                 "timeout": "30", "lowest-speed-limit": "1024", "max-tries": "3", "retry-wait": "5",
                 "gid": stage[5:21] if stage else uuid.uuid4().hex[:16],
             })
+            if isinstance(entry, dict) and entry.get("tls_retry") and entry.get("attempt") == self._max_refreshes:
+                options.update({"split": "1", "max-connection-per-server": "1", "async-dns": "false"})
         try:
             return self.add_uri([[file_url], options]), True
         except ConnectionError:

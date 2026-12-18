@@ -577,7 +577,7 @@ def _has_title_evidence(task, record, aliases=()):
 
 # 这些记录由运行进程生成。网页提交的任务副本可能过期，也不能作为文件操作凭据。
 TRANSFER_STATE = ("aria2_pending", "aria2_pending_dirs", "aria2_video_sizes",
-                  "aria2_pending_upgrades", "aria2_tracking", "upgrade_cleanup", "upgrade_pending")
+                  "aria2_pending_upgrades", "aria2_tracking", "aria2_tls_failures", "upgrade_cleanup", "upgrade_pending")
 
 
 def apply_media_rename_defaults(task):
@@ -3583,7 +3583,7 @@ def check_downloads(config_path):
         if pending:
             work["aria2_pending"] = pending
         updated = task.copy()
-        for field in ("aria2_pending", "aria2_tracking", "aria2_pending_upgrades", "aria2_video_sizes"):
+        for field in ("aria2_pending", "aria2_tracking", "aria2_pending_upgrades", "aria2_video_sizes", "aria2_tls_failures"):
             if field in work:
                 updated[field] = work[field]
             else:
