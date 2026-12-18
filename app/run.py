@@ -34,7 +34,7 @@ from run_manager import RunManager, validate_payload, history_retention_days
 parent_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, parent_dir)
 from quark_auto_save import (Quark, Config, MagicRename, TRANSFER_STATE, resource_titles_match, apply_media_rename_defaults,
-                             ambiguous_episodes, download_followups)
+                             ambiguous_episodes, download_followups, next_tls_recovery)
 from media_files import (MEDIA_PATTERN, file_size_bytes, is_media_file, is_video_file, largest_video_versions,
                          video_name_matches_task, video_stem)
 from resource_search import search_resources, pansou_server
@@ -1057,6 +1057,8 @@ def run_download_monitor():
         current = Config.read_json(CONFIG_PATH)
         if not aria2_download_configured(current) or not current.get("cookie"):
             return
+        if next_tls_recovery(current):
+            get_run_manager().start({}, trigger="https_recovery")
         gids = set()
         for task, retries in download_followups(current):
             if retries:

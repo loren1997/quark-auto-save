@@ -2,6 +2,9 @@ import contextlib
 import copy
 import io
 import json
+import os
+from pathlib import Path
+import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -11,6 +14,144 @@ from treelib import Tree
 
 import quark_auto_save as qas
 from plugins.aria2 import Aria2
+
+
+class Aria2TlsRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.output = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.folder = root / "cartoon"
+        self.folder.mkdir()
+        self.enterContext(patch.dict(os.environ, QAS_ARIA2_LOCAL_DIR=str(root)))
+        self.enterContext(patch("plugins.aria2.time.time", return_value=10000.0))
+        self.account = Mock(cookie="PRIVATE_COOKIE", USER_AGENT="test")
+        self.account.download.side_effect = lambda ids: ({"code": 0, "data": [
+            {"fid": ids[0], "download_url": "https://example.invalid/download"}]}, "")
+        self.plugin = Aria2()
+        self.plugin.is_active = True
+        self.plugin.add_uri = Mock(return_value="e" * 16)
+        self.name = "测试剧.S01E108.mp4"
+        self.key = "/downloads/cartoon/测试剧.s01e108"
+        self.path = f"/cartoon/{self.name}"
+        self.latest = {"fid": "file108", "name": self.name, "size": 100}
+        self.receipt = dict(self.latest, gid="a" * 16)
+        self.tracking = dict(self.receipt, path=self.path, dir="/downloads/cartoon", attempt=0, submitted_at=10000)
+        self.task = {"taskname": "测试剧", "savepath": "/cartoon", "addition": {"aria2": {"auto_download": True}}}
+        self.failure = {"status": "error", "errorCode": "1", "completedLength": "0",
+                        "errorMessage": "SSL/TLS handshake failure: SSL I/O error",
+                        "files": [{"path": "/downloads" + self.path, "completedLength": "0"}]}
+        self.plugin._make_rpc_request = Mock(return_value={"result": self.failure})
+
+    def test_first_failure_hands_off_to_https_without_aria2_retry(self):
+        self.task["aria2_tracking"] = {"file108": self.tracking}
+        self.plugin.run(self.task, account=self.account)
+        self.assertEqual(self.task["aria2_tls_failures"], {self.key: self.receipt})
+        self.assertNotIn("aria2_tracking", self.task)
+        self.assertNotIn("aria2_pending", self.task)
+        self.assertNotIn("aria2_video_sizes", self.task)
+        self.assertIn("后台 HTTPS", self.output.getvalue())
+        self.assertNotIn("待重新获取直链", self.output.getvalue())
+        self.plugin.add_uri.assert_not_called()
+        self.account.download.assert_not_called()
+
+    def test_ineligible_handoff_preserves_bounded_retry(self):
+        for change in ("bad_gid", "unknown_size", "nested", "paused", "cancelled", "confirmed", "not_writable",
+                       "missing_folder"):
+            with self.subTest(change=change):
+                task = copy.deepcopy(self.task)
+                record = self.tracking.copy()
+                if change == "bad_gid":
+                    record["gid"] = "bad"
+                if change == "unknown_size":
+                    record["size"] = None
+                if change == "nested":
+                    record["path"] = "/cartoon/nested/" + self.name
+                if change == "paused":
+                    task["addition"]["aria2"]["pause"] = True
+                if change in ("cancelled", "confirmed"):
+                    task["aria2_video_sizes"] = {self.key: {change: True}}
+                if change == "missing_folder":
+                    self.folder.rmdir()
+                task["aria2_tracking"] = {"file108": record}
+                with patch("plugins.aria2.os.access", return_value=change != "not_writable"):
+                    self.plugin.run(task, account=self.account)
+                self.assertNotIn("aria2_tls_failures", task)
+                retry = task["aria2_pending"]["file108"]
+                self.assertEqual(retry["attempt"], 1)
+                self.assertTrue(retry["tls_retry"])
+
+    def test_upgrade_uses_existing_stage_retry(self):
+        stage = ".qas-" + "1" * 32 + ".part"
+        self.task["aria2_pending_upgrades"] = {self.key: dict(self.tracking, stage=stage)}
+        self.failure["files"][0]["path"] = "/downloads/cartoon/" + stage
+        self.plugin.run(self.task, account=self.account)
+        self.assertNotIn("aria2_tls_failures", self.task)
+        self.assertTrue(self.task["aria2_pending"]["file108"]["retry_stage"])
+        self.assertTrue(self.task["aria2_pending"]["file108"]["tls_retry"])
+
+    def test_duplicate_is_not_resubmitted_even_after_https_failed(self):
+        for state in ({}, {"attempted_at": 9900.0}, {"attempted_at": 9900.0, "failed": True}):
+            receipt = dict(self.receipt, **state)
+            self.task["aria2_tls_failures"] = {self.key: receipt.copy()}
+            self.task["aria2_pending"] = {"file108": {"path": self.path, "size": 100}}
+            self.plugin.run(self.task, account=self.account)
+            self.assertNotIn("aria2_pending", self.task)
+            self.assertEqual(self.task["aria2_tls_failures"], {self.key: receipt})
+        self.plugin.add_uri.assert_not_called()
+        self.account.download.assert_not_called()
+
+    def test_larger_version_waits_for_pending_or_running_recovery(self):
+        larger = {"path": "/cartoon/测试剧.S01E108.mkv", "size": 200}
+        self.task["aria2_pending"] = {"file108": {"path": self.path, "size": 100}, "new": larger.copy()}
+        self.task["aria2_tls_failures"] = {self.key: self.receipt}
+        for state in ({}, {"attempted_at": 9900.0}):
+            self.receipt.update(state)
+            self.plugin.run(self.task, account=self.account)
+            self.assertEqual(self.task["aria2_pending"], {"new": larger})
+            self.plugin.add_uri.assert_not_called()
+            self.account.download.assert_not_called()
+        self.receipt["failed"] = True
+        self.plugin.run(self.task, account=self.account)
+        self.assertNotIn("aria2_tls_failures", self.task)
+        self.account.download.assert_called_once_with(["new"])
+        self.plugin.add_uri.assert_called_once()
+
+    def test_manual_latest_rearms_only_exact_failed_or_expired_receipt(self):
+        history = {"/downloads/cartoon/测试剧.s01e107": {"gid": "b" * 16, "name": "测试剧.S01E107.mp4", "size": 100}}
+        self.task["aria2_video_sizes"] = copy.deepcopy(history)
+        for state in ({"attempted_at": 9900.0, "failed": True}, {"attempted_at": 2399.0}):
+            failures = {self.key: dict(self.receipt, **state), "other": {"attempted_at": 2000.0, "failed": True}}
+            self.task["aria2_tls_failures"] = copy.deepcopy(failures)
+            self.plugin.run(self.task, account=self.account)
+            self.assertEqual(self.task["aria2_tls_failures"], failures)
+            self.plugin.run(self.task, account=self.account, tree=False, manual_latest=self.latest)
+            self.assertEqual(self.task["aria2_tls_failures"], {self.key: self.receipt, "other": failures["other"]})
+            self.assertEqual(self.task["aria2_video_sizes"], history)
+            self.assertNotIn("aria2_pending", self.task)
+            self.assertNotIn("aria2_tracking", self.task)
+        self.assertIn("重新安排 HTTPS 下载恢复", self.output.getvalue())
+        self.plugin._make_rpc_request.assert_not_called()
+        self.plugin.add_uri.assert_not_called()
+        self.account.download.assert_not_called()
+        self.account.ls_dir.assert_not_called()
+
+    def test_manual_does_not_rearm_active_mismatched_or_already_present_video(self):
+        failed = dict(self.receipt, attempted_at=9900.0, failed=True)
+        for change in ({"fid": "another"}, {"size": 101}, {"name": "测试剧.S01E108.mkv"}):
+            self.task["aria2_tls_failures"] = {self.key: failed.copy()}
+            self.plugin.run(self.task, account=self.account, manual_latest=dict(self.latest, **change))
+            self.assertEqual(self.task["aria2_tls_failures"][self.key], failed)
+        for state in ({}, {"attempted_at": 2400.0}, {"attempted_at": 9999.0}):
+            receipt = dict(self.receipt, **state)
+            self.task["aria2_tls_failures"] = {self.key: receipt.copy()}
+            self.plugin.run(self.task, account=self.account, manual_latest=self.latest)
+            self.assertEqual(self.task["aria2_tls_failures"][self.key], receipt)
+        self.task["aria2_tls_failures"] = {self.key: failed.copy()}
+        (self.folder / self.name).write_bytes(b"x" * 100)
+        self.plugin.run(self.task, account=self.account, manual_latest=self.latest)
+        self.assertEqual(self.task["aria2_tls_failures"][self.key], failed)
+        self.plugin.add_uri.assert_not_called()
+        self.account.download.assert_not_called()
 
 
 class Aria2Tests(unittest.TestCase):

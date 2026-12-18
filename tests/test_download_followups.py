@@ -1,5 +1,6 @@
 import contextlib
 from copy import deepcopy
+import hashlib
 import io
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ from unittest.mock import patch
 
 import quark_auto_save as qas
 from plugins.aria2 import Aria2
+from scripts import recover_aria2_tls as tls
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 with contextlib.redirect_stdout(io.StringIO()):
@@ -66,6 +68,124 @@ class DownloadFollowupTests(unittest.TestCase):
         web.run_download_monitor()
         self.manager.start.assert_not_called()
         self.download.assert_not_called()
+
+    def prepare_tls(self):
+        root = Path(self.path).resolve().parent
+        self.folder = root / "cartoon"
+        self.folder.mkdir()
+        os.environ["QAS_ARIA2_LOCAL_DIR"] = str(root)
+        self.key = "/downloads/cartoon/测试"
+        self.gid = "fedcba9876543210"
+        self.task.pop("aria2_tracking")
+        self.receipt = {"name": "测试.mp4", "fid": "f", "gid": self.gid, "size": 20}
+        self.task["aria2_tls_failures"] = {self.key: self.receipt}
+        qas.Config.write_json(self.path, self.config)
+
+    def test_monitor_recovers_one_persisted_tls_error_and_keeps_pending_history(self):
+        self.prepare_tls()
+        self.task["aria2_pending"] = {str(i): f"/cartoon/其他{i}.mp4" for i in range(83)}
+        qas.Config.write_json(self.path, self.config)
+        web.run_download_monitor()
+        self.manager.start.assert_called_once_with({}, trigger="https_recovery")
+        self.manager.reset_mock()
+        os.environ["QAS_RECOVER_TLS"] = "1"
+        content = b"v" * 20
+        status = {"gid": self.gid, "status": "error", "errorCode": "1", "completedLength": "0",
+                  "errorMessage": "SSL/TLS handshake failure: SSL I/O error",
+                  "files": [{"path": self.key + ".mp4", "completedLength": "0"}]}
+
+        def reply(method, params=None):
+            if method == "aria2.tellStatus":
+                self.assertEqual(params[0], self.gid)
+                return {"result": status}
+            self.assertIn(method, ("aria2.getVersion", "aria2.tellActive", "aria2.tellWaiting", "aria2.tellStopped"))
+            return {"result": {"aria2.getVersion": {"version": "1.36.0"}, "aria2.tellStopped": [status]}.get(method, [])}
+
+        self.download.return_value = ({"code": 0, "data": [{
+            "download_url": "https://example.drive.quark.cn/file", "fid": "f", "pdir_fid": "parent",
+            "file_name": "测试.mp4", "size": 20, "md5": hashlib.md5(content, usedforsecurity=False).hexdigest()}]}, "")
+        with patch.object(tls.Aria2, "_make_rpc_request", side_effect=reply), \
+                patch.object(tls.Quark, "get_fids", return_value=[{"file_path": "/cartoon", "fid": "parent"}]), \
+                patch.object(tls.requests, "get") as get, patch.object(qas, "do_save") as save:
+            stream = get.return_value.__enter__.return_value
+            stream.status_code, stream.headers = 200, {"Content-Length": "20"}
+            stream.iter_content.return_value = [content]
+            qas.main()
+            web.run_download_monitor()
+            get.assert_called_once()
+            save.assert_not_called()
+        self.assertEqual((self.folder / "测试.mp4").read_bytes(), content)
+        self.assertEqual(web.download_summary()["tls_failures"], 0)
+        saved = qas.Config.read_json(self.path)["tasklist"][0]
+        self.assertTrue(saved["aria2_video_sizes"][self.key]["confirmed"])
+        for field in ("aria2_pending", "aria2_pending_dirs", "savepath", "addition"):
+            self.assertEqual(saved[field], self.task[field])
+        self.manager.start.assert_not_called()
+        self.add.assert_not_called()
+
+    def test_first_handshake_failure_can_handoff_even_with_a_duplicate_pending_entry(self):
+        self.prepare_tls()
+        del self.task["aria2_tls_failures"]
+        self.task["aria2_tracking"] = {"f": dict(self.receipt, dir="/downloads/cartoon",
+                                                 path="/cartoon/测试.mp4", submitted_at=1)}
+        self.task["aria2_pending"]["f"] = {"path": "/cartoon/测试.mp4", "size": 20}
+        qas.Config.write_json(self.path, self.config)
+        self.statuses.return_value = {self.gid: {"result": {
+            "status": "error", "errorCode": "1", "completedLength": "0",
+            "errorMessage": "SSL/TLS handshake failure: SSL I/O error",
+            "files": [{"path": self.key + ".mp4", "completedLength": "0"}]}}}
+        qas.main()
+        saved = qas.Config.read_json(self.path)
+        self.assertEqual(qas.next_tls_recovery(saved)[2], self.receipt)
+        self.assertEqual(saved["tasklist"][0]["aria2_pending"], {"unrelated": "/cartoon/其他.mp4"})
+        self.add.assert_not_called()
+
+    def test_recovery_failure_is_claimed_once_and_does_not_leak_exception(self):
+        self.prepare_tls()
+        with patch.object(tls, "recover", side_effect=RuntimeError("secret text")) as recover, \
+                contextlib.redirect_stdout(io.StringIO()) as logs:
+            self.assertFalse(qas.recover_tls_download(self.path))
+            self.assertTrue(qas.recover_tls_download(self.path))
+            recover.assert_called_once()
+            self.assertNotIn("secret text", logs.getvalue())
+        saved = qas.Config.read_json(self.path)["tasklist"][0]["aria2_tls_failures"][self.key]
+        self.assertTrue(saved["failed"])
+        self.assertIn("attempted_at", saved)
+        web.run_download_monitor()
+        self.manager.start.assert_not_called()
+        self.add.assert_not_called()
+
+    def test_config_changes_while_streaming_prevent_publication(self):
+        self.prepare_tls()
+
+        def change(config, gid, download, *, before_publish, deadline):
+            current = qas.Config.read_json(self.path)
+            self.assertIsNone(qas.next_tls_recovery(current))
+            current["tasklist"][0]["addition"]["aria2"]["save_path"] = "changed"
+            qas.Config.write_json(self.path, current)
+            before_publish()
+            self.fail("recovery should stop before publishing")
+
+        with patch.object(tls, "recover", side_effect=change):
+            self.assertFalse(qas.recover_tls_download(self.path))
+        saved = qas.Config.read_json(self.path)["tasklist"][0]
+        self.assertEqual(saved["addition"]["aria2"]["save_path"], "changed")
+        self.assertNotIn("aria2_video_sizes", saved)
+        self.assertTrue(saved["aria2_tls_failures"][self.key]["failed"])
+
+    def test_recovery_rejects_unrelated_history_paused_disabled_and_conflicting_tasks(self):
+        self.prepare_tls()
+        for options in ({"pause": True}, {"auto_download": False}):
+            with patch.dict(self.task["addition"]["aria2"], options):
+                self.assertIsNone(qas.next_tls_recovery(self.config))
+        for fields in ({"aria2_tls_failures": {}, "aria2_video_sizes": {self.key: self.receipt}},
+                       {"aria2_pending_upgrades": {self.key: {}}}, {"aria2_tracking": {"f": {}}},
+                       {"aria2_pending": {"f": "测试.mp4"}}, {"aria2_video_sizes": {self.key: {"cancelled": True}}}):
+            with patch.dict(self.task, fields):
+                self.assertIsNone(qas.next_tls_recovery(self.config))
+        for env in ({"PLUGIN_FLAGS": "-aria2"}, {"QAS_ARIA2_LOCAL_DIR": ""}):
+            with patch.dict(os.environ, env):
+                self.assertIsNone(qas.next_tls_recovery(self.config))
 
     def test_monitor_ignores_outstanding_jobs_and_unrelated_pending(self):
         for state in ("waiting", "paused", "active"):

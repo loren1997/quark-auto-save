@@ -89,6 +89,18 @@ class Aria2IntegrationTests(unittest.TestCase):
             time.sleep(0.05)
         self.fail(self.output.getvalue() + self.log_path.read_text(errors="replace"))
 
+    def test_tls_receipt_and_cleared_history_with_real_aria2(self):
+        from scripts import recover_aria2_tls as tls
+        client = tls.Aria2(deadline=time.monotonic() + 15, host_port=self.plugin.host_port,
+                           secret=self.plugin.secret, dir="/downloads")
+        target = tls.Target("aaaaaaaaaaaaaaaa", "样例.mp4", 10, "test", "/cartoon", "cartoon",
+                            "/downloads/cartoon/样例.mp4", from_tls_failure=True)
+        self.assertTrue(client.is_active)
+        with self.assertRaises(tls.RecoveryError):
+            tls.check_aria2(client, target)
+        tls.check_aria2(client, target, automatic=True)
+        self.assertEqual(self.plugin._make_rpc_request("aria2.getGlobalStat")["result"]["numStoppedTotal"], "0")
+
     def test_manual_latest_recovers_only_missing_episode_with_expired_gid(self):
         plugin, sample = self.plugin, self.sample
         folder = self.root / "downloads" / "cartoon"

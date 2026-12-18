@@ -5,9 +5,40 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 from scripts import recover_aria2_tls as tls
+
+
+class RecoveryTransportTests(unittest.TestCase):
+    def test_rpc_and_cloud_requests_verify_certificates_and_reject_redirects(self):
+        deadline = tls.time.monotonic() + 60
+        with patch.object(tls.requests, "post") as post:
+            post.return_value.status_code = 307
+            with self.assertRaises(tls.RecoveryError):
+                tls.Aria2(deadline=deadline, host_port="https://rpc.test", secret="private", dir="/downloads")
+            self.assertTrue(post.call_args.kwargs["verify"])
+            self.assertFalse(post.call_args.kwargs["allow_redirects"])
+            self.assertEqual(post.call_count, 1)
+        with patch.object(tls.requests, "request") as request:
+            request.return_value.status_code = 302
+            client = tls.Quark("token=private")
+            client.deadline = deadline
+            with self.assertRaises(tls.RecoveryError):
+                client.download(["source"])
+            self.assertTrue(request.call_args.kwargs["verify"])
+            self.assertFalse(request.call_args.kwargs["allow_redirects"])
+            self.assertEqual(request.call_count, 1)
+
+    def test_cloud_api_error_never_prints_server_message(self):
+        with patch.object(tls.requests, "request") as request, patch("sys.stdout", new_callable=io.StringIO) as output:
+            request.return_value.status_code = 200
+            request.return_value.json.return_value = {"code": 1, "message": "private"}
+            client = tls.Quark("token=private")
+            client.deadline = tls.time.monotonic() + 60
+            with self.assertRaises(tls.RecoveryError) as error:
+                client.get_fids(["/cartoon"])
+            self.assertNotIn("private", output.getvalue() + str(error.exception))
 
 
 class RecoveryTests(unittest.TestCase):
@@ -34,6 +65,7 @@ class RecoveryTests(unittest.TestCase):
             "completedLength": "0", "totalLength": "0",
             "files": [{"path": "/downloads/cartoon/" + self.path.name, "completedLength": "0"}],
         }
+        self.status_reply = {"result": self.status}
         self.queue = {"aria2.tellActive": [], "aria2.tellWaiting": [], "aria2.tellStopped": [self.status]}
         self.rpc = self.enterContext(patch.object(tls.Aria2, "_make_rpc_request", side_effect=self.reply))
         self.client = self.enterContext(patch.object(tls, "Quark"))
@@ -56,7 +88,7 @@ class RecoveryTests(unittest.TestCase):
             return {"result": {"version": "1.36.0"}}
         if method == "aria2.tellStatus":
             self.assertEqual(params[0], self.gid)
-            return {"result": self.status}
+            return self.status_reply
         rows = self.queue[method]
         return {"result": rows if method == "aria2.tellActive" else rows[params[0]:params[0] + params[1]]}
 
@@ -115,6 +147,141 @@ class RecoveryTests(unittest.TestCase):
                 tls.recover(self.config, self.gid, True)
         self.client.assert_not_called()
 
+    def test_rejects_same_episode_across_containers_and_normalized_numbers(self):
+        for method, status in (("aria2.tellWaiting", "paused"), ("aria2.tellActive", "active"),
+                               ("aria2.tellStopped", "removed"), ("aria2.tellStopped", "error")):
+            files = [{"path": "/downloads/cartoon/示例.S01E4.MP4"}]
+            other = dict(self.status, gid="7777777777777777", files=files, status=status)
+            with patch.dict(self.queue, {method: [other]}), self.assertRaises(tls.RecoveryError):
+                tls.recover(self.config, self.gid, True)
+        self.client.assert_not_called()
+        self.queue["aria2.tellActive"] = [{"files": [{"path": "/downloads/other/示例.S01E04.mp4"},
+                                                     {"path": "/downloads/cartoon/示例.S01E04.ass"}]}]
+        self.assertEqual(tls.recover(self.config, self.gid, False).fid, self.saved["fid"])
+
+    def use_fid_record(self):
+        self.task["aria2_tls_failures"] = self.task.pop("aria2_video_sizes")
+        self.record["fid"] = self.saved["fid"]
+        self.direct["pdir_fid"] = "folder"
+
+    def clear_stopped(self):
+        self.queue["aria2.tellStopped"] = []
+        self.status_reply = {"error": {"code": 1, "message": f"GID {self.gid} is not found"}}
+
+    def test_auto_recovery_with_receipt_rechecks_all_queues_after_history_cleared(self):
+        self.use_fid_record()
+        self.clear_stopped()
+        self.assertEqual(self.run_cli("--download"), 1)
+        self.client.assert_not_called()
+        self.rpc.reset_mock()
+        publish = Mock()
+        tls.recover(self.config, self.gid, True, before_publish=publish)
+        self.assertEqual(self.path.read_bytes(), self.content)
+        publish.assert_called_once_with()
+        self.assertEqual(self.account.download.call_args_list, [call(["source"])] * 2)
+        checks = ["aria2.tellStatus", "aria2.tellStopped", "aria2.tellWaiting", "aria2.tellActive"]
+        self.assertEqual([c.args[0] for c in self.rpc.call_args_list], ["aria2.getVersion"] + checks * 2)
+        output = self.stderr.getvalue() + self.stdout.getvalue()
+        self.assertIn("已保存的零进度 TLS", output)
+        self.assertNotIn(self.gid, output)
+        self.assertNotIn("is not found", output)
+
+    def test_missing_gid_requires_exact_rpc_error_and_valid_original_receipt(self):
+        self.use_fid_record()
+        self.clear_stopped()
+        for invalid in ({"fid": ""}, {"fid": "  "}, {"fid": None}, {"fid": True}, {"fid": "0"}, {"cancelled": True}):
+            with patch.dict(self.record, invalid), self.assertRaises(tls.RecoveryError):
+                tls.recover(self.config, self.gid, True, before_publish=Mock())
+        error = self.status_reply["error"]
+        for invalid in (None, {}, {"error": {}}, {"result": None}, {"result": {}, "error": error},
+                        {"error": dict(error, code=2)}, {"error": dict(error, code=True)},
+                        {"error": dict(error, message="GID 7777777777777777 is not found")},
+                        {"error": dict(error, message=error["message"] + " private")},
+                        {"error": {"code": 1, "message": "private"}},
+                        {"result": dict(self.status, status="removed")},
+                        {"result": dict(self.status, completedLength="1")},
+                        {"result": dict(self.status, errorMessage="certificate invalid")}):
+            self.status_reply = invalid
+            with self.subTest(invalid=invalid), self.assertRaises(tls.RecoveryError):
+                tls.recover(self.config, self.gid, True, before_publish=Mock())
+        self.client.assert_not_called()
+        self.assertNotIn("private", self.stderr.getvalue() + self.stdout.getvalue())
+
+    def test_legacy_record_never_authorizes_missing_gid_even_with_fid(self):
+        self.clear_stopped()
+        for legacy in ({}, {"fid": self.saved["fid"]}):
+            with patch.dict(self.record, legacy), self.assertRaises(tls.RecoveryError):
+                tls.recover(self.config, self.gid, True, before_publish=Mock())
+        self.client.assert_not_called()
+        self.status_reply = {"result": self.status}
+        self.queue["aria2.tellStopped"] = [self.status]
+
+        def clear_during_transfer(_):
+            self.clear_stopped()
+            return [self.content]
+
+        self.response.iter_content.side_effect = clear_during_transfer
+        publish = Mock()
+        with self.assertRaises(tls.RecoveryError):
+            tls.recover(self.config, self.gid, True, before_publish=publish)
+        self.get.assert_called_once()
+        publish.assert_not_called()
+        self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_missing_gid_still_checks_queue_conflicts_and_cancellation_before_publish(self):
+        self.use_fid_record()
+        self.clear_stopped()
+        publish = Mock()
+        for method, status in (("aria2.tellWaiting", "paused"), ("aria2.tellActive", "active"),
+                               ("aria2.tellStopped", "removed"), ("aria2.tellStopped", "complete")):
+            other = dict(self.status, gid="7777777777777777", status=status,
+                         files=[{"path": "/downloads/cartoon/示例.S01E4.MP4"}])
+            with patch.dict(self.queue, {method: [other]}), self.assertRaises(tls.RecoveryError):
+                tls.recover(self.config, self.gid, True, before_publish=publish)
+        self.client.assert_not_called()
+
+        def cancel_during_transfer(_):
+            self.queue["aria2.tellStopped"].append(dict(self.status, status="removed", files=[]))
+            return [self.content]
+
+        self.response.iter_content.side_effect = cancel_during_transfer
+        with self.assertRaises(tls.RecoveryError):
+            tls.recover(self.config, self.gid, True, before_publish=publish)
+        publish.assert_not_called()
+        self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_new_record_verifies_parent_and_hash_twice_without_directory_scan(self):
+        self.use_fid_record()
+        validated = []
+
+        def before_publish():
+            self.assertFalse(self.path.exists())
+            self.assertEqual(self.account.download.call_count, 2)
+            validated.append(True)
+
+        result = tls.recover(self.config, self.gid, True, before_publish=before_publish)
+        self.assertEqual(result, tls.select_target(self.config, self.gid))
+        self.assertEqual(validated, [True])
+        self.assertEqual(self.path.read_bytes(), self.content)
+        self.assertEqual(self.account.get_fids.call_args_list, [call(["/cartoon"])] * 2)
+        self.assertEqual(self.account.download.call_args_list, [call(["source"])] * 2)
+        self.account.ls_dir.assert_not_called()
+
+    def test_download_response_parent_or_hash_cannot_change(self):
+        self.use_fid_record()
+        with patch.dict(self.direct, pdir_fid="wrong"), self.assertRaises(tls.RecoveryError):
+            tls.recover(self.config, self.gid, True)
+        self.get.assert_not_called()
+        callback = Mock()
+        for changed in ({"pdir_fid": "wrong"}, {"md5": "1" * 32}, {"fid": "other"}):
+            second = dict(self.direct, **changed)
+            self.account.download.side_effect = [self.account.download.return_value, ({"code": 0, "data": [second]}, "")]
+            with self.assertRaises(tls.RecoveryError):
+                tls.recover(self.config, self.gid, True, before_publish=callback)
+            self.assertEqual(list(self.folder.iterdir()), [])
+        self.account.ls_dir.assert_not_called()
+        callback.assert_not_called()
+
     def test_recover_new_record_with_equivalent_failed_attempts(self):
         self.task["aria2_tls_failures"] = self.task.pop("aria2_video_sizes")
         for fid in (None, "other"):
@@ -127,7 +294,8 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(list(self.folder.iterdir()), [self.path])
         self.assertEqual(self.path.read_bytes(), self.content)
         self.assertIn("AriaNg", self.stdout.getvalue())
-        self.assertIn("75%", self.stderr.getvalue())
+        self.assertIn("100%", self.stderr.getvalue())
+        self.assertEqual(self.account.ls_dir.call_args_list[-2:], [call("folder")] * 2)
         self.get.assert_called_once_with(self.direct["download_url"], headers={
             "User-Agent": "qas-test", "Cookie": "new=private", "Accept-Encoding": "identity"},
             verify=True, allow_redirects=False, stream=True, timeout=(10, 30))
@@ -186,13 +354,75 @@ class RecoveryTests(unittest.TestCase):
             raise tls.requests.Timeout("private")
 
         updated = dict(self.direct, download_url="https://cdn.pds.quark.cn/file")
-        self.account.download.side_effect = [self.account.download.return_value, ({"code": 0, "data": [updated]}, "")]
+        self.account.download.side_effect = [self.account.download.return_value, ({"code": 0, "data": [updated]}, ""),
+                                             self.account.download.return_value]
         self.account.cookie = "first=private"
         self.response.iter_content.side_effect = [partial(), [self.content]]
         self.assertEqual(self.run_cli("--download"), 0)
         self.assertEqual(self.path.read_bytes(), self.content)
         self.assertEqual(self.get.call_args.args[0], updated["download_url"])
 
+    def test_changed_hash_on_retry_does_not_publish(self):
+        self.use_fid_record()
+        self.get.side_effect = tls.requests.Timeout("private")
+        other = dict(self.direct, md5="a" * 32)
+        self.account.download.side_effect = [self.account.download.return_value, ({"code": 0, "data": [other]}, "")]
+        with self.assertRaises(tls.RecoveryError):
+            tls.recover(self.config, self.gid, True)
+        self.assertEqual(self.get.call_count, 1)
+        self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_before_publish_abort_and_dry_run(self):
+        callback = Mock(side_effect=tls.RecoveryError("任务已取消"))
+        target = tls.recover(self.config, self.gid, False, before_publish=callback)
+        self.assertEqual(target.fid, "source")
+        callback.assert_not_called()
+        with self.assertRaisesRegex(tls.RecoveryError, "任务已取消"):
+            tls.recover(self.config, self.gid, True, before_publish=callback)
+        callback.assert_called_once_with()
+        self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_deadline_before_start_mid_transfer_and_before_publish(self):
+        with patch.object(tls.time, "monotonic", return_value=100) as clock:
+            with self.assertRaisesRegex(tls.RecoveryError, "时限"):
+                tls.recover(self.config, self.gid, True, deadline=100)
+            self.rpc.assert_not_called()
+
+            def slow():
+                yield self.content[:5]
+                clock.return_value = 102
+                yield self.content[5:]
+
+            self.response.iter_content.return_value = slow()
+            with self.assertRaisesRegex(tls.RecoveryError, "时限"):
+                tls.recover(self.config, self.gid, True, deadline=101)
+            self.assertEqual(self.get.call_args.kwargs["timeout"], (1, 1))
+            self.assertEqual(list(self.folder.iterdir()), [])
+            self.response.iter_content.return_value = [self.content]
+            with self.assertRaisesRegex(tls.RecoveryError, "时限"):
+                tls.recover(self.config, self.gid, True, deadline=103,
+                            before_publish=lambda: setattr(clock, "return_value", 103))
+            self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_progress_on_time_and_percentage(self):
+        with patch.object(tls.time, "monotonic", return_value=100) as clock:
+            def slow():
+                clock.return_value = 121
+                yield self.content[:1]
+                yield self.content[1:2]
+                yield self.content[2:]
+
+            self.response.iter_content.return_value = slow()
+            tls.recover(self.config, self.gid, True, deadline=200)
+        self.assertIn("已下载 7%", self.stderr.getvalue())
+        self.assertIn("已下载 15%", self.stderr.getvalue())
+
+    def test_recovery_api_does_not_expose_exception_details(self):
+        self.get.side_effect = tls.requests.Timeout("https://private.test/?token=private")
+        with self.assertRaisesRegex(tls.RecoveryError, "Timeout") as error:
+            tls.recover(self.config, self.gid, True)
+        self.assertNotIn("private", str(error.exception) + self.stderr.getvalue() + self.stdout.getvalue())
+        self.assertEqual(list(self.folder.iterdir()), [])
     def test_atomic_no_replace_when_destination_appears(self):
         link = os.link
 

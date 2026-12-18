@@ -17,6 +17,8 @@ import uuid
 
 STAGES = {"start", "signin", "task", "search", "verify", "gap", "transfer", "rename", "download", "finish"}
 ACTIVE = {"queued", "running"}
+RUN_GATE, RECOVERY_GATE = ".active.lock", ".recovery.lock"
+RECOVERY_TIMEOUT = 7500
 ID_PATTERN = re.compile(r"[a-f0-9]{32}")
 MAX_QUEUED, MAX_LINES, MAX_BYTES = 20, 1000, 512 * 1024
 SUMMARY_FIELDS = {"id", "status", "trigger", "task", "stage", "source", "query", "discovery_id",
@@ -25,6 +27,10 @@ SUMMARY_FIELDS = {"id", "status", "trigger", "task", "stage", "source", "query",
 
 def now():
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+
+
+def _gate_name(trigger):
+    return RECOVERY_GATE if trigger == "https_recovery" else RUN_GATE
 
 
 def history_retention_days(settings):
@@ -115,8 +121,11 @@ class RunManager:
         self.records, self.processes, self.owned = {}, {}, set()
         self.queue_thread = None
         self.closed = False
-        gate = self._take_gate()
+        gates = {}
         try:
+            # 另一个 Web 进程可能仍在执行其中一类任务，分别判断是否中断。
+            for name in (RUN_GATE, RECOVERY_GATE):
+                gates[name] = self._take_gate(name)
             for path in sorted(self.directory.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
                 if not ID_PATTERN.fullmatch(path.stem) or path.is_symlink():
                     continue
@@ -127,9 +136,10 @@ class RunManager:
                     if (record.get("id") != path.stem or not isinstance(record.get("logs"), list)
                             or record.get("status") not in ACTIVE | {"succeeded", "failed", "interrupted", "waiting"}):
                         continue
-                    resumable = (record.get("status") == "queued"
+                    name = _gate_name(record.get("trigger"))
+                    resumable = (name == RUN_GATE and record.get("status") == "queued"
                                  and "discovery_id" in validate_payload(record.get("payload", {})))
-                    if record.get("status") in ACTIVE and gate is not None and not resumable:
+                    if record.get("status") in ACTIVE and gates[name] is not None and not resumable:
                         record.update(status="interrupted", finished_at=now(), error="服务已重启，上次运行已中断")
                         self._persist(record)
                     self.records[record["id"]] = record
@@ -137,12 +147,13 @@ class RunManager:
                     logging.warning("跳过损坏的运行日志")
             self._prune()
         finally:
-            self._release_gate(gate)
+            for gate in gates.values():
+                self._release_gate(gate)
         atexit.register(self.close)
         with self.condition:
             self._ensure_queue_worker()
 
-    def _take_gate(self, filename=".active.lock", blocking=False):
+    def _take_gate(self, filename=RUN_GATE, blocking=False):
         stream = open(self.directory / filename, "a+b")
         try:
             if os.name == "nt":
@@ -250,6 +261,8 @@ class RunManager:
 
     def start(self, payload, trigger="manual"):
         payload = validate_payload(payload)
+        if trigger == "https_recovery" and payload:
+            raise ValueError("HTTPS 下载恢复不接受任务参数")
         if payload.get("source_mode") == "original":
             if trigger != "manual":
                 raise ValueError("运行原链接仅适用于手动任务")
@@ -258,10 +271,12 @@ class RunManager:
             self._refresh_other_runs()
             if "discovery_id" in payload:
                 return self._enqueue_subscription(payload, trigger)
-            active = next((record for record in self.records.values() if record["status"] in ACTIVE), None)
+            name = _gate_name(trigger)
+            active = next((record for record in self.records.values()
+                           if record["status"] in ACTIVE and _gate_name(record.get("trigger")) == name), None)
             if active:
                 return False, self._summary(active)
-            gate = self._take_gate()
+            gate = self._take_gate(name)
             if gate is None:
                 return False, None
             try:
@@ -272,6 +287,8 @@ class RunManager:
                 title = payload.get("discovery_id") or (tasks[0]["taskname"] if tasks else "全部任务")
                 if trigger == "downloads":
                     title = "Aria2 下载复核"
+                elif trigger == "https_recovery":
+                    title = "HTTPS 下载恢复"
                 record = {"id": uuid.uuid4().hex, "status": "queued", "trigger": trigger,
                           "task": redact(title, secrets), "stage": "start", "source": "", "query": "",
                           "discovery_id": payload.get("discovery_id", ""), "created_at": now(),
@@ -313,7 +330,8 @@ class RunManager:
                               and item.get("discovery_id") == payload["discovery_id"]), None)
             if duplicate:
                 return True, self._summary(duplicate)
-            if sum(item["status"] in ACTIVE for item in self.records.values()) >= MAX_QUEUED:
+            if sum(item["status"] in ACTIVE and _gate_name(item.get("trigger")) == RUN_GATE
+                   for item in self.records.values()) >= MAX_QUEUED:
                 raise ValueError("订阅队列已满，请等待当前作品处理完成后再添加")
             record = {"id": uuid.uuid4().hex, "status": "queued", "trigger": trigger,
                       "task": payload["discovery_id"], "stage": "start", "source": "", "query": "",
@@ -394,6 +412,8 @@ class RunManager:
                     if isinstance(progress, dict) and progress.get("stage") in STAGES:
                         record["stage"] = progress["stage"]
                         for key in ("task", "source", "query"):
+                            if key == "task" and record["trigger"] == "https_recovery":
+                                continue
                             if key in progress and isinstance(progress[key], str):
                                 record[key] = redact(progress[key], secrets)[:300]
                 except (ValueError, TypeError):
@@ -414,7 +434,8 @@ class RunManager:
         timed_out = threading.Event()
         try:
             environment = os.environ.copy()
-            for key in ("TASKLIST", "QUARK_TEST", "COOKIE", "PUSH_CONFIG", "QAS_RUN_PAYLOAD", "QAS_MANUAL_RUN", "QAS_CHECK_DOWNLOADS"):
+            for key in ("TASKLIST", "QUARK_TEST", "COOKIE", "PUSH_CONFIG", "QAS_RUN_PAYLOAD",
+                        "QAS_MANUAL_RUN", "QAS_CHECK_DOWNLOADS", "QAS_RECOVER_TLS"):
                 environment.pop(key, None)
             environment.update(PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1", QAS_RUN_PROGRESS="1")
             script = self.script_path
@@ -426,7 +447,12 @@ class RunManager:
                                    PUSH_CONFIG=json.dumps(payload.get("push_config", {})))
             elif payload.get("tasklist"):
                 environment["TASKLIST"] = json.dumps(payload["tasklist"], ensure_ascii=False)
-            if record["trigger"] == "downloads":
+            timeout = self.timeout
+            if record["trigger"] == "https_recovery":
+                timeout = RECOVERY_TIMEOUT
+                environment.pop("QUARK_COOKIE", None)
+                environment["QAS_RECOVER_TLS"] = "1"
+            elif record["trigger"] == "downloads":
                 environment["QAS_CHECK_DOWNLOADS"] = "1"
             elif record["trigger"] == "manual_original":
                 environment["QAS_MANUAL_RUN"] = "original"
@@ -446,7 +472,7 @@ class RunManager:
                 if process.poll() is None:
                     timed_out.set()
                     process.kill()
-            timer = threading.Timer(self.timeout, expire)
+            timer = threading.Timer(timeout, expire)
             timer.daemon = True
             timer.start()
             last_write = 0
@@ -468,7 +494,7 @@ class RunManager:
                 waiting = code == 75 and "discovery_id" in payload and not timed_out.is_set()
                 record.update(exit_code=code, status="waiting" if waiting else "succeeded" if code == 0 and not timed_out.is_set() else "failed")
                 if timed_out.is_set():
-                    record["error"] = f"运行超过 {self.timeout} 秒，已终止；下次运行可重试"
+                    record["error"] = f"运行超过 {timeout} 秒，已终止；下次运行可重试"
                 elif waiting:
                     record["error"] = "本轮未找到可验证资源；已加入待查找列表，按现有定时规则自动重试"
                 elif code != 0:

@@ -23,7 +23,7 @@ import html
 import unicodedata
 import tempfile
 import threading
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
 from itertools import chain, islice
@@ -1484,21 +1484,60 @@ class Quark:
                 break
         return fids
 
+    def _read_dir_page(self, params):
+        """只返回完整的单页或固定错误分类，禁止将服务端正文带进日志。"""
+        http_status = None
+        try:
+            http = self._send_request("GET", f"{self.BASE_URL}/1/clouddrive/file/sort", params=params)
+            http_status = getattr(http, "status_code", None)
+            response = http.json()
+        except ValueError:
+            response = {}
+        except requests.RequestException:
+            return None, "网络请求异常", True
+        if not isinstance(response, dict):
+            response = {}
+        status, code = response.get("status", 200), response.get("code")
+        statuses = [n for n in (http_status, status) if type(n) is int]
+        if type(code) is int and code == 0 and status == 200 and all(n == 200 for n in statuses):
+            return response, "", False
+        message = str(response.get("message", "")).lower()
+        retry = False
+        if any(n in (401, 403) for n in statuses) or re.search(r"登录|登陆|认证|权限|login|auth", message):
+            reason = "登录失效或权限不足"
+        elif 429 in statuses or re.search(r"限流|频繁|验证码|风控|captcha|too many", message):
+            reason = "访问受限"
+        elif any(400 <= n < 500 and n != 408 for n in statuses):
+            reason = "目录请求被拒绝"
+        elif 408 in statuses or message == "request error":
+            reason, retry = "网络请求异常", True
+        elif any(500 <= n < 600 for n in statuses):
+            reason, retry = "网盘服务暂不可用", True
+        elif type(code) is int and code != 0:
+            reason = "目录接口拒绝请求"
+        else:
+            reason, retry = "响应格式异常", True
+        codes = [f"{label}={n}" for label, n in (("HTTP", http_status), ("状态", response.get("status")), ("错误码", code))
+                 if type(n) is int and abs(n) < 10**8]
+        return None, reason + ("（" + "，".join(codes) + "）" if codes else ""), retry
+
     def ls_dir(self, pdir_fid, **kwargs):
-        list_merge = []
-        seen = set()
-        expected = None
-        incomplete = {"code": 1, "status": 503, "message": "网盘目录读取不完整"}
-        page = 1
+        # 只重试读取操作。单页最多重试两次，限制整次扫描的额外请求数。
+        page_size, retries_left, restarted = 50, 4, False
+        list_merge, seen, expected, page = [], set(), None, 1
+
+        def incomplete(reason):
+            print(f"网盘目录读取未完成：第 {page} 页，{reason}")
+            return {"code": 1, "status": 503, "message": "网盘目录读取不完整"}
+
         while True:
-            url = f"{self.BASE_URL}/1/clouddrive/file/sort"
             querystring = {
                 "pr": "ucpro",
                 "fr": "pc",
                 "uc_param_str": "",
                 "pdir_fid": pdir_fid,
                 "_page": page,
-                "_size": "50",
+                "_size": str(page_size),
                 "_fetch_total": "1",
                 "_fetch_sub_dirs": "0",
                 "_sort": "file_type:asc,updated_at:desc",
@@ -1506,31 +1545,49 @@ class Quark:
                 "fetch_all_file": 1,  # 跟随Web端，作用未知
                 "fetch_risk_file_name": 1,  # 如无此参数，违规文件名会被变 ***
             }
-            try:
-                response = self._send_request("GET", url, params=querystring).json()
-            except (requests.RequestException, ValueError):
-                return incomplete
-            if not isinstance(response, dict) or "code" not in response:
-                return incomplete
-            if response["code"] != 0:
-                return response
+            retries = 0
+            while True:
+                response, reason, retry = self._read_dir_page(querystring)
+                if response is not None:
+                    break
+                if not retry or retries >= 2 or not retries_left:
+                    return incomplete(reason)
+                print(f"网盘目录第 {page} 页：{reason}，重试本页 {retries + 1}/2")
+                time.sleep(0.5 * 2 ** retries)
+                retries += 1
+                retries_left -= 1
             data, metadata = response.get("data"), response.get("metadata")
             files = data.get("list") if isinstance(data, dict) else None
             total = metadata.get("_total") if isinstance(metadata, dict) else None
-            if (response.get("status", 200) != 200 or not isinstance(files, list)
-                    or type(total) is not int or total < 0 or (page > 1 and total != expected)):
-                return incomplete
+            if (not isinstance(files, list) or type(total) is not int or total < 0
+                    or data.get("truncated") or data.get("listing_complete") is False):
+                return incomplete("目录列表或总数异常")
+            if expected is not None and expected != total:
+                reason = "翻页时目录总数变化"
+            elif len(list_merge) + len(files) > total or (not files and total):
+                reason = "实际条目数与总数不符"
+            else:
+                for entry in files:
+                    fid = entry.get("fid") if isinstance(entry, dict) else None
+                    if type(fid) not in (str, int) or not fid:
+                        return incomplete("目录条目标识异常")
+                    if str(fid) in seen:
+                        reason = "目录条目重复"
+                        break
+                    seen.add(str(fid))
+            if reason:
+                # 按修改时间排序时，目录在翻页期间变化会令条目错位，不能拼接两轮结果。
+                if not restarted and max(expected or 0, total) > page_size:
+                    print(f"网盘目录第 {page} 页：{reason}，丢弃本轮结果并从首页重读一次")
+                    restarted = True
+                    list_merge, seen, expected, page = [], set(), None, 1
+                    time.sleep(0.5)
+                    continue
+                return incomplete(reason)
             expected = total
-            for entry in files:
-                fid = entry.get("fid") if isinstance(entry, dict) else None
-                if not isinstance(fid, (str, int)) or not fid or fid in seen:
-                    return incomplete
-                seen.add(fid)
             list_merge.extend(files)
             if len(list_merge) == total:
                 break
-            if not files or len(list_merge) > total:
-                return incomplete
             page += 1
         response["data"]["list"] = list_merge
         return response
@@ -2808,6 +2865,8 @@ class Quark:
                 check_current, repaired = False, True
         updated_tree = self.dir_check_and_save(task, pwd_id, stoken, pdir_fid, scan_state=scan_state,
                                               check_current=bool(check_current), direct_only=bool(replacement))
+        if scan_state.get("destination_failed"):
+            return
         no_video = scan_state.get("complete") and not scan_state.get("has_video")
         if original_only and (not scan_state.get("complete") or no_video):
             reason = task.get("shareurl_ban") or ("分享内没有视频文件" if no_video else "无法完整读取分享目录")
@@ -2817,9 +2876,13 @@ class Quark:
             reason = "分享不含视频" if no_video else "分享已失效"
             replacement = self.repair_share(task, reason=reason)
             if replacement:
+                scan_state = {}
                 updated_tree = self.dir_check_and_save(
-                    task, replacement["pwd_id"], replacement["stoken"], replacement["pdir_fid"], direct_only=True
+                    task, replacement["pwd_id"], replacement["stoken"], replacement["pdir_fid"],
+                    scan_state=scan_state, direct_only=True
                 )
+                if scan_state.get("destination_failed"):
+                    return
         self.do_rename(updated_tree, task=task)
         if not original_only:
             self.repair_episode_gaps(task, updated_tree)
@@ -3124,22 +3187,38 @@ class Quark:
             print(f"保存规则跳过 {skipped_2160p} 个标有 2160p 的视频。若 4K 和 2160p 都要转存，请检查保存规则是否匹配两种写法。")
         if not eligible and not task.get("upgrade_cleanup"):
             return tree
-        if rootpath not in self.savepath_fid:
-            existing = self.get_fids([rootpath])
-            if existing:
-                self.savepath_fid[rootpath] = existing[0]["fid"]
-            else:
-                created = self.mkdir(rootpath)
-                if created.get("code") != 0:
-                    print(f"无法创建媒体目录：{rootpath}；下次重试")
-                    return tree
-                self.savepath_fid[rootpath] = created["data"]["fid"]
-        destination_fid = self.savepath_fid[rootpath]
-        listing = self.ls_dir(destination_fid)
-        if listing.get("code") != 0:
-            print(f"无法读取保存目录：{rootpath}；下次重试")
+
+        def destination_error(reason):
+            if scan_state is not None:
+                scan_state["destination_failed"] = True
+            print(f"转存未完成：{reason}，本轮停止转存，下次运行重试")
             return tree
-        existing_files = listing["data"]["list"]
+
+        destination_fid = self.savepath_fid.get(rootpath)
+        if rootpath not in self.savepath_fid:
+            try:
+                existing = self.get_fids([rootpath])
+                if existing:
+                    destination_fid = existing[0]["fid"]
+                else:
+                    created = self.mkdir(rootpath)
+                    if created.get("code") != 0:
+                        return destination_error("无法创建媒体目录")
+                    destination_fid = created["data"]["fid"]
+            except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError):
+                return destination_error("无法定位保存目录")
+        if (type(destination_fid) not in (str, int) or not str(destination_fid).strip()
+                or (str(destination_fid) == "0" and rootpath != "/")):
+            return destination_error("保存目录标识异常")
+        self.savepath_fid[rootpath] = destination_fid
+        listing = self.ls_dir(destination_fid)
+        if not isinstance(listing, dict) or listing.get("code") != 0 or not isinstance(listing.get("data"), dict):
+            return destination_error("无法读取保存目录")
+        existing_files = listing["data"].get("list")
+        if (not isinstance(existing_files, list) or any(
+                not isinstance(item, dict) or not isinstance(item.get("file_name"), str) or not item["file_name"]
+                for item in existing_files)):
+            return destination_error("无法读取保存目录")
         if re.search(r"\{I+\}", replace):
             mr.set_dir_file_list(existing_files, replace)
             mr.sort_file_list(eligible)
@@ -3501,7 +3580,7 @@ def do_save(account, tasklist=[], latest=False, *, scheduled=False, original_onl
             refresh = latest or (scheduled and task.get("auto_repair", CONFIG_DATA.get("auto_repair", True)))
             manual_latest = {}
             save_options = {"original_only": True} if original_only else {"latest": refresh}
-            if original_only and task.get("aria2_video_sizes") and "aria2" in plugins:
+            if original_only and "aria2" in plugins and (task.get("aria2_video_sizes") or task.get("aria2_tls_failures")):
                 save_options["manual_latest"] = manual_latest
             is_new_tree = account.do_save_task(task, **save_options)
             if original_only and is_new_tree is None:
@@ -3564,6 +3643,94 @@ def do_save(account, tasklist=[], latest=False, *, scheduled=False, original_onl
     print()
 
 
+def _can_recover_tls(task, key, record):
+    settings = task.get("addition", {}).get("aria2", {})
+    if not settings.get("auto_download", True) or settings.get("pause"):
+        return False
+    if (not isinstance(record, dict) or not isinstance(record.get("fid"), str) or not record["fid"]
+            or not isinstance(record.get("name"), str) or not is_video_file({"file_name": record["name"]})
+            or not file_size_bytes(record.get("size"))
+            or not isinstance(record.get("gid"), str) or not re.fullmatch(r"[a-fA-F0-9]{16}", record["gid"])):
+        return False
+    previous = task.get("aria2_video_sizes", {}).get(key)
+    if previous and (not isinstance(previous, dict) or previous.get("cancelled") or previous.get("confirmed")):
+        return False
+    return (key not in task.get("aria2_pending_upgrades", {})
+            and record["fid"] not in task.get("aria2_pending", {})
+            and record["fid"] not in task.get("aria2_tracking", {}))
+
+
+def next_tls_recovery(config):
+    """只处理本程序明确记录的零字节握手中断，不从旧下载历史或待提交队列推断。"""
+    if (not os.environ.get("QAS_ARIA2_LOCAL_DIR") or "-aria2" in os.environ.get("PLUGIN_FLAGS", "").split(",")
+            or not config.get("cookie") or not config.get("plugins", {}).get("aria2")):
+        return None
+    for task in config.get("tasklist", []):
+        for key, record in task.get("aria2_tls_failures", {}).items():
+            if _can_recover_tls(task, key, record) and "attempted_at" not in record and not record.get("failed"):
+                return task, key, record
+    return None
+
+
+def recover_tls_download(config_path):
+    from scripts.recover_aria2_tls import RecoveryError, recover
+
+    with Config.locked(config_path):
+        config = Config.read_json(config_path)
+        selected = next_tls_recovery(config)
+        if not selected:
+            return True
+        task, key, record = selected
+        record["attempted_at"] = time.time()
+        Config.write_json(config_path, config)
+
+    def claimed_task(current):
+        matches = [other for other in current.get("tasklist", [])
+                   if other.get("aria2_tls_failures", {}).get(key) == record]
+        return matches[0] if len(matches) == 1 else None
+
+    name = record["name"]
+    report_progress("download", task=task.get("taskname", ""), source="HTTPS 下载恢复", query=name)
+    print(f"HTTPS 下载恢复：正在核对 {name}，GID 尾号 {record['gid'][-5:]}")
+    try:
+        # 网络传输不占配置锁。最后核对、发布本地文件和写入完成记录期间阻止并发配置修改。
+        with ExitStack() as stack:
+            def before_publish():
+                stack.enter_context(Config.locked(config_path))
+                current = Config.read_json(config_path)
+                other = claimed_task(current)
+                if (not other or any(other.get(k) != task.get(k) for k in ("taskname", "savepath"))
+                        or other.get("addition", {}).get("aria2", {}).get("save_path")
+                        != task.get("addition", {}).get("aria2", {}).get("save_path")
+                        or current.get("cookie") != config.get("cookie")
+                        or current.get("plugins", {}).get("aria2") != config["plugins"]["aria2"]
+                        or not _can_recover_tls(other, key, record)):
+                    raise RecoveryError("任务、账号或下载状态已变化，停止写入")
+
+            target = recover(config, record["gid"], True, before_publish=before_publish,
+                             deadline=time.monotonic() + 7200)
+            current = Config.read_json(config_path)
+            other = claimed_task(current)
+            del other["aria2_tls_failures"][key]
+            if not other["aria2_tls_failures"]:
+                del other["aria2_tls_failures"]
+            other.setdefault("aria2_video_sizes", {})[key] = {
+                "name": target.name, "size": target.size, "gid": target.gid, "confirmed": True}
+            Config.write_json(config_path, current)
+        print(f"HTTPS 下载恢复：已通过大小和 MD5 校验，已保存到 {target.remote_path}")
+        return True
+    except Exception as exc:
+        reason = str(exc) if isinstance(exc, RecoveryError) else type(exc).__name__
+        print(f"HTTPS 下载恢复未完成：{reason}。已停止自动重试，保留已有文件")
+        with Config.locked(config_path):
+            current = Config.read_json(config_path)
+            other = claimed_task(current)
+            if other:
+                other["aria2_tls_failures"][key]["failed"] = True
+                Config.write_json(config_path, current)
+        return False
+
+
 def download_followups(config):
     """只复核已提交的下载；新转存和历史补交仍由原任务的运行周期控制。"""
     if "-aria2" in os.environ.get("PLUGIN_FLAGS", "").split(","):
@@ -3606,6 +3773,14 @@ def check_downloads(config_path):
         plugin.run(work, account=account, tree=None, shared_path=shared)
         # 逐任务保存回执，不能用筛选后的重试队列覆盖其余待提交文件。
         pending = {fid: entry for fid, entry in task.get("aria2_pending", {}).items() if fid not in retries}
+        for receipt in work.get("aria2_tls_failures", {}).values():
+            # 复核时隐藏了普通待办。同一文件的旧待办不能挡住刚交接给 HTTPS 的任务。
+            if isinstance(receipt, dict) and receipt.get("fid") in pending:
+                fid = receipt["fid"]
+                entry = pending[fid]
+                if (os.path.basename(plugin._entry_path(entry)) == receipt.get("name")
+                        and plugin._entry_size(entry) == plugin._entry_size(receipt)):
+                    del pending[fid]
         pending.update(work.get("aria2_pending", {}))
         if pending:
             work["aria2_pending"] = pending
@@ -3631,6 +3806,11 @@ def main():
     print()
     # 读取启动参数
     config_path = sys.argv[1] if len(sys.argv) > 1 else "quark_config.json"
+    if os.environ.get("QAS_RECOVER_TLS") == "1":
+        if not recover_tls_download(config_path):
+            raise SystemExit(1)
+        report_progress("finish")
+        return
     if os.environ.get("QAS_CHECK_DOWNLOADS") == "1":
         check_downloads(config_path)
         report_progress("finish")

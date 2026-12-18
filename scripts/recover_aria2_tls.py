@@ -2,7 +2,7 @@
 
 import argparse
 from contextlib import redirect_stdout
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import io
 import json
@@ -21,12 +21,49 @@ if __name__ == "__main__" and __file__ != "<stdin>":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from media_files import file_size_bytes, is_video_file, video_stem
-from plugins.aria2 import Aria2
-from quark_auto_save import Config, Quark
+from plugins.aria2 import Aria2 as _Aria2
+from quark_auto_save import Config, Quark as _Quark
 
 
 class RecoveryError(Exception):
     """只包含可直接展示的固定错误说明。"""
+
+
+def remaining(deadline):
+    seconds = deadline - time.monotonic()
+    if seconds <= 0:
+        raise RecoveryError("已达到恢复时限，停止本次下载")
+    return seconds
+
+
+class Aria2(_Aria2):
+    """仅用于恢复前的队列核对，RPC 密钥不可随重定向发送。"""
+
+    def __init__(self, *, deadline, **config):
+        self.deadline = deadline
+        super().__init__(**config)
+
+    def _make_rpc_request(self, method, params=None):
+        payload = {"jsonrpc": "2.0", "id": "qas-recovery", "method": method,
+                   "params": [f"token:{self.secret}", *(params or [])]}
+        response = requests.post(self.rpc_url, json=payload, timeout=min(10, remaining(self.deadline)),
+                                 verify=True, allow_redirects=False)
+        if response.status_code not in (200, 400):
+            raise RecoveryError("Aria2 RPC 响应异常，未执行恢复")
+        return response.json()
+
+    def get_version(self):
+        return bool(self._make_rpc_request("aria2.getVersion").get("result"))
+
+
+class Quark(_Quark):
+    def _send_request(self, method, url, **kwargs):
+        seconds = remaining(self.deadline)
+        response = super()._send_request(method, url, verify=True, allow_redirects=False,
+                                         timeout=(min(5, seconds), min(15, seconds)), **kwargs)
+        if response.status_code != 200 or response.json().get("code") != 0:
+            raise RecoveryError("夸克接口读取失败，请检查账号和网络")
+        return response
 
 
 @dataclass(frozen=True)
@@ -38,6 +75,7 @@ class Target:
     cloud_dir: str
     relative: str
     remote_path: str
+    from_tls_failure: bool = False
 
 
 def select_target(config, suffix):
@@ -55,10 +93,11 @@ def select_target(config, suffix):
     task, field, key, record = matches[0]
     gid, name = record["gid"], record.get("name", "")
     size, fid = file_size_bytes(record.get("size")), record.get("fid")
-    if (not re.fullmatch("[0-9a-fA-F]{16}", gid) or record.get("confirmed") or not size
+    from_tls_failure = field == "aria2_tls_failures"
+    if (not re.fullmatch("[0-9a-fA-F]{16}", gid) or record.get("confirmed") or record.get("cancelled") or not size
             or not is_video_file({"file_name": name}) or re.search(r"[/\\:\x00-\x1f]", name)
-            or (field == "aria2_tls_failures" and not fid)):
-        raise RecoveryError("下载记录缺少可靠的文件信息或已确认完成")
+            or (from_tls_failure and (not isinstance(fid, str) or not fid.strip() or fid == "0"))):
+        raise RecoveryError("下载记录缺少可靠的文件信息、已取消或已确认完成")
     cloud_dir = "/" + task["savepath"].strip("/")
     relative = (task.get("addition", {}).get("aria2", {}).get("save_path") or cloud_dir).strip("/")
     root = config["plugins"]["aria2"]["dir"]
@@ -68,11 +107,18 @@ def select_target(config, suffix):
     remote_dir = posixpath.normpath(posixpath.join(root, relative))
     if not root.startswith("/") or key != posixpath.join(remote_dir, video_stem(name)):
         raise RecoveryError("任务下载路径与历史记录不符")
-    return Target(gid, name, size, str(fid or ""), cloud_dir, relative, posixpath.join(remote_dir, name))
+    return Target(gid, name, size, str(fid or ""), cloud_dir, relative, posixpath.join(remote_dir, name),
+                  from_tls_failure=from_tls_failure)
 
 
-def check_aria2(plugin, target):
+def check_aria2(plugin, target, *, automatic=False):
     fields = ["gid", "status", "errorCode", "errorMessage", "completedLength", "files"]
+    folder = posixpath.dirname(target.remote_path)
+    stem = video_stem(target.name)
+
+    def same_video(path):
+        directory, name = posixpath.split(posixpath.normpath(path))
+        return directory == folder and is_video_file({"file_name": name}) and video_stem(name) == stem
 
     def failed(item):
         files = item.get("files") or []
@@ -81,20 +127,31 @@ def check_aria2(plugin, target):
                 and str(item.get("completedLength")) == "0" and len(files) == 1
                 and str(files[0].get("completedLength", 0)) == "0" and files[0].get("path") == target.remote_path)
 
-    status = plugin._make_rpc_request("aria2.tellStatus", [target.gid, fields]).get("result") or {}
-    if status.get("gid") != target.gid or not failed(status):
+    reply = plugin._make_rpc_request("aria2.tellStatus", [target.gid, fields])
+    if not isinstance(reply, dict):
+        raise RecoveryError("无法核对 Aria2 任务状态")
+    status, error = reply.get("result"), reply.get("error")
+    # 旧下载历史的 fid 在 fresh_link 后也可能存在，不能据此推断曾发生握手中断。
+    missing = (automatic and target.from_tls_failure and target.fid and "result" not in reply
+               and isinstance(error, dict) and type(error.get("code")) is int and error["code"] == 1
+               and error.get("message") == f"GID {target.gid} is not found")
+    if missing:
+        print("Aria2 已无该任务记录，依据已保存的零进度 TLS 握手中断回执继续核对队列和文件",
+              file=sys.stderr, flush=True)
+    elif ("error" in reply or not isinstance(status, dict) or status.get("gid") != target.gid or not failed(status)):
         raise RecoveryError("指定 GID 并非可恢复的零进度 TLS 握手失败任务")
     for method in ("aria2.tellStopped", "aria2.tellWaiting", "aria2.tellActive"):
         offset = 0
         while True:
             params = [fields] if method == "aria2.tellActive" else [offset, 100, fields]
-            items = plugin._make_rpc_request(method, params).get("result")
-            if not isinstance(items, list):
+            reply = plugin._make_rpc_request(method, params)
+            if not isinstance(reply, dict) or "error" in reply or not isinstance(reply.get("result"), list):
                 raise RecoveryError("无法核对 Aria2 队列")
+            items = reply["result"]
             for item in items:
-                if any(posixpath.normpath(f["path"]) == target.remote_path for f in item["files"]):
+                if item.get("gid") == target.gid or any(same_video(f["path"]) for f in item["files"]):
                     if method != "aria2.tellStopped" or not failed(item):
-                        raise RecoveryError("下载器中已有同路径的其他任务")
+                        raise RecoveryError("下载器中已有同目录同名视频任务")
             if method == "aria2.tellActive" or len(items) < 100:
                 break
             offset += len(items)
@@ -115,14 +172,16 @@ def check_destination(target):
     return folder / target.name
 
 
-def cloud_file(account, target):
+def cloud_directory(account, target):
     if target.cloud_dir == "/":
-        folder_id = "0"
-    else:
-        folders = account.get_fids([target.cloud_dir])
-        if len(folders) != 1 or folders[0].get("file_path") != target.cloud_dir or not folders[0].get("fid"):
-            raise RecoveryError("无法确认任务保存目录")
-        folder_id = folders[0]["fid"]
+        return "0"
+    folders = account.get_fids([target.cloud_dir])
+    if len(folders) != 1 or folders[0].get("file_path") != target.cloud_dir or not folders[0].get("fid"):
+        raise RecoveryError("无法确认任务保存目录")
+    return folders[0]["fid"]
+
+
+def cloud_file(account, target, folder_id):
     listing = account.ls_dir(folder_id)
     if listing.get("code") != 0:
         raise RecoveryError("夸克保存目录读取失败")
@@ -133,64 +192,96 @@ def cloud_file(account, target):
     return matches[0]
 
 
-def fresh_link(account, target, saved):
-    response, cookie = account.download([saved["fid"]])
+def fresh_link(account, target, expected_md5=None):
+    folder_id = cloud_directory(account, target)
+    saved = None if target.fid else cloud_file(account, target, folder_id)
+    fid = target.fid or saved["fid"]
+    response, cookie = account.download([fid])
     items = response.get("data")
     if response.get("code") != 0 or not isinstance(items, list) or len(items) != 1:
         raise RecoveryError("夸克未返回唯一的下载信息")
     item = items[0]
+    parent = item.get("pdir_fid")
+    if parent not in (None, ""):
+        if str(parent) != str(folder_id):
+            raise RecoveryError("夸克文件已移出任务保存目录")
+    elif target.fid:
+        saved = cloud_file(account, target, folder_id)
     md5 = str(item.get("md5", "")).lower()
-    if (str(item.get("fid")) != str(saved["fid"]) or item.get("file_name") != target.name
+    if (str(item.get("fid")) != str(fid) or item.get("file_name") != target.name
             or file_size_bytes(item.get("size")) != target.size or not re.fullmatch("[a-f0-9]{32}", md5)
-            or (saved.get("md5") and str(saved["md5"]).lower() != md5)):
+            or (saved and saved.get("md5") and str(saved["md5"]).lower() != md5)
+            or (expected_md5 and expected_md5 != md5)):
         raise RecoveryError("夸克下载信息与视频不符或缺少 MD5")
     url = item["download_url"]
     parsed = urlsplit(url)
     if (parsed.scheme != "https" or re.search(r"[\\\x00-\x20]", url)
             or not re.fullmatch(r"(?:[a-z0-9-]+\.)+(?:drive|pds)\.quark\.cn(?::443)?", parsed.netloc, re.I | re.ASCII)):
         raise RecoveryError("夸克下载地址未通过校验")
-    return url, cookie or account.cookie, md5
+    return replace(target, fid=str(fid)), (url, cookie or account.cookie, md5)
 
 
-def stream_video(output, account, target, link):
+def stream_video(output, account, target, link, deadline):
     url, cookie, expected = link
     headers = {"Cookie": cookie, "User-Agent": account.USER_AGENT, "Accept-Encoding": "identity"}
     digest = hashlib.md5(usedforsecurity=False)
-    deadline = time.monotonic() + 7200
-    milestone = 25
-    with requests.get(url, headers=headers, allow_redirects=False, verify=True, stream=True, timeout=(10, 30)) as response:
+    seconds = remaining(deadline)
+    last_update, milestone = time.monotonic(), 10
+    with requests.get(url, headers=headers, allow_redirects=False, verify=True, stream=True,
+                      timeout=(min(10, seconds), min(30, seconds))) as response:
         length = response.headers.get("Content-Length")
         if response.status_code != 200 or (length is not None and file_size_bytes(length) != target.size):
             raise RecoveryError("下载响应状态或大小异常")
         for chunk in response.iter_content(256 * 1024):
-            if time.monotonic() > deadline or output.tell() + len(chunk) > target.size:
-                raise RecoveryError("下载超时或响应超出预期大小")
+            remaining(deadline)
+            if output.tell() + len(chunk) > target.size:
+                raise RecoveryError("下载响应超出预期大小")
             output.write(chunk)
             digest.update(chunk)
-            while milestone < 100 and output.tell() * 100 >= target.size * milestone:
-                print(f"已下载 {milestone}%", file=sys.stderr, flush=True)
-                milestone += 25
+            progress = output.tell() * 100 // target.size
+            now = time.monotonic()
+            if progress >= milestone or now - last_update >= 20:
+                print(f"已下载 {progress}%", file=sys.stderr, flush=True)
+                last_update, milestone = now, (progress // 10 + 1) * 10
     if output.tell() != target.size or digest.hexdigest() != expected:
         raise RecoveryError("下载内容未通过大小和 MD5 校验")
 
 
-def recover(config, suffix, download):
+def recover(config, suffix, download, *, before_publish=None, deadline=None):
+    """成功返回已核对的 Target。deadline 使用 time.monotonic() 的绝对时间。"""
+    if deadline is None:
+        deadline = time.monotonic() + 7200
+    try:
+        remaining(deadline)
+        return _recover(config, suffix, download, before_publish, deadline)
+    except RecoveryError:
+        raise
+    except requests.RequestException as exc:
+        raise RecoveryError(f"网络请求失败（{type(exc).__name__}）") from None
+    except OSError as exc:
+        raise RecoveryError(f"共享目录读取或写入失败（{type(exc).__name__}）") from None
+    except Exception as exc:
+        raise RecoveryError(f"恢复检查未通过（{type(exc).__name__}）") from None
+
+
+def _recover(config, suffix, download, before_publish, deadline):
     target = select_target(config, suffix)
-    plugin = Aria2(**config["plugins"]["aria2"])
+    plugin = Aria2(deadline=deadline, **config["plugins"]["aria2"])
     if not plugin.is_active:
         raise RecoveryError("Aria2 连接失败")
-    check_aria2(plugin, target)
+    automatic = download and callable(before_publish)
+    check_aria2(plugin, target, automatic=automatic)
     destination = check_destination(target)
     cookies = Config.get_cookies(config.get("cookie"))
     if not cookies or not cookies[0]:
         raise RecoveryError("未配置夸克账号")
     account = Quark(cookies[0])
-    saved = cloud_file(account, target)
-    link = fresh_link(account, target, saved)
+    account.deadline = deadline
+    target, link = fresh_link(account, target)
+    remaining(deadline)
     if not download:
-        return
+        return target
     print(f"核对通过，开始下载 {target.size} 字节", file=sys.stderr, flush=True)
-    saved = dict(saved, md5=link[2])
     # 独占创建并沿用容器 umask，避免发布后播放器无权读取 0600 的文件。
     temporary = destination.parent / f".qas-tls-{secrets.token_hex(16)}.part"
     with temporary.open("xb") as output:
@@ -198,29 +289,36 @@ def recover(config, suffix, download):
         try:
             for attempt in range(2):
                 try:
-                    stream_video(output, account, target, link)
+                    stream_video(output, account, target, link, deadline)
                     break
                 except requests.RequestException as exc:
+                    remaining(deadline)
                     if attempt:
                         raise
                     print(f"连接中断（{type(exc).__name__}），重新取链后重试一次", file=sys.stderr, flush=True)
                     output.seek(0)
                     output.truncate()
-                    link = fresh_link(account, target, saved)
+                    _, link = fresh_link(account, target, link[2])
+            remaining(deadline)
             output.flush()
             os.fsync(output.fileno())
             output.close()
-            if cloud_file(account, target)["fid"] != saved["fid"]:
-                raise RecoveryError("源文件在下载过程中发生变化")
-            check_aria2(plugin, target)
+            remaining(deadline)
+            fresh_link(account, target, link[2])
+            check_aria2(plugin, target, automatic=automatic)
+            remaining(deadline)
+            if before_publish is not None:
+                before_publish()
             if check_destination(target) != destination or not os.path.samestat(identity, temporary.lstat()):
                 raise RecoveryError("目标在下载过程中发生变化")
+            remaining(deadline)
             # 同目录硬链接保证目标已存在时发布失败，绝不覆盖旧文件。
             os.link(temporary, destination, follow_symlinks=False)
         finally:
             output.close()
             if temporary.exists() and os.path.samestat(identity, temporary.lstat()):
                 temporary.unlink()
+    return target
 
 
 def main(argv=None):

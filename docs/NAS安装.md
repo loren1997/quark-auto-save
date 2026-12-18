@@ -70,7 +70,7 @@ docker compose -p qas-maintained pull
 docker compose -p qas-maintained up -d
 ```
 
-V3.13.22 启动后，按[第 6 节](#6-更新备份与回退)更新到 V3.13.26。发布包默认端口 **5006**，项目名 `qas-maintained`，与原版使用不同目录和数据卷。已有维护版的安装请保留原来的 `.env` 和 `config/`。
+V3.13.22 启动后，按[第 6 节](#6-更新备份与回退)更新到 V3.13.27。发布包默认端口 **5006**，项目名 `qas-maintained`，与原版使用不同目录和数据卷。已有维护版的安装请保留原来的 `.env` 和 `config/`。
 
 ### 从源码构建
 
@@ -148,7 +148,7 @@ V3.8.1 在不同订阅和进程间共享来源冷却：超时默认 60 秒、HTT
 
 网页搜索使用独立请求，不使用账号 Cookie、`.netrc` 或操作系统保存的代理配置；NAS 必须能访问对应搜索引擎和网页。可在容器环境中显式设置 `HTTP_PROXY` / `HTTPS_PROXY` 使用自己信任的代理，代理负责最终域名解析和转发。网络受限时也可在系统配置关闭“网页搜索”，继续使用自托管 PanSou/CloudSaver。网页来源及真实标题会保留，自动订阅仍检查夸克分享中的实际文件。
 
-使用并行安装包时，可在 `.env` 增加 `QAS_PROXY=http://你的代理局域网地址:端口`。V3.13.26 本地构建版在安装目录执行 `docker compose -p qas-maintained up -d --no-deps pansou telegram-web`，再执行 `python3 qas-update-v3.13.26/install.py`，让各服务采用新代理。V3.13.22 预构建安装可执行 `docker compose -p qas-maintained up -d`。默认不启用代理，容器内的 `127.0.0.1` 指向容器自身，请填写代理的局域网地址。
+使用并行安装包时，可在 `.env` 增加 `QAS_PROXY=http://你的代理局域网地址:端口`。V3.13.27 本地构建版在安装目录执行 `docker compose -p qas-maintained up -d --no-deps pansou telegram-web`，再执行 `python3 qas-update-v3.13.27/install.py`，让各服务采用新代理。V3.13.22 预构建安装可执行 `docker compose -p qas-maintained up -d`。默认不启用代理，容器内的 `127.0.0.1` 指向容器自身，请填写代理的局域网地址。
 
 “每次定时运行时查找最新有效分享”默认启用。任务在选定星期运行时都会重新查找。只有字幕的分享会跳过。登录、提取码、网络、限流等错误或未完成的目录扫描会记录原因，保留原订阅供下次重试。
 
@@ -217,11 +217,11 @@ V3.7 已在新的公开分享中匿名读到《黑暗召唤师在地下恋爱中
 
 无法提交的文件及未扫描成功的子目录会保留到下次运行重试，即使没有新转存也会重试；不保存临时下载直链或 Cookie。普通手动任务仍使用自己的 `addition.aria2` 设置：开启 `auto_download`，需扫描旧子目录时开启 `download_subdir`，下载仍平铺到目标目录；要补交历史文件，可将 `download_existing` 设为 `true`，完成扫描后自动关闭。共享目录补交只选择能按当前任务标准命名规则确认归属的文件；不认领其他剧集或纯集号文件。重命名失败的文件保留待办，成功更名后才提交下载。显式再次补交会重新提交目录中的允许文件，适用于此前尚未下载的任务。
 
-这里不内置第二套下载器；Aria2 负责下载队列、磁盘空间和重试。夸克 Cookie、账号权限和下载直链可用性会影响实际下载。系统中“通知测试”按钮包含上游的转存/清理测试；建议验收自己的独立测试目录。
+普通下载由 Aria2 管理。V3.13.27 还可由主程序单独恢复因特定 TLS 握手中断而未收到数据的视频。夸克 Cookie、账号权限和下载直链可用性会影响实际下载。系统中“通知测试”按钮包含上游的转存和清理测试，建议使用独立测试目录。
 
 ### 共享 Aria2 下载目录
 
-V3.13.26 本地构建包默认自动挂载同一台 NAS 上 Aria2 容器的 `/downloads`。使用[更新命令](#6-更新备份与回退)并通过检查后，无需再手写以下配置。已有匹配的挂载会继续使用。
+V3.13.27 本地构建包默认自动挂载同一台 NAS 上 Aria2 容器的 `/downloads`。使用[更新命令](#6-更新备份与回退)并通过检查后，无需再手写以下配置。已有匹配的挂载会继续使用。
 
 同一批候选中的同名视频只提交最大版本。若 Aria2 运行在独立容器或另一台机器，仅有 RPC 连接时，插件无法删除已落盘的旧文件。较大的新版使用不同扩展名时，Aria2 可以下载新版，磁盘上的旧版会继续保留。遇到已知的同扩展名旧文件时，插件会等待下载目录可访问后再替换。
 
@@ -240,11 +240,11 @@ services:
       QAS_ARIA2_LOCAL_DIR: /aria2-downloads
 ```
 
-在 V3.13.26 本地构建版上执行以下命令应用挂载。使用 V3.13.22 预构建镜像时，将第二行换为 `docker compose -p qas-maintained up -d --no-deps quark-auto-save`。
+在 V3.13.27 本地构建版上执行以下命令应用挂载。使用 V3.13.22 预构建镜像时，将第二行换为 `docker compose -p qas-maintained up -d --no-deps quark-auto-save`。
 
 ```sh
 cd /root/quark-save-gpt
-python3 qas-update-v3.13.26/install.py
+python3 qas-update-v3.13.27/install.py
 docker compose -p qas-maintained exec -T quark-auto-save sh -ec 'test -d "$QAS_ARIA2_LOCAL_DIR" && test -w "$QAS_ARIA2_LOCAL_DIR" && echo "下载根目录可写"'
 ```
 
@@ -262,7 +262,9 @@ Cookie、密钥及下载直链会脱敏。“运行结束”只表示本轮程�
 
 V3.3 会迁移工厂默认设置：热门任务原 `/追更/片名` 改为 `/cartoon`，空白或旧默认命名改为 `片名 S01E01.原后缀`；全局旧默认 `/Downloads` 改为 `/downloads`。自定义目录和命名规则保留。实际迁移旧目录的任务会清除旧下载待办，已开启下载的任务重新检查新目录。更新只调整配置与后续任务，不移动或删除 NAS 上已有文件。
 
-### V3.13.26 下载与暂存目录
+### V3.13.27 下载与暂存目录
+
+夸克保存目录读取出现临时网络错误时，单页最多重试两次，每次扫描最多额外重试四次。大目录翻页时如果发现总数变化或重复条目，程序会丢弃本轮结果，从首页重读一次。仍无法完整读取时，日志显示出错页码和“转存未完成”，避免用不完整的清单判断是否需要转存。
 
 手动点击单个任务的“运行原链接”时，即使本次没有新转存，程序也会检查当前分享中能确认的最新一集。如果旧版留下的未确认下载编号已失效，程序会核对片名、季集号、网盘文件名和大小、共享目录以及下载器队列。只有确认本地没有同名视频、下载控制文件和冲突任务后才会补交。这项检查不改变下载位置，也不会将其他任务的待办一起提交。
 
@@ -270,9 +272,15 @@ V3.3 会迁移工厂默认设置：热门任务原 `/追更/片名` 改为 `/car
 
 “运行日志”会显示主程序容器对下载根目录的访问权限、待提交和跟踪中的文件数量。这里的权限检查只针对主程序，两个容器的实际目录映射由安装脚本核对。
 
-针对 Aria2 错误码 1，程序仅在收到 `SSL/TLS handshake failure: SSL I/O error`、已接收 0 字节且文件路径匹配时才尝试换链。最后一次改为单连接并使用系统 DNS。证书验证失败及其他错误码 1 不触发这项重试。连续失败的普通视频会在复核日志中显示 GID 尾号。
+#### HTTPS 下载恢复
 
-新提交的视频每个最多使用 4 个连接，单条直链最多尝试 3 次。主程序每两分钟检查已提交的下载。遇到超时、连接中断等可重试的错误时，每个视频最多重新获取 2 次直链。运行日志中的「下载复核」会显示结果。暂停、手动取消或下载记录已被 Aria2 清除时，复核不会重提任务。升级前已提交的下载保留原参数。
+普通视频收到 Aria2 错误码 1、`SSL/TLS handshake failure: SSL I/O error` 且已接收 0 字节时，程序会核对路径和文件记录。满足条件且已挂载可写的共享下载目录时，首次中断即交给后台 HTTPS 下载恢复。证书验证失败、其他错误码 1 和已经接收数据的任务不触发这项恢复。
+
+主程序每两分钟检查一次，一次只恢复一个文件。升级前已明确记录的零字节 TLS 中断也会自动核对一次。即便 Aria2 已清除该编号，程序也只允许依据自己保存的这类中断记录继续核对。请尽量保留 AriaNg 历史，清除记录后无法判断此前未被主程序观察到的手动取消。已有同名视频、下载控制文件、已知取消、暂停或其他冲突任务时不会写入。普通历史待办不会因此批量提交。
+
+在“运行日志”选择“HTTPS 下载恢复”查看进度。主程序保持 HTTPS 证书校验，使用同目录临时文件，核对网盘目录、文件标识、名称、大小和 MD5，确认没有冲突后才通过硬链接保存到原下载位置。目录须支持硬链接。AriaNg 只保留原任务的状态。网络中断后最多再取链一次，恢复未完成时停止自动重试。如果该文件仍是当前分享能确认的最新一集，可点击对应任务的“运行原链接”重新安排核对。
+
+新提交给 Aria2 的视频每个最多使用 4 个连接，单条直链最多尝试 3 次。遇到其他可重试的网络错误时，每个视频最多重新获取 2 次直链。运行日志中的「下载复核」会显示结果。暂停、手动取消或普通下载记录已被 Aria2 清除时，复核不会向 Aria2 重提任务。升级前已提交的下载保留原参数。
 
 下载复核不搜索新资源，也不扫描历史文件。已有升级队列随原任务运行，按实际文件大小决定是否替换。检查同名视频时，`S01E4` 和 `S01E04` 按同一集比较，仍按自定义模板命名。
 
@@ -280,7 +288,7 @@ V3.3 会迁移工厂默认设置：热门任务原 `/追更/片名` 改为 `/car
 
 ### 已安装并行发布包（`/root/quark-save-gpt`）
 
-以下命令适用于正在运行 V3.13.22 至 V3.13.25 的 `qas-maintained` 部署。V3.13.26 使用 `sha-63b78d3` 基座在 NAS 上构建，只重建主程序。需要 Python 3 和 Docker Compose v2。请等待当前转存任务结束，先用 NAS 快照备份 `config/`、`.env`、`compose.yaml` 和已有的 Compose 覆盖文件。
+以下命令适用于正在运行 V3.13.22 至 V3.13.26 的 `qas-maintained` 部署。V3.13.27 使用 `sha-63b78d3` 基座在 NAS 上构建，只重建主程序。需要 Python 3 和 Docker Compose v2。请等待当前转存任务结束，先用 NAS 快照备份 `config/`、`.env`、`compose.yaml` 和已有的 Compose 覆盖文件。
 
 默认检查同一台 NAS 上正在运行的 Aria2 容器。插件的 `dir` 应为 `/downloads`，容器应将完整的下载目录以可写方式挂在此处。未用 Aria2 或下载器部署在另一台机器时，可在以下命令的最后一行 `python3` 前加 `QAS_SKIP_ARIA2_MOUNT=1 `，只更新主程序，保留原挂载。无法访问实际下载目录时，同名视频的安全替换仍可能等待。
 
@@ -288,29 +296,29 @@ V3.3 会迁移工厂默认设置：热门任务原 `/追更/片名` 改为 `/car
 (
 set -e
 cd /root/quark-save-gpt
-pkg=quark-auto-save-nas-local-build-v3.13.26.zip
-base=https://github.com/loren1997/quark-auto-save/releases/download/maintenance-v3.13.26
+pkg=quark-auto-save-nas-local-build-v3.13.27.zip
+base=https://github.com/loren1997/quark-auto-save/releases/download/maintenance-v3.13.27
 curl -fL --retry 2 "$base/$pkg" -o "$pkg"
 curl -fL --retry 2 "$base/$pkg.sha256" -o "$pkg.sha256"
 sha256sum -c "$pkg.sha256"
 unzip -o "$pkg"
-python3 qas-update-v3.13.26/install.py
+python3 qas-update-v3.13.27/install.py
 )
 ```
 
-脚本核对 RPC 地址、Aria2 进程及实际挂载，在临时容器检查下载目录读写权限后再更新。若提示无法唯一确认容器，例如使用 host 网络，请用 `docker ps` 核对名称，再执行 `QAS_ARIA2_CONTAINER=实际容器名 python3 qas-update-v3.13.26/install.py`。若挂载不匹配、只读或有嵌套挂载，请先核对 [Aria2 下载目录](#共享-aria2-下载目录)。
+脚本核对 RPC 地址、Aria2 进程及实际挂载，在临时容器检查下载目录读写权限后再更新。若提示无法唯一确认容器，例如使用 host 网络，请用 `docker ps` 核对名称，再执行 `QAS_ARIA2_CONTAINER=实际容器名 python3 qas-update-v3.13.27/install.py`。若挂载不匹配、只读或有嵌套挂载，请先核对 [Aria2 下载目录](#共享-aria2-下载目录)。
 
-脚本加载现有 `compose.yaml`、`.env` 和已有的 `compose.override.yaml` 或 `compose.override.yml`，不改写这些文件，也不重建 Telegram Web。容器正常重启保留本地镜像和挂载。需要用 Compose 重新创建主程序时，请再次运行 `python3 qas-update-v3.13.26/install.py`，沿用首次更新时的环境变量。单独执行原 Compose 的 `up` 可能恢复旧版和旧挂载。
+脚本加载现有 `compose.yaml`、`.env` 和已有的 `compose.override.yaml` 或 `compose.override.yml`，不改写这些文件，也不重建 Telegram Web。容器正常重启保留本地镜像和挂载。需要用 Compose 重新创建主程序时，请再次运行 `python3 qas-update-v3.13.27/install.py`，沿用首次更新时的环境变量。单独执行原 Compose 的 `up` 可能恢复旧版和旧挂载。
 
-需要回退时，在 `/root/quark-save-gpt` 沿用原安装环境执行 `python3 qas-update-v3.13.25/install.py` 回到 V3.13.25，也可执行此前保留的 `sh qas-original-link-v3.13.23/install.sh` 回到 V3.13.23，或执行 `docker compose -p qas-maintained up -d --no-deps quark-auto-save` 回到原 Compose 指定的 V3.13.22。回退主程序不会撤销已进行的转存或下载。
+需要回退时，在 `/root/quark-save-gpt` 沿用原安装环境执行 `python3 qas-update-v3.13.26/install.py` 回到 V3.13.26，也可执行此前保留的 `sh qas-original-link-v3.13.23/install.sh` 回到 V3.13.23，或执行 `docker compose -p qas-maintained up -d --no-deps quark-auto-save` 回到原 Compose 指定的 V3.13.22。回退主程序不会撤销已进行的转存或下载。
 
 ### 单个视频恢复
 
-V3.13.24 至 V3.13.26 均可使用 V3.13.26 更新包内的工具。请保留 AriaNg 原失败记录，将下面的“尾号”替换为原任务 GID 的末 5 位或完整 16 位。默认只检查，确认要下载时在 `--gid-suffix 尾号` 后加 `--download`。
+V3.13.24 至 V3.13.27 均可使用 V3.13.27 更新包内的工具。请保留 AriaNg 原失败记录，将下面的“尾号”替换为原任务 GID 的末 5 位或完整 16 位。默认只检查，确认要下载时在 `--gid-suffix 尾号` 后加 `--download`。
 
 ```sh
 cd /root/quark-save-gpt
-docker compose -p qas-maintained exec -T quark-auto-save python - --gid-suffix 尾号 < qas-update-v3.13.26/recover_aria2_tls.py
+docker compose -p qas-maintained exec -T quark-auto-save python - --gid-suffix 尾号 < qas-update-v3.13.27/recover_aria2_tls.py
 ```
 
 工具只接受可唯一匹配的零进度 TLS 握手中断记录。若下载编号已失效，请先在任务列表中点击“运行原链接”核对最新一集。同路径已有取消、暂停、进行中或完成的任务，目录内有同名视频或下载控制文件时，工具会停止。主程序必须挂载实际下载目录，且文件系统支持硬链接。

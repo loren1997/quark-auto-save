@@ -108,13 +108,15 @@ class Aria2:
                     entry = {**old, **entry}
             pending[fid] = entry
 
-    def _largest_pending(self, pending, account):
+    def _largest_pending(self, pending, account, *, held=None):
         groups = {}
+        held = set(held or ())
         for fid, entry in pending.items():
+            if fid in held:
+                continue
             stem = _video_stem(os.path.basename(self._entry_path(entry)))
             if stem:
                 groups.setdefault(stem, []).append(fid)
-        held = set()
         for group in groups.values():
             if len(group) < 2:
                 continue
@@ -206,6 +208,40 @@ class Aria2:
                 and str(status.get("errorMessage", "")).strip().casefold()
                 == "ssl/tls handshake failure: ssl i/o error")
 
+    @staticmethod
+    def _tls_retryable(receipt):
+        # 已领取的恢复任务在后台运行期间保持独占，进程中断后由用户手动重排。
+        started = receipt.get("attempted_at")
+        return (receipt.get("failed") is True or
+                (type(started) in (float, int) and started > 0 and time.time() - started > 7600))
+
+    def _same_tls_video(self, receipt, fid, name, size):
+        return (bool(size) and receipt.get("fid") == fid and receipt.get("name") == name
+                and self._entry_size(receipt) == size)
+
+    def _tls_ready(self, task, record, folder, remote_dir):
+        """HTTPS 恢复只支持保存目录直属的普通文件，不能覆盖本地文件或接管分片。"""
+        root = os.environ.get("QAS_ARIA2_LOCAL_DIR")
+        fid, name = record.get("fid"), record["name"]
+        cloud_dir = task["savepath"]
+        previous = task.get("aria2_video_sizes", {}).get(posixpath.join(remote_dir, video_stem(name)))
+        if previous and (not isinstance(previous, dict) or previous.get("confirmed") or previous.get("cancelled")):
+            return False
+        if (folder is None or not root or not self._entry_size(record)
+                or not isinstance(fid, str) or not fid.strip()
+                or not isinstance(record.get("gid"), str) or not re.fullmatch(r"[a-fA-F0-9]{16}", record["gid"])
+                or record.get("stage") or task.get("addition", {}).get("aria2", {}).get("pause")
+                or not remote_dir.startswith("/") or not cloud_dir
+                or re.search(r"[\\:\x00-\x1f]", cloud_dir + remote_dir + name)
+                or any(part in (".", "..") for part in (cloud_dir + "/" + remote_dir).split("/"))):
+            return False
+        try:
+            return (Path(root).resolve(strict=True) == Path(root) and folder.is_dir()
+                    and os.access(folder, os.R_OK | os.W_OK | os.X_OK)
+                    and not self._local_versions(folder, name))
+        except (OSError, ValueError):
+            return False
+
     def _retry_download(self, record, pending, temporary=None):
         attempt = record.get("attempt", 0) + 1
         if attempt > self._max_refreshes:
@@ -288,7 +324,8 @@ class Aria2:
             print(f"Aria2下载: 下载失败（错误码 {code}{reason}）{name}")
             if temporary is not None and not files and (temporary.exists() or Path(str(temporary) + ".aria2").exists()):
                 print(f"Aria2下载: 失败记录缺少文件路径，保留暂存文件 {name}")
-            elif code in self._retryable_errors or tls_io:
+            # 普通下载的 TLS 失败由 _finish_downloads 决定走 HTTPS 还是重新取链。
+            elif code in self._retryable_errors or (tls_io and temporary is not None):
                 self._retry_download(record, pending, temporary)
                 if tls_io and record["fid"] in pending:
                     pending[record["fid"]]["tls_retry"] = True
@@ -301,7 +338,7 @@ class Aria2:
             print(f"Aria2下载: 下载中，已接收 {done} 字节，当前 {speed} B/s {name}")
         return status
 
-    def _finish_downloads(self, task, remote_dir, pending, statuses):
+    def _finish_downloads(self, task, folder, remote_dir, pending, statuses):
         tracking = task.get("aria2_tracking", {})
         for fid, record in list(tracking.items()):
             try:
@@ -317,11 +354,22 @@ class Aria2:
                 status = self._poll_download(record, remote_dir, pending, statuses)
                 state = status.get("status")
                 key = posixpath.join(remote_dir, _video_stem(name))
-                if (self._tls_interrupted(status) and self._entry_size(record)
-                        and record.get("attempt", 0) >= self._max_refreshes):
-                    task.setdefault("aria2_tls_failures", {})[key] = {
-                        k: record[k] for k in ("gid", "name", "size", "fid")}
-                    print(f"Aria2下载: TLS 换链已达上限，可按 GID 尾号 {record['gid'][-5:]} 单独核验恢复 {name}")
+                if self._tls_interrupted(status):
+                    direct = (record["path"] == posixpath.join(task["savepath"], name)
+                              and status["files"][0]["path"] == posixpath.join(remote_dir, name)
+                              and key not in task.get("aria2_pending_upgrades", {})
+                              and self._tls_ready(task, record, folder, remote_dir))
+                    if not direct:
+                        self._retry_download(record, pending)
+                        if fid in pending:
+                            pending[fid]["tls_retry"] = True
+                    if direct or (self._entry_size(record) and record.get("attempt", 0) >= self._max_refreshes):
+                        task.setdefault("aria2_tls_failures", {}).setdefault(key, {
+                            k: record[k] for k in ("gid", "name", "size", "fid")})
+                        if direct:
+                            print(f"Aria2下载: 已安排后台 HTTPS 下载恢复 {name}")
+                        else:
+                            print(f"Aria2下载: TLS 换链已达上限，可按 GID 尾号 {record['gid'][-5:]} 单独核验恢复 {name}")
                 if state == "complete":
                     size = file_size_bytes(status.get("totalLength"))
                     if not size or (record["size"] and size != record["size"]):
@@ -452,12 +500,21 @@ class Aria2:
         if not stem or not size or not fid or not video_name_matches_task(task["taskname"], name):
             return
         key = posixpath.join(remote_dir, stem)
+        if (key in task.get("aria2_pending_upgrades", {})
+                or any(_video_stem(r["name"]) == stem for r in task.get("aria2_tracking", {}).values())):
+            return
+        if key in task.get("aria2_tls_failures", {}):
+            receipt = task["aria2_tls_failures"][key]
+            if (isinstance(receipt, dict) and self._same_tls_video(receipt, fid, name, size)
+                    and self._tls_retryable(receipt) and self._tls_ready(task, receipt, folder, remote_dir)):
+                receipt.pop("attempted_at", None)
+                receipt.pop("failed", None)
+                print(f"Aria2下载: 已重新安排 HTTPS 下载恢复 {name}")
+            return
         old = task.get("aria2_video_sizes", {}).get(key)
         if (not isinstance(old, dict) or old.get("confirmed") or old.get("cancelled")
                 or old.get("name") != name or self._entry_size(old) != size
-                or not re.fullmatch(r"[a-fA-F0-9]{16}", str(old.get("gid", "")))
-                or key in task.get("aria2_pending_upgrades", {}) or key in task.get("aria2_tls_failures", {})
-                or any(_video_stem(r["name"]) == stem for r in task.get("aria2_tracking", {}).values())):
+                or not re.fullmatch(r"[a-fA-F0-9]{16}", str(old.get("gid", "")))):
             return
         path = posixpath.join(task["savepath"], name)
         for other, entry in pending.items():
@@ -591,17 +648,32 @@ class Aria2:
                     manual_fid = self._manual_missing(task, latest, folder, remote_dir, pending, statuses)
                 except (KeyError, OSError, TypeError, ValueError) as exc:
                     print(f"Aria2下载: 最新一集下载核对未完成，跳过补交（{type(exc).__name__}）")
-            self._finish_downloads(task, remote_dir, pending, statuses)
+            self._finish_downloads(task, folder, remote_dir, pending, statuses)
             self._finish_upgrades(task, folder, remote_dir, pending, shared, statuses)
         for fid in rename_failed:
             pending.pop(fid, None)
+        # 已交给 HTTPS 的文件不能被旧重试队列或同轮转存再次提交。
+        tls_held = set()
+        failures = task.get("aria2_tls_failures", {})
+        if failures:
+            for fid, entry in list(pending.items()):
+                name = posixpath.basename(self._entry_path(entry))
+                stem = _video_stem(name)
+                receipt = failures.get(posixpath.join(remote_dir, stem)) if stem else None
+                if not isinstance(receipt, dict):
+                    continue
+                if self._same_tls_video(receipt, fid, name, self._entry_size(entry)):
+                    pending.pop(fid)
+                elif not self._tls_retryable(receipt):
+                    tls_held.add(fid)
+                    print(f"Aria2下载: 同集正在等待或执行 HTTPS 恢复，保留待提交文件 {name}")
         if not pending:
             task.pop("aria2_pending", None)
             return task
         if not self.is_active:
             print(f"Aria2下载: RPC 未连接，保留 {len(pending)} 个文件下次重试；请检查地址、密钥和网络")
             return task
-        held = self._largest_pending(pending, account)
+        held = self._largest_pending(pending, account, held=tls_held)
         running = {_video_stem(record["name"]): record for record in task.get("aria2_tracking", {}).values()
                    if isinstance(record, dict) and isinstance(record.get("name"), str)}
         for fid, entry in sorted(list(pending.items()), key=lambda item: self._entry_path(item[1])):

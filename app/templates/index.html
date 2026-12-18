@@ -95,12 +95,12 @@
               <div class="col"><h2 id="runs-heading"><i class="bi bi-terminal"></i> 运行日志</h2></div>
               <div class="col-auto"><button type="button" class="btn btn-outline-primary" :disabled="runsLoading" @click="refreshRuns()">刷新日志</button></div>
             </div>
-            <p class="text-muted">任务在后台执行，关闭页面不会中断。这里记录手动、订阅和定时运行；显示的下载阶段表示提交给下载器，实际进度请在 Aria2 查看。</p>
+            <p class="text-muted">任务在后台执行，关闭页面不会中断。普通下载进度请在 Aria2 查看。遇到零字节 TLS 握手中断时，请在下方选择「HTTPS 下载恢复」查看进度和结果。</p>
             <p v-if="downloadSummary" class="small" id="download-summary">
               主程序共享下载目录{{ downloadSummary.local }} · 全部任务待提交 {{ downloadSummary.pending }} 个 ·
               跟踪中 {{ downloadSummary.tracking }} 个
               <span v-if="downloadSummary.tls_failures" class="text-danger">
-                · TLS 握手中断记录 {{ downloadSummary.tls_failures }} 条，恢复所需的 GID 尾号见下载复核日志
+                · TLS 握手中断记录 {{ downloadSummary.tls_failures }} 条，请保留 AriaNg 记录。自动恢复需要挂载可写的共享下载目录
               </span>
             </p>
             <div class="form-inline mb-3">
@@ -150,7 +150,8 @@
                 <div class="small text-muted mt-2">开始：{{ (runDetail.started_at || runDetail.created_at) | ts2date }}<span v-if="runDetail.finished_at"> · 结束：{{ runDetail.finished_at | ts2date }}</span></div>
                 <div v-if="runDetail.error" class="alert alert-warning mt-3 mb-0">{{ runDetail.error }}</div>
                 <div v-if="runDetail.warning" class="alert alert-warning mt-3 mb-0">本轮日志包含失败或未完成项，请查看下方具体原因。</div>
-                <p v-if="runDetail.status === 'succeeded'" class="small text-muted mb-0 mt-2">本轮已结束；是否补齐、转存或成功提交下载，请查看下方结果。</p>
+                <p v-if="runDetail.trigger === 'https_recovery'" class="small text-muted mb-0 mt-2">恢复由主程序直接下载，AriaNg 不显示这次进度。下方日志显示校验结果和保存位置。</p>
+                <p v-else-if="runDetail.status === 'succeeded'" class="small text-muted mb-0 mt-2">本轮已结束，请查看下方的补集、转存和下载提交结果。</p>
               </div>
             </div>
             <div v-if="runDetail" class="d-flex justify-content-between mb-2">
@@ -1225,11 +1226,12 @@
           return {queued: '排队中', running: '运行中', waiting: '等待自动查找', succeeded: '运行结束', failed: '运行失败', interrupted: '已中断'}[status] || status;
         },
         runTriggerLabel(trigger) {
-          return {manual: '手动运行', manual_original: '运行原链接', scheduled: '定时运行', discovery: '热门订阅', downloads: '下载复核'}[trigger] || '运行';
+          return {manual: '手动运行', manual_original: '运行原链接', scheduled: '定时运行', discovery: '热门订阅', downloads: '下载复核', https_recovery: 'HTTPS 下载恢复'}[trigger] || '运行';
         },
         runStageLabel(run) {
           if (run.status === 'queued') return '排队中，等待前一项完成';
           if (!this.isRunActive(run)) return this.runStatusLabel(run.status);
+          if (run.trigger === 'https_recovery' && run.stage === 'download') return '核对并恢复下载';
           return {start: '准备任务', signin: '检查账号与签到', task: '处理任务', search: '搜索资源', verify: '验证分享与视频', gap: '检查缺失集数', transfer: '转存媒体文件', rename: '按规则更名', download: '提交下载任务', finish: '保存运行结果'}[run.stage] || '等待任务输出';
         },
         async startBackgroundRun(payload) {

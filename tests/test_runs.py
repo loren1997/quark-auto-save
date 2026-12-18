@@ -60,14 +60,106 @@ class RunFixture(unittest.TestCase):
 
 class BackgroundRunTests(RunFixture):
     def test_only_internal_download_checks_set_the_followup_flag(self):
-        self.script.write_text("import os\nprint('check='+os.environ.get('QAS_CHECK_DOWNLOADS','0'))\n", encoding="utf-8")
+        self.script.write_text("import os\nprint('check='+os.environ.get('QAS_CHECK_DOWNLOADS','0'))\n"
+                               "print('recover='+os.environ.get('QAS_RECOVER_TLS','0'))\n", encoding="utf-8")
         manager = self.manager()
-        with patch.dict(os.environ, {"QAS_CHECK_DOWNLOADS": "1"}):
-            for trigger, value in (("downloads", "1"), ("manual", "0"), ("scheduled", "0")):
+        with patch.dict(os.environ, {"QAS_CHECK_DOWNLOADS": "1", "QAS_RECOVER_TLS": "1"}):
+            for trigger in ("downloads", "manual", "scheduled", "https_recovery"):
                 started, record = manager.start({}, trigger=trigger)
                 self.assertTrue(started)
                 result = self.finish(manager, record["id"])
-                self.assertIn("check=" + value, str(result["logs"]))
+                self.assertIn("check=" + ("1" if trigger == "downloads" else "0"), str(result["logs"]))
+                self.assertIn("recover=" + ("1" if trigger == "https_recovery" else "0"), str(result["logs"]))
+
+    def test_https_recovery_uses_clean_environment_private_timeout_and_redacted_history(self):
+        flags = ("TASKLIST", "QUARK_TEST", "COOKIE", "PUSH_CONFIG", "QUARK_COOKIE",
+                 "QAS_RUN_PAYLOAD", "QAS_MANUAL_RUN", "QAS_CHECK_DOWNLOADS")
+        self.script.write_text(
+            "import json, os\n"
+            f"assert not set({flags!r}).intersection(os.environ)\n"
+            "assert os.environ['QAS_RECOVER_TLS'] == os.environ['QAS_RUN_PROGRESS'] == '1'\n"
+            "assert os.environ['QAS_ARIA2_LOCAL_DIR'] == '/user-mount'\n"
+            "print('QAS_PROGRESS: '+json.dumps({'stage':'download','task':'读取配置','source':'HTTPS',"
+            "'query':'private-cookie'}))\n"
+            "print('private-password private-rpc https://dl-test.drive.quark.cn/movie?token=hidden-text')\n",
+            encoding="utf-8")
+        manager = self.manager()
+        for payload in ({"tasklist": []}, {"quark_test": True}, {"discovery_id": "anime:1"}):
+            with self.assertRaises(ValueError):
+                manager.start(payload, trigger="https_recovery")
+        with patch.dict(os.environ, dict.fromkeys(flags, "stale"), QAS_ARIA2_LOCAL_DIR="/user-mount"), \
+                patch("run_manager.threading.Timer", wraps=threading.Timer) as timer:
+            started, run = manager.start({}, trigger="https_recovery")
+            self.assertTrue(started)
+            result = self.finish(manager, run["id"])
+            self.assertEqual(timer.call_args.args[0], 7500)
+        self.assertEqual(result["status"], "succeeded")
+        self.assertEqual((result["trigger"], result["task"]), ("https_recovery", "HTTPS 下载恢复"))
+        self.assertEqual((result["stage"], result["source"], result["query"]), ("download", "HTTPS", "[已隐藏]"))
+        self.assertIn("[下载链接已隐藏]", result["logs"][0]["text"])
+        persisted = (manager.directory / (run["id"] + ".json")).read_text(encoding="utf-8")
+        for value in ("private-password", "private-rpc", "private-cookie", "hidden-text"):
+            self.assertNotIn(value, persisted)
+
+    def test_https_recovery_and_normal_runs_overlap_but_each_has_one_owner(self):
+        self.script.write_text(
+            "import os,sys,time\nfrom pathlib import Path\n"
+            "name = 'recovery' if os.getenv('QAS_RECOVER_TLS') else 'normal'\n"
+            "until = time.monotonic() + 4\n"
+            "while not Path(sys.argv[1]).with_name(name).exists() and time.monotonic() < until: time.sleep(.01)\n",
+            encoding="utf-8")
+        first, other = self.manager(), self.manager()
+        started, manual = first.start({})
+        self.assertTrue(started)
+        started, recovery = other.start({}, trigger="https_recovery")
+        self.assertTrue(started)
+        self.assertIsNone(first._take_gate(".recovery.lock"))
+        self.assertIsNone(other._take_gate())
+        for owner, trigger, active in ((first, "https_recovery", recovery), (other, "downloads", manual)):
+            started, existing = owner.start({}, trigger=trigger)
+            self.assertFalse(started)
+            self.assertEqual(existing["id"], active["id"])
+        (self.root / "normal").touch()
+        self.assertEqual(self.finish(first, manual["id"])["status"], "succeeded")
+        started, scheduled = other.start({}, trigger="scheduled")
+        self.assertTrue(started)
+        self.assertEqual(self.finish(other, scheduled["id"])["status"], "succeeded")
+        with self.subscription_worker(), patch("run_manager.MAX_QUEUED", 1):
+            _, queued = first.start({"discovery_id": "anime:one"}, trigger="discovery")
+            self.assertEqual(self.finish(first, queued["id"])["status"], "succeeded")
+        self.assertIsNone(other.get(recovery["id"])["finished_at"])
+        (self.root / "recovery").touch()
+        self.assertEqual(self.finish(other, recovery["id"])["status"], "succeeded")
+
+    def test_restart_checks_normal_and_recovery_locks_independently(self):
+        manager = self.manager()
+        for n, (held, live, stale) in enumerate(((".active.lock", "scheduled", "https_recovery"),
+                                                 (".recovery.lock", "https_recovery", "manual"))):
+            with self.subTest(held=held):
+                gate = manager._take_gate(held)
+                self.assertIsNotNone(gate)
+                try:
+                    for i, trigger in enumerate((live, stale)):
+                        manager._persist({"id": f"{n * 2 + i:032x}", "trigger": trigger, "status": "running",
+                                          "created_at": now(), "cursor": 0, "logs": []})
+                    restarted = self.manager()
+                    self.assertEqual(restarted.get(f"{n * 2:032x}")["status"], "running")
+                    self.assertEqual(restarted.get(f"{n * 2 + 1:032x}")["status"], "interrupted")
+                finally:
+                    manager._release_gate(gate)
+
+    def test_https_recovery_timeout_releases_its_gate(self):
+        self.script.write_text("import time\ntime.sleep(2)\n", encoding="utf-8")
+        manager = self.manager()
+        with patch("run_manager.RECOVERY_TIMEOUT", 0.1):
+            _, run = manager.start({}, trigger="https_recovery")
+            result = self.finish(manager, run["id"])
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("超过 0.1 秒", result["error"])
+        self.script.write_text("print('done')", encoding="utf-8")
+        started, run = manager.start({}, trigger="https_recovery")
+        self.assertTrue(started)
+        self.assertEqual(self.finish(manager, run["id"])["status"], "succeeded")
 
     def test_manual_refresh_marker_does_not_leak_into_scheduled_or_subscription_runs(self):
         self.script.write_text("import os\nprint('manual-refresh='+os.environ.get('QAS_MANUAL_RUN','0'))\n", encoding="utf-8")
@@ -425,6 +517,14 @@ class BackgroundRunApiTests(RunFixture):
             session["token"] = web.get_login_token()
         self.web_manager = web.get_run_manager()
         self.managers.append(self.web_manager)
+
+    def test_https_recovery_cannot_be_requested_by_web_clients(self):
+        for route in ("/api/runs", "/run_script_now"):
+            for payload in ({"trigger": "https_recovery"}, {"source_mode": "https_recovery"},
+                            {"QAS_RECOVER_TLS": "1"}, {"https_recovery": True}):
+                with self.subTest(route=route, payload=payload):
+                    self.assertEqual(self.client.post(route, json=payload).status_code, 400)
+        self.assertEqual(self.web_manager.list(), [])
 
     def test_routes_require_login_and_reject_unknown_parameters_and_paths(self):
         for payload in ([], {"command": "bad"}, {"config_path": "other"}, {"tasklist": "bad"},
