@@ -17,6 +17,10 @@ def _video_stem(name):
 
 class Aria2:
 
+    # 只为超时、低速、连接中断、DNS 和 HTTP 直链错误重新取链。
+    _retryable_errors = {"2", "5", "6", "19", "22", "24", "29"}
+    _max_refreshes = 2
+
     default_config = {
         "host_port": "172.17.0.1:6800",  # Aria2 RPC地址，填入格式支持：host:port 或 http(s)://host:port
         "secret": "",  # Aria2 RPC 密钥
@@ -153,7 +157,7 @@ class Aria2:
         return folder
 
     @staticmethod
-    def _local_versions(folder, name):
+    def _local_versions(folder, name, retry=False):
         stem = _video_stem(name)
         if not stem or any(c in name for c in "/\\:\x00"):
             raise ValueError("视频文件名无效")
@@ -162,10 +166,15 @@ class Aria2:
         versions = {}
         for path in folder.iterdir():
             if path.name.endswith(".aria2") and _video_stem(path.name[:-6]) == stem:
+                if retry and path.name == name + ".aria2" and not path.is_symlink() and path.is_file():
+                    continue
                 raise ValueError("已有同名视频正在下载")
             if _video_stem(path.name) == stem:
                 if path.is_symlink() or not path.is_file():
                     raise ValueError("同名目标文件不可安全替换")
+                if retry and path.name == name and (folder / (name + ".aria2")).is_file():
+                    # 预分配的残片可能与成品等大，交由 Aria2 读取自己的控制文件。
+                    continue
                 versions[path] = path.stat().st_size
         return versions
 
@@ -184,34 +193,152 @@ class Aria2:
         return error.get("code") == 1 and re.search(r"\bgid\b.*not found", str(error.get("message", "")), re.I)
 
     @staticmethod
-    def _retry_upgrade(record, temporary, pending):
-        for path in (temporary, Path(str(temporary) + ".aria2")):
-            if path.is_symlink():
-                raise ValueError("暂存路径含符号链接")
-            if path.is_file():
-                path.unlink()
-        attempt = min(int(record.get("attempt", 0)) + 1, 7)
-        pending[record["fid"]] = {"path": record["path"], "size": record["size"], "attempt": attempt,
-                                  "retry_after": time.time() + min(3600, 30 * 2 ** (attempt - 1))}
-        print(f"Aria2下载: 较大版本校验或下载失败，保留原视频并延后重试 {record['name']}")
+    def _error_code(value):
+        return str(value) if re.fullmatch(r"-?[0-9]{1,6}", str(value)) else "未知"
 
-    def _finish_upgrades(self, task, folder, remote_dir, pending, shared):
+    def _retry_download(self, record, pending, temporary=None):
+        attempt = record.get("attempt", 0) + 1
+        if attempt > self._max_refreshes:
+            print(f"Aria2下载: 已达换链重试上限，保留已有文件 {record['name']}")
+            return
+        if temporary is not None:
+            for path in (temporary, Path(str(temporary) + ".aria2")):
+                if path.is_symlink():
+                    raise ValueError("暂存路径含符号链接")
+                if path.is_file():
+                    path.unlink()
+        pending[record["fid"]] = {
+            "path": record["path"], "size": record["size"], "attempt": attempt,
+            "retry_after": record.get("submitted_at", time.time()) + 30 * attempt,
+            "retry_dir": record.get("dir"), "retry_stage": temporary is not None,
+        }
+        print(f"Aria2下载: 待重新获取直链（第 {attempt}/{self._max_refreshes} 次）{record['name']}")
+
+    def _download_statuses(self, task, remote_dir, pending):
+        records = list(task.get("aria2_tracking", {}).values())
+        records.extend(task.get("aria2_pending_upgrades", {}).values())
+        for entry in pending.values():
+            stem = _video_stem(os.path.basename(self._entry_path(entry)))
+            if stem:
+                previous = task.get("aria2_video_sizes", {}).get(posixpath.join(remote_dir, stem))
+                if isinstance(previous, dict) and not previous.get("confirmed"):
+                    records.append(previous)
+        gids = list(dict.fromkeys(r["gid"] for r in records
+                                  if isinstance(r, dict) and isinstance(r.get("gid"), str) and r["gid"]))
+        fields = ["status", "files", "totalLength", "errorCode", "completedLength", "downloadSpeed"]
+        return self.statuses_by_gid(gids, fields)
+
+    def statuses_by_gid(self, gids, fields):
+        statuses = {}
+        for offset in range(0, len(gids), 32):
+            batch = gids[offset:offset + 32]
+            if len(batch) == 1:
+                statuses[batch[0]] = self._make_rpc_request("aria2.tellStatus", [batch[0], fields])
+                continue
+            # system.multicall 的认证参数属于各子调用。
+            auth = [f"token:{self.secret}"] if self.secret else []
+            calls = [{"methodName": "aria2.tellStatus", "params": [*auth, gid, fields]} for gid in batch]
+            response = self._make_rpc_request("system.multicall", [calls])
+            results = response.get("result")
+            if not isinstance(results, list) or len(results) != len(batch):
+                print("Aria2下载: 批量复核暂不可用，下次重试")
+                continue
+            for gid, result in zip(batch, results):
+                if isinstance(result, list) and len(result) == 1 and isinstance(result[0], dict):
+                    statuses[gid] = {"result": result[0]}
+                elif isinstance(result, dict):
+                    statuses[gid] = {"error": result}
+        return statuses
+
+    def _poll_download(self, record, remote_dir, pending, statuses, temporary=None):
+        """只复核本程序提交的 GID。只有明确的临时失败才允许换链。"""
+        response = statuses.get(record["gid"], {})
+        status = response.get("result")
+        if not isinstance(status, dict):
+            status = {}
+        state = status.get("status")
+        name = record["name"]
+        if self._missing_gid(response):
+            print(f"Aria2下载: 下载记录已失效，保留已有文件，停止跟踪 {name}")
+            return {"status": "missing"}
+        if not state:
+            print(f"Aria2下载: 下载状态暂不可查询，下次复核 {name}")
+            return {}
+        files = status.get("files") or []
+        expected = posixpath.join(remote_dir, record.get("stage") or name)
+        if files and (not isinstance(files, list) or len(files) != 1 or not isinstance(files[0], dict)
+                      or posixpath.normpath(files[0].get("path", "")) != expected):
+            raise ValueError("下载记录路径与提交时不符")
+        if state == "removed":
+            print(f"Aria2下载: 已取消，停止跟踪 {name}")
+        elif state == "error":
+            code = self._error_code(status.get("errorCode"))
+            print(f"Aria2下载: 下载失败（错误码 {code}）{name}")
+            if temporary is not None and not files and (temporary.exists() or Path(str(temporary) + ".aria2").exists()):
+                print(f"Aria2下载: 失败记录缺少文件路径，保留暂存文件 {name}")
+            elif code in self._retryable_errors:
+                self._retry_download(record, pending, temporary)
+        elif state in ("paused", "waiting"):
+            label = "已暂停" if state == "paused" else "排队中"
+            print(f"Aria2下载: {label} {name}")
+        elif state == "active":
+            speed = file_size_bytes(status.get("downloadSpeed")) or 0
+            done = file_size_bytes(status.get("completedLength")) or 0
+            print(f"Aria2下载: 下载中，已接收 {done} 字节，当前 {speed} B/s {name}")
+        return status
+
+    def _finish_downloads(self, task, remote_dir, pending, statuses):
+        tracking = task.get("aria2_tracking", {})
+        for fid, record in list(tracking.items()):
+            try:
+                name = record["name"]
+                if record["dir"] != remote_dir:
+                    print(f"Aria2下载: 下载目录已调整，停止跟踪旧目录 {name}")
+                    tracking.pop(fid)
+                    continue
+                if (record["fid"] != fid or name != os.path.basename(record["path"])
+                        or not _video_stem(name) or any(c in name for c in "/\\:\x00")):
+                    raise ValueError("下载记录与当前视频不符")
+                pending.pop(fid, None)
+                status = self._poll_download(record, remote_dir, pending, statuses)
+                state = status.get("status")
+                if state == "complete":
+                    size = file_size_bytes(status.get("totalLength"))
+                    if not size or (record["size"] and size != record["size"]):
+                        print(f"Aria2下载: 完成记录大小与网盘不符，请检查 {name}")
+                    else:
+                        key = posixpath.join(remote_dir, _video_stem(name))
+                        task.setdefault("aria2_video_sizes", {})[key] = {
+                            "size": size, "name": name, "gid": record["gid"], "confirmed": True}
+                        print(f"Aria2下载: 已确认下载完成 {name}")
+                if state in ("complete", "removed", "error", "missing"):
+                    tracking.pop(fid)
+            except (ValueError, KeyError, TypeError):
+                print("Aria2下载: 下载记录无法确认，保留现有文件")
+        if not tracking:
+            task.pop("aria2_tracking", None)
+
+    def _finish_upgrades(self, task, folder, remote_dir, pending, shared, statuses):
         upgrades = task.get("aria2_pending_upgrades", {})
         for key, record in list(upgrades.items()):
             try:
-                if folder is None:
-                    print("Aria2下载: 较大版本待确认，请挂载共享下载目录后继续")
-                    continue
                 name, stage, size = record["name"], record["stage"], self._entry_size(record)
                 if (not size or name != os.path.basename(record["path"]) or not _video_stem(name)
                         or any(c in name for c in "/\\:\x00") or not re.fullmatch(r"\.qas-[a-f0-9]{32}\.part", stage)
                         or key != posixpath.join(remote_dir, _video_stem(name) or "")):
                     raise ValueError("暂存任务与当前下载目录不符")
-                response = self._make_rpc_request("aria2.tellStatus", [record["gid"], ["status", "files", "totalLength"]])
-                status = response.get("result") or {}
+                pending.pop(record["fid"], None)
+                if folder is None:
+                    response = statuses.get(record["gid"], {})
+                    if (response.get("result") or {}).get("status") == "removed" or self._missing_gid(response):
+                        upgrades.pop(key)
+                        print(f"Aria2下载: 暂存任务已取消或记录已失效，停止跟踪 {name}")
+                    else:
+                        print("Aria2下载: 较大版本待确认，请挂载共享下载目录后继续")
+                    continue
                 temporary, target = folder / stage, folder / name
-                if status.get("status") in ("error", "removed") or self._missing_gid(response):
-                    self._retry_upgrade(record, temporary, pending)
+                status = self._poll_download(record, remote_dir, pending, statuses, temporary)
+                if status.get("status") in ("error", "removed", "missing"):
                     upgrades.pop(key)
                     continue
                 if status.get("status") != "complete":
@@ -227,7 +354,7 @@ class Aria2:
                         or (temporary.exists() and (not temporary.is_file() or temporary.stat().st_size != size))
                         or (not temporary.exists() and versions.get(target) != size)):
                     if record.get("size_mismatch"):
-                        self._retry_upgrade(record, temporary, pending)
+                        self._retry_download(record, pending, temporary)
                         upgrades.pop(key)
                     else:
                         record["size_mismatch"] = True
@@ -250,7 +377,8 @@ class Aria2:
                 for path, previous_size in smaller.items():
                     if path != target and not path.is_symlink() and path.stat().st_size == previous_size:
                         path.unlink()
-                task.setdefault("aria2_video_sizes", {})[key] = {"size": size, "name": name, "gid": record["gid"]}
+                task.setdefault("aria2_video_sizes", {})[key] = {
+                    "size": size, "name": name, "gid": record["gid"], "confirmed": True}
                 upgrades.pop(key)
                 print(f"Aria2下载: 已校验并换入较大的视频 {name}")
             except (OSError, ValueError, TypeError, KeyError) as exc:
@@ -341,10 +469,21 @@ class Aria2:
                 print(f"Aria2下载: 目录扫描失败 {path}（{type(exc).__name__}），下次重试此目录")
         if not pending_dirs:
             task.pop("aria2_pending_dirs", None)
-        for fid in rename_failed:
-            pending.pop(fid, None)
         save_path = (task_config.get("save_path") or task["savepath"]).strip("/")
-        remote_dir = posixpath.normpath(posixpath.join(self.dir, save_path))
+        # Windows 版 aria2c 的 RPC 文件路径使用正斜线。
+        root = self.dir.replace("\\", "/") if re.match(r"^[A-Za-z]:[\\/]", self.dir) else self.dir
+        remote_dir = posixpath.normpath(posixpath.join(root, save_path))
+        # 旧版按原始集号建索引。E4 的回执也要保护 E04 的后续提交。
+        for field in ("aria2_video_sizes", "aria2_pending_upgrades"):
+            records = task.get(field, {})
+            for key, record in list(records.items()):
+                if not isinstance(record, dict) or not record.get("name"):
+                    continue
+                old_stem = os.path.splitext(record["name"])[0].casefold()
+                if key == posixpath.join(remote_dir, old_stem):
+                    normalized = posixpath.join(remote_dir, video_stem(record["name"]))
+                    if normalized not in records:
+                        records[normalized] = records.pop(key)
         shared = shared_path or save_path == "cartoon"
         try:
             folder = self._local_directory(save_path)
@@ -352,7 +491,11 @@ class Aria2:
             print(f"Aria2下载: 共享下载目录不可用（{exc}），保留本次队列")
             return task
         if self.is_active:
-            self._finish_upgrades(task, folder, remote_dir, pending, shared)
+            statuses = self._download_statuses(task, remote_dir, pending)
+            self._finish_downloads(task, remote_dir, pending, statuses)
+            self._finish_upgrades(task, folder, remote_dir, pending, shared, statuses)
+        for fid in rename_failed:
+            pending.pop(fid, None)
         if not pending:
             task.pop("aria2_pending", None)
             return task
@@ -360,6 +503,8 @@ class Aria2:
             print(f"Aria2下载: RPC 未连接，保留 {len(pending)} 个文件下次重试；请检查地址、密钥和网络")
             return task
         held = self._largest_pending(pending, account)
+        running = {_video_stem(record["name"]): record for record in task.get("aria2_tracking", {}).values()
+                   if isinstance(record, dict) and isinstance(record.get("name"), str)}
         for fid, entry in sorted(list(pending.items()), key=lambda item: self._entry_path(item[1])):
             if fid in held or (isinstance(entry, dict) and entry.get("retry_after", 0) > time.time()):
                 continue
@@ -368,41 +513,59 @@ class Aria2:
             stem = _video_stem(name)
             size = self._entry_size(entry)
             key = posixpath.join(remote_dir, stem) if stem else None
+            attempt = entry.get("attempt", 0) if isinstance(entry, dict) else 0
             stage = None
             recovered_gid = None
             report_progress("download", task=task.get("taskname", ""), source="Aria2", query=os.path.basename(file_path))
             try:
                 if key:
+                    if attempt and entry.get("retry_dir") not in (None, remote_dir):
+                        print(f"Aria2下载: 下载目录已调整，停止旧队列的换链重试 {name}")
+                        pending.pop(fid)
+                        continue
                     prior_stage = entry.get("stage") if isinstance(entry, dict) else None
-                    if prior_stage and folder is None:
+                    if (prior_stage or (attempt and entry.get("retry_stage"))) and folder is None:
                         print(f"Aria2下载: 上次暂存提交待确认，请挂载共享下载目录 {name}")
                         continue
-                    upgrade = task.get("aria2_pending_upgrades", {}).get(key)
+                    upgrade = task.get("aria2_pending_upgrades", {}).get(key) or running.get(stem)
                     if upgrade:
-                        if size is not None and size <= upgrade["size"]:
+                        if fid == upgrade["fid"] or (size and size <= (self._entry_size(upgrade) or 0)):
                             pending.pop(fid)
                         continue
                     previous = task.get("aria2_video_sizes", {}).get(key)
-                    receipt = previous
-                    versions = self._local_versions(folder, name) if folder is not None else {}
-                    if size and (max(versions.values(), default=0) >= size
-                                 or (folder is None and previous and previous["size"] >= size)):
-                        print(f"Aria2下载: 同名视频大小相同或更大，跳过 {name}")
-                        pending.pop(fid)
+                    if previous is not None and not isinstance(previous, dict):
+                        print(f"Aria2下载: 旧版下载记录格式不明，等待核对 {name}")
                         continue
+                    receipt = previous
                     if previous:
-                        response = self._make_rpc_request("aria2.tellStatus", [previous["gid"], ["status"]])
-                        status = (response.get("result") or {}).get("status")
-                        if status in ("error", "removed") or (folder is not None and (status == "complete" or self._missing_gid(response))):
-                            previous = None
-                        elif status in ("waiting", "active", "paused"):
+                        response = statuses.get(previous.get("gid"), {})
+                        status = "complete" if previous.get("confirmed") else (response.get("result") or {}).get("status")
+                        same_name = previous.get("name", name).casefold() == name.casefold()
+                        previous_size = self._entry_size(previous)
+                        same_version = same_name and (not size or not previous_size or size == previous_size)
+                        if status == "removed" and same_version:
+                            print(f"Aria2下载: 已取消旧版同名下载，移出待提交队列 {name}")
+                            pending.pop(fid)
+                            continue
+                        if self._missing_gid(response) and same_version:
+                            print(f"Aria2下载: 旧版同名下载记录已失效，保留原文件 {name}")
+                            pending.pop(fid)
+                            continue
+                        if status in ("waiting", "active", "paused"):
                             print(f"Aria2下载: 等待上次已提交的同名下载结束后再比较 {name}")
                             continue
-                    if versions or previous:
-                        if size is None:
-                            print(f"Aria2下载: 新视频大小未知，保留已有版本 {name}")
+                        if not status and not self._missing_gid(response):
+                            print(f"Aria2下载: 上次提交状态待确认 {name}")
                             continue
-                        if size <= max(max(versions.values(), default=0), previous["size"] if previous else 0):
+                        if status in ("error", "removed") or folder is not None:
+                            previous = None
+                    resume = bool(attempt and not entry.get("retry_stage") and entry.get("retry_dir") == remote_dir)
+                    versions = self._local_versions(folder, name, retry=resume) if folder is not None else {}
+                    if versions or previous:
+                        if size is None or (previous and self._entry_size(previous) is None):
+                            print(f"Aria2下载: 同名视频大小未知，保留已有版本 {name}")
+                            continue
+                        if size <= max(max(versions.values(), default=0), self._entry_size(previous) or 0):
                             print(f"Aria2下载: 同名视频大小相同或更大，跳过 {name}")
                             pending.pop(fid)
                             continue
@@ -433,44 +596,70 @@ class Aria2:
                             stage = entry["stage"] = f".qas-{uuid.uuid4().hex}.part"
                     elif folder is None and old_names:
                         print(f"Aria2下载: 将提交较大版本 {name}；远程旧文件的清理需要挂载共享下载目录")
-                gid = recovered_gid or self._submit_file(account, fid, file_path, name, remote_dir, task_config, stage)
+                if attempt and not recovered_gid:
+                    # 即使取链接口失败，本次尝试也计入上限。
+                    if attempt < self._max_refreshes:
+                        pending[fid] = {**entry, "attempt": attempt + 1, "retry_after": time.time() + 60}
+                    else:
+                        pending.pop(fid)
+                gid, confirmed = recovered_gid, True
+                if not recovered_gid:
+                    gid, confirmed = self._submit_file(account, fid, entry, name, remote_dir, task_config, stage)
                 if gid:
+                    record = {"gid": gid, "name": name, "size": size, "path": file_path, "fid": fid,
+                              "attempt": attempt, "submitted_at": time.time(), "dir": remote_dir}
                     if stage:
-                        task.setdefault("aria2_pending_upgrades", {})[key] = {
-                            "gid": gid, "name": name, "size": size, "stage": stage, "path": file_path, "fid": fid,
-                            "attempt": entry.get("attempt", 0)}
-                    elif key and size:
-                        task.setdefault("aria2_video_sizes", {})[key] = {"size": size, "name": name, "gid": gid}
-                    pending.pop(fid)
-                    print(f"📥 Aria2已提交: {file_path}（GID: {gid}）")
+                        task.setdefault("aria2_pending_upgrades", {})[key] = {**record, "stage": stage}
+                    elif key:
+                        task.setdefault("aria2_tracking", {})[fid] = record
+                    pending.pop(fid, None)
+                    label = "📥 Aria2已提交" if confirmed else "Aria2提交响应丢失，等待复核"
+                    print(f"{label}: {file_path}（GID: {gid}）")
+                elif attempt >= self._max_refreshes:
+                    print(f"Aria2下载: 重新获取直链次数已达上限 {name}")
             except Exception as exc:
-                print(f"Aria2下载: 提交失败 {file_path}（{type(exc).__name__}）；保留下次重试")
+                print(f"Aria2下载: 提交失败 {file_path}（{type(exc).__name__}）")
         if not pending:
             task.pop("aria2_pending", None)
         else:
             print(f"Aria2下载: 仍有 {len(pending)} 个文件未提交，下次运行自动重试")
         return task
 
-    def _submit_file(self, account, fid, file_path, name, remote_dir, task_config, stage):
+    def _submit_file(self, account, fid, entry, name, remote_dir, task_config, stage):
         # 逐文件取临时直链，避免接口返回乱序/部分失败导致文件名与内容错配。
+        file_path = self._entry_path(entry)
         download_return, cookie = account.download([fid])
         items = download_return.get("data")
         if download_return.get("code") != 0 or not isinstance(items, list) or len(items) != 1:
-            print(f"Aria2下载: 获取直链失败 {file_path}；保留下次重试")
-            return None
+            print(f"Aria2下载: 获取直链失败 {file_path}")
+            return None, False
         file_url = items[0].get("download_url")
         if not file_url or str(items[0].get("fid", fid)) != fid:
-            print(f"Aria2下载: 直链缺失或文件不匹配 {file_path}；保留下次重试")
-            return None
+            print(f"Aria2下载: 直链缺失或文件不匹配 {file_path}")
+            return None, False
+        if isinstance(entry, dict) and (entry.get("replaced_video_names") or entry.get("attempt")):
+            current = items[0]
+            if ((current.get("file_name") and current["file_name"] != name)
+                    or (self._entry_size(entry) and current.get("size") is not None
+                        and self._entry_size(current) != self._entry_size(entry))):
+                print(f"Aria2下载: 网盘文件名称或大小已变更，等待核对 {file_path}")
+                return None, False
         options = {
             "header": [f"Cookie: {cookie or account.cookie}", f"User-Agent: {account.USER_AGENT}"],
             "out": stage or name, "dir": remote_dir, "pause": str(bool(task_config.get("pause", False))).lower(),
         }
         if _video_stem(name):
-            options.update({"auto-file-renaming": "false", "allow-overwrite": "false", "continue": "false"})
-        if stage:
-            options["gid"] = stage[5:21]
-        return self.add_uri([[file_url], options])
+            options.update({
+                "auto-file-renaming": "false", "allow-overwrite": "false", "continue": "false",
+                "max-connection-per-server": "4", "split": "4", "connect-timeout": "15",
+                "timeout": "30", "lowest-speed-limit": "1024", "max-tries": "3", "retry-wait": "5",
+                "gid": stage[5:21] if stage else uuid.uuid4().hex[:16],
+            })
+        try:
+            return self.add_uri([[file_url], options]), True
+        except ConnectionError:
+            # 连接中断时下载器可能已经受理；按本次分配的 GID 复核，避免重复提交。
+            return options.get("gid"), False
 
     def _make_rpc_request(self, method, params=None):
         """发出 JSON-RPC 请求."""
@@ -480,14 +669,20 @@ class Aria2:
             "method": method,
             "params": params or [],
         }
-        if self.secret:
+        if self.secret and method != "system.multicall":
             jsonrpc_data["params"].insert(0, f"token:{self.secret}")
         try:
             response = requests.post(
                 self.rpc_url, json=jsonrpc_data, timeout=10, verify=False
             )
+            # Aria2 将部分 JSON-RPC 错误（如 GID 已回收）放在 HTTP 400 响应中。
+            if response.status_code == 400:
+                body = response.json()
+                if isinstance(body, dict) and isinstance(body.get("error"), dict):
+                    return {"error": body["error"]}
             response.raise_for_status()
-            return response.json()
+            body = response.json()
+            return body if isinstance(body, dict) else {}
         except Exception as e:
             print(f"Aria2下载: RPC 请求失败（{type(e).__name__}）")
         return {}
@@ -500,13 +695,15 @@ class Aria2:
             return True
         else:
             error = response.get("error") or {}
-            print(f"Aria2下载: 连接失败（错误码 {error.get('code', '未知')}），请检查 RPC 地址、密钥和网络")
+            print(f"Aria2下载: 连接失败（错误码 {self._error_code(error.get('code'))}），请检查 RPC 地址、密钥和网络")
             return False
 
     def add_uri(self, params=None):
         """添加 URI 下载任务."""
         response = self._make_rpc_request("aria2.addUri", params)
+        if not response:
+            raise ConnectionError("RPC 提交响应丢失")
         if not response.get("result"):
             error = response.get("error") or {}
-            print(f"Aria2下载: RPC 未接受下载任务（错误码 {error.get('code', '未知')}）；请检查 RPC 配置及下载目录权限")
+            print(f"Aria2下载: RPC 未接受下载任务（错误码 {self._error_code(error.get('code'))}）；请检查 RPC 配置及下载目录权限")
         return response.get("result")

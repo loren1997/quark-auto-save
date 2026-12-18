@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import quark_auto_save as qas
-from media_files import is_media_file, is_video_file
+from media_files import is_media_file, is_video_file, video_stem
 
 
 def file(fid, name, directory=False):
@@ -14,6 +14,37 @@ def file(fid, name, directory=False):
 
 
 class MediaTransferTests(unittest.TestCase):
+    def test_ambiguous_placeholders_do_not_create_empty_or_false_episode_names(self):
+        self.task.update(taskname="测试剧 (2026)", replace="{TASKNAME}.S01E{E}.{EXT}")
+        self.source[""] = [file(str(n), f"{n}.mp4") for n in (1111, 222, 333, 4)]
+        self.assertEqual(qas._last_video_episode(self.task, self.source[""]), 4)
+        self.assertFalse(qas._episode_repair_files(self.task, self.source[""], {222, 333}))
+        self.account.do_save_task(self.task)
+        self.assertEqual([item["file_name"] for item in self.target], ["测试剧 (2026).S01E4.mp4"])
+        self.assertEqual(video_stem("测试剧.S01E4.mp4"), video_stem("测试剧.S01E04.mkv"))
+        self.assertNotEqual(video_stem("测试剧.S01E4.mp4"), video_stem("测试剧.S02E04.mp4"))
+        self.assertEqual(qas.MagicRename().media_name(r".*\.mp4$", self.task["replace"], "1111.mp4"), "1111.mp4")
+
+    def test_legitimate_long_series_keeps_repeated_episode_numbers(self):
+        self.task.update(taskname="测试剧 (2026)", replace="{TASKNAME}.S01E{E}.{EXT}")
+        self.source[""] = [file(n, f"{n}.mp4") for n in ("1111", "221", "222", "333", "334", "S01E444")]
+        self.account.do_save_task(self.task)
+        self.assertEqual({item["file_name"] for item in self.target},
+                         {f"测试剧 (2026).S01E{n}.mp4" for n in (221, 222, 333, 334, 444)})
+
+    def test_drop_only_proven_obsolete_queued_versions_without_requeueing(self):
+        name = "测试剧.S01E04.mp4"
+        def entry():
+            return {"path": "/cartoon/" + name, "size": 20, "replaced_video_names": [name]}
+        self.task["aria2_pending"] = {
+            "old": entry(), "gone": entry(), "other": dict(entry(), path="/elsewhere/" + name),
+            "largest": dict(entry(), size=50), "staged": dict(entry(), stage=".qas-123.part"),
+            "unrelated": entry(), "current": dict(entry(), size=30)}
+        listing = [dict(file("current", name), size=30), file("old", name + ".qas-old.bak"),
+                   file("unrelated", "另一部作品.mp4")]
+        qas._discard_superseded_downloads(self.task, "/cartoon", {f["file_name"]: f for f in listing})
+        self.assertEqual(set(self.task["aria2_pending"]), {"other", "largest", "staged", "unrelated", "current"})
+
     def test_2160p_follows_the_task_filter_and_keeps_fixed_output_season(self):
         self.task.update(taskname="斗罗大陆Ⅱ绝世唐门 (2026)", pattern=r"^.*4K.*\.(mp4|mkv|mov|avi|flv|wmv)$",
                          replace="{TASKNAME}.S01E{E}.{EXT}")

@@ -59,6 +59,16 @@ class RunFixture(unittest.TestCase):
 
 
 class BackgroundRunTests(RunFixture):
+    def test_only_internal_download_checks_set_the_followup_flag(self):
+        self.script.write_text("import os\nprint('check='+os.environ.get('QAS_CHECK_DOWNLOADS','0'))\n", encoding="utf-8")
+        manager = self.manager()
+        with patch.dict(os.environ, {"QAS_CHECK_DOWNLOADS": "1"}):
+            for trigger, value in (("downloads", "1"), ("manual", "0"), ("scheduled", "0")):
+                started, record = manager.start({}, trigger=trigger)
+                self.assertTrue(started)
+                result = self.finish(manager, record["id"])
+                self.assertIn("check=" + value, str(result["logs"]))
+
     def test_manual_refresh_marker_does_not_leak_into_scheduled_or_subscription_runs(self):
         self.script.write_text("import os\nprint('manual-refresh='+os.environ.get('QAS_MANUAL_RUN','0'))\n", encoding="utf-8")
         manager = self.manager()

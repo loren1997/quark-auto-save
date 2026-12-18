@@ -26,6 +26,12 @@ class Aria2IntegrationTests(unittest.TestCase):
         (root / "sample.mp4").write_bytes(sample)
 
         class Handler(SimpleHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/expired.mp4":
+                    self.send_error(403)
+                    return
+                super().do_GET()
+
             def log_message(self, *args):
                 pass
 
@@ -124,3 +130,48 @@ class Aria2IntegrationTests(unittest.TestCase):
         task["addition"]["aria2"]["download_existing"] = True
         plugin.run(task, account=account, tree=False)
         self.assertEqual(account.download.call_count, 2, output.getvalue())
+
+        # 让同一实例先拒绝旧直链，再为同一网盘文件提供有效地址。
+        account.download.reset_mock()
+        account.download.side_effect = [
+            ({"code": 0, "data": [{"fid": "refresh", "file_name": "refresh.mp4", "size": len(sample),
+              "download_url": f"http://127.0.0.1:{server.server_port}/{source}.mp4"}]}, "")
+            for source in ("expired", "sample")
+        ]
+        task["aria2_pending"] = {"refresh": {"path": "/saved/series/refresh.mp4", "size": len(sample)}}
+        task["addition"]["aria2"]["pause"] = True
+        plugin.run(task, account=account)
+        first = task["aria2_tracking"]["refresh"]
+        missing = "ffffffffffffffff"
+        self.assertTrue(plugin._missing_gid(plugin.statuses_by_gid([missing], ["status"])[missing]))
+        batch = plugin.statuses_by_gid([first["gid"], missing], ["status"])
+        self.assertEqual(batch[first["gid"]]["result"]["status"], "paused")
+        self.assertTrue(plugin._missing_gid(batch[missing]))
+        options = plugin._make_rpc_request("aria2.getOption", [first["gid"]])["result"]
+        self.assertEqual({key: options[key] for key in ("split", "max-connection-per-server", "max-tries",
+                          "timeout", "connect-timeout", "retry-wait", "lowest-speed-limit")}, {
+            "split": "4", "max-connection-per-server": "4", "max-tries": "3", "timeout": "30",
+            "connect-timeout": "15", "retry-wait": "5", "lowest-speed-limit": "1024"})
+
+        def terminal_status(gid):
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                status = plugin.statuses_by_gid([gid], ["status", "errorCode"])[gid]["result"]
+                if status["status"] in ("error", "complete"):
+                    return status
+                time.sleep(0.05)
+            self.fail(output.getvalue() + log_path.read_text(errors="replace"))
+
+        task["addition"]["aria2"]["pause"] = False
+        plugin._make_rpc_request("aria2.unpause", [first["gid"]])
+        self.assertEqual(terminal_status(first["gid"])["errorCode"], "22")
+        first["submitted_at"] -= 60
+        plugin.run(task, account=account)
+        second = task["aria2_tracking"]["refresh"]
+        self.assertNotEqual(second["gid"], first["gid"])
+        self.assertEqual(terminal_status(second["gid"])["status"], "complete")
+        plugin.run(task, account=account)
+        self.assertNotIn("aria2_tracking", task)
+        self.assertNotIn("aria2_pending", task)
+        self.assertEqual(account.download.call_count, 2)
+        self.assertEqual((destination.parent / "refresh.mp4").read_bytes(), sample)

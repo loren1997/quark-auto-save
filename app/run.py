@@ -33,7 +33,8 @@ from run_manager import RunManager, validate_payload, history_retention_days
 
 parent_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, parent_dir)
-from quark_auto_save import Quark, Config, MagicRename, resource_titles_match, apply_media_rename_defaults
+from quark_auto_save import (Quark, Config, MagicRename, TRANSFER_STATE, resource_titles_match, apply_media_rename_defaults,
+                             ambiguous_episodes, download_followups)
 from media_files import (MEDIA_PATTERN, file_size_bytes, is_media_file, is_video_file, largest_video_versions,
                          video_name_matches_task, video_stem)
 from resource_search import search_resources, pansou_server
@@ -88,7 +89,16 @@ config_data = {}
 task_plugins_config_default = {}
 
 
+def editable_config(data):
+    # 下载回执可能很大且会在后台变动。它们由服务端合并，不随页面编辑或运行请求往返。
+    if "tasklist" not in data:
+        return data
+    tasks = [{k: v for k, v in task.items() if k not in TRANSFER_STATE} for task in data["tasklist"]]
+    return {**data, "tasklist": tasks}
+
+
 def config_revision(data):
+    data = editable_config(data)
     return hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
 
 app = Flask(__name__)
@@ -368,7 +378,7 @@ def index():
 def get_data():
     if not is_login():
         return jsonify({"success": False, "message": "未登录"})
-    data = Config.read_json(CONFIG_PATH)
+    data = editable_config(Config.read_json(CONFIG_PATH))
     revision = config_revision(data)
     del data["webui"]
     data["config_revision"] = revision
@@ -421,6 +431,9 @@ def update():
             return jsonify(success=False, message="配置已被任务或其他页面更新，请刷新后重新编辑，避免覆盖自动换源结果"), 409
         updated = deepcopy(current)
         if "tasklist" in payload:
+            if not isinstance(payload["tasklist"], list) or not all(isinstance(t, dict) for t in payload["tasklist"]):
+                return jsonify(success=False, message="任务列表格式错误"), 400
+            Config.restore_transfer_state(payload["tasklist"], current.get("tasklist", []))
             Config.remember_resources(Config.resource_history_path(CONFIG_PATH), current.get("tasklist", []))
         for key, value in payload.items():
             if key in allowed_keys:
@@ -779,6 +792,7 @@ def get_share_detail():
     # 正则处理预览
     def preview_regex(data):
         task = request.json.get("task", {})
+        ambiguous = ambiguous_episodes(data["list"])
         magic_regex = request.json.get("magic_regex", {})
         mr = MagicRename(magic_regex)
         mr.set_taskname(task.get("taskname", ""))
@@ -809,6 +823,9 @@ def get_share_detail():
             )
             matched = re.search(search_pattern, share_file["file_name"])
             if matched or is_subtitle:
+                if not share_file["dir"] and mr.ambiguous_number(replace, share_file["file_name"], ambiguous):
+                    share_file["preview_skipped"] = "集号无法确认，跳过以避免错误命名或覆盖"
+                    continue
                 # 文件名重命名，目录不重命名
                 file_name_re = (
                     share_file["file_name"]
@@ -971,6 +988,7 @@ def add_task():
                 ),
                 400,
             )
+    Config.restore_transfer_state([request_data], [])
     if not request_data.get("addition"):
         request_data["addition"] = deepcopy(task_plugins_config_default)
     request_data["addition"].setdefault("aria2", {}).setdefault("auto_download", True)
@@ -989,7 +1007,13 @@ def add_task():
 def run_python(args):
     try:
         started, record = get_run_manager().start({}, trigger="scheduled")
-        logging.info("定时任务已后台启动" if started else "已有任务运行，本次定时检查合并到当前运行")
+        if not started and record and record.get("trigger") == "downloads":
+            # 下载复核从不运行转存任务，不能把本次定时转存合并掉。
+            scheduler.add_job(run_python, "date", run_date=datetime.now() + timedelta(seconds=30),
+                              args=[args], id="transfer-after-downloads", replace_existing=True)
+            logging.info("正在复核下载，定时转存延后 30 秒")
+        else:
+            logging.info("定时任务已后台启动" if started else "已有任务运行，本次定时检查合并到当前运行")
         return record
     except (OSError, ValueError):
         logging.error("无法启动定时后台任务，请检查配置及日志目录")
@@ -1004,6 +1028,37 @@ def run_source_monitor():
     except Exception as error:
         # 网络和配置故障不能终止之后的巡检，也不将认证信息写入日志。
         logging.warning("渠道巡检暂未完成 (%s)", type(error).__name__)
+
+
+def run_download_monitor():
+    """空闲时只读检查 GID。只有需要处理的状态变化才占用运行锁并记入历史。"""
+    from plugins.aria2 import Aria2
+    try:
+        current = Config.read_json(CONFIG_PATH)
+        if not aria2_download_configured(current) or not current.get("cookie"):
+            return
+        gids = set()
+        for task, retries in download_followups(current):
+            if retries:
+                break
+            for field in ("aria2_tracking", "aria2_pending_upgrades"):
+                if field == "aria2_pending_upgrades" and not os.getenv("QAS_ARIA2_LOCAL_DIR"):
+                    continue
+                gids.update(record["gid"] for record in task.get(field, {}).values()
+                            if isinstance(record, dict) and isinstance(record.get("gid"), str))
+        else:
+            if not gids:
+                return
+            plugin = Aria2(**current["plugins"]["aria2"])
+            if not plugin.is_active:
+                return
+            statuses = plugin.statuses_by_gid(sorted(gids), ["status"])
+            if not any((response.get("result") or {}).get("status") in ("complete", "error", "removed")
+                       or plugin._missing_gid(response) for response in statuses.values()):
+                return
+        get_run_manager().start({}, trigger="downloads")
+    except Exception as error:
+        logging.warning("下载状态检查未完成 (%s)", type(error).__name__)
 
 
 def prune_run_history():
@@ -1042,6 +1097,9 @@ def reload_tasks():
             )
     elif monitor_job:
         scheduler.remove_job(SOURCE_MONITOR_JOB)
+    if not scheduler.get_job("aria2-downloads"):
+        scheduler.add_job(run_download_monitor, "cron", minute="*/2", second=10,
+                          id="aria2-downloads", max_instances=1, coalesce=True)
     if not scheduler.get_job("run-history-cleanup"):
         scheduler.add_job(prune_run_history, "interval", minutes=5,
                           id="run-history-cleanup", max_instances=1, coalesce=True,

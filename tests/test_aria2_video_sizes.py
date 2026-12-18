@@ -39,6 +39,7 @@ class Aria2VideoSizes(unittest.TestCase):
         self.submit(("a", "mp4", 656), ("b", "mkv", 2560), ("c", "srt", 50))
         self.assertEqual([c.args[0] for c in self.account.download.call_args_list], [["b"], ["c"]])
         self.assertEqual(self.plugin.add_uri.call_args_list[0].args[0][1]["out"], self.stem + ".mkv")
+        self.plugin._make_rpc_request.return_value = {"result": {"status": "complete", "totalLength": "2560"}}
         self.submit(("d", "mp4", 2560), ("e", "mov", 400))
         self.assertEqual(self.plugin.add_uri.call_count, 2)
 
@@ -52,13 +53,18 @@ class Aria2VideoSizes(unittest.TestCase):
 
     def test_rpc_only_accepts_larger_different_extension_and_holds_same_extension(self):
         self.submit(("1", "mp4", 1))
+        self.plugin._make_rpc_request.return_value = {"result": {"status": "complete", "totalLength": "1"}}
         self.submit(("2", "mkv", 2))
+        self.plugin._make_rpc_request.return_value = {"result": {"status": "complete", "totalLength": "2"}}
         self.submit(("3", "mkv", 3))
         self.assertEqual(self.plugin.add_uri.call_count, 2)
         self.assertIn("3", self.task["aria2_pending"])
 
     def test_small_or_equal_history_skips_all_rpc(self):
         self.submit(("1", "mkv", 20))
+        self.plugin._make_rpc_request.return_value = {"result": {"status": "complete", "totalLength": "20"}}
+        self.submit()
+        self.plugin._make_rpc_request.reset_mock()
         self.submit(("2", "mp4", 20), ("3", "avi", 19))
         self.plugin._make_rpc_request.assert_not_called()
         self.plugin.add_uri.assert_called_once()
@@ -71,6 +77,74 @@ class Aria2VideoSizes(unittest.TestCase):
         self.submit(("new", "mkv", 5))
         self.plugin.add_uri.assert_not_called()
         self.assertEqual(previous.read_bytes(), b"old")
+
+    def test_only_confirmed_completion_is_counted_and_failed_video_gets_new_link(self):
+        self.plugin.add_uri.side_effect = ["first", "second"]
+        self.account.download.side_effect = [
+            ({"code": 0, "data": [{"fid": "new", "download_url": "https://example.invalid/old"}]}, ""),
+            ({"code": 0, "data": [{"fid": "new", "download_url": "https://example.invalid/fresh"}]}, ""),
+        ]
+        with patch("plugins.aria2.time.time", return_value=200) as now:
+            self.submit(("new", "mkv", 10))
+            self.assertNotIn("aria2_video_sizes", self.task)
+            self.plugin._make_rpc_request.return_value = {"result": {"status": "error", "errorCode": "5"}}
+            self.submit()
+            self.assertIn("new", self.task["aria2_pending"])
+            self.plugin.add_uri.assert_called_once()
+            now.return_value = 240
+            self.submit()
+        self.assertEqual(self.plugin.add_uri.call_args.args[0][0], ["https://example.invalid/fresh"])
+        self.assertNotIn("aria2_video_sizes", self.task)
+        self.assertEqual(self.task["aria2_tracking"]["new"]["gid"], "second")
+        self.plugin._make_rpc_request.return_value = {"result": {"status": "complete", "totalLength": "10"}}
+        self.submit()
+        self.assertEqual(next(iter(self.task["aria2_video_sizes"].values()))["gid"], "second")
+        self.assertNotIn("aria2_tracking", self.task)
+        self.assertEqual(self.plugin.add_uri.call_count, 2)
+
+    def test_failed_partial_with_control_file_can_retry_without_overwriting_local_files(self):
+        os.environ["QAS_ARIA2_LOCAL_DIR"] = str(self.root)
+        target = self.dir / (self.stem + ".mkv")
+        control = self.dir / (self.stem + ".mkv.aria2")
+        with patch("plugins.aria2.time.time", return_value=100) as now:
+            self.submit(("new", "mkv", 5))
+            target.write_bytes(b"xxxxx")
+            control.write_bytes(b"state")
+            self.plugin._make_rpc_request.return_value = {"result": {"status": "error", "errorCode": "6"}}
+            now.return_value = 200
+            self.submit()
+        self.assertEqual(self.plugin.add_uri.call_count, 2)
+        self.assertEqual(self.plugin.add_uri.call_args.args[0][1]["allow-overwrite"], "false")
+        self.assertEqual(target.read_bytes(), b"xxxxx")
+        self.assertEqual(control.read_bytes(), b"state")
+
+    def test_transient_error_budget_is_not_reset_after_each_submission(self):
+        self.plugin._make_rpc_request.return_value = {"result": {"status": "error", "errorCode": "2"}}
+        with patch("plugins.aria2.time.time", return_value=100) as now:
+            self.submit(("new", "mkv", 5))
+            for step in (200, 300, 400, 500):
+                now.return_value = step
+                self.submit()
+        self.assertEqual(self.plugin.add_uri.call_count, 3)
+        self.assertNotIn("aria2_video_sizes", self.task)
+        self.assertNotIn("aria2_tracking", self.task)
+        self.assertNotIn("aria2_pending", self.task)
+
+    def test_manually_removed_staged_download_preserves_both_files_and_stops(self):
+        os.environ["QAS_ARIA2_LOCAL_DIR"] = str(self.root)
+        old = self.dir / (self.stem + ".mp4")
+        old.write_bytes(b"old")
+        self.submit(("new", "mkv", 10))
+        stage = self.dir / self.plugin.add_uri.call_args.args[0][1]["out"]
+        stage.write_bytes(b"part")
+        self.plugin._make_rpc_request.return_value = {"result": {"status": "removed"}}
+        self.submit()
+        self.submit()
+        self.assertEqual(stage.read_bytes(), b"part")
+        self.assertEqual(old.read_bytes(), b"old")
+        self.assertNotIn("aria2_pending_upgrades", self.task)
+        self.assertNotIn("aria2_pending", self.task)
+        self.plugin.add_uri.assert_called_once()
 
     def test_staged_completion_checks_bytes_and_removes_only_smaller_videos(self):
         os.environ["QAS_ARIA2_LOCAL_DIR"] = str(self.root)
@@ -107,10 +181,31 @@ class Aria2VideoSizes(unittest.TestCase):
         old = self.dir / (self.stem + ".mp4")
         old.write_bytes(b"old")
         self.submit(("new", "mp4", 5))
-        self.plugin._make_rpc_request.return_value = {"result": {"status": "error"}}
+        self.plugin._make_rpc_request.return_value = {"result": {"status": "error", "errorCode": "2"}}
         self.plugin.add_uri.return_value = None
         self.submit()
         self.assertIn("new", self.task["aria2_pending"])
+        self.assertEqual(old.read_bytes(), b"old")
+
+    def test_staged_retry_waits_for_mount_and_never_targets_the_original(self):
+        os.environ["QAS_ARIA2_LOCAL_DIR"] = str(self.root)
+        old = self.dir / (self.stem + ".mp4")
+        old.write_bytes(b"old")
+        with patch("plugins.aria2.time.time", return_value=100) as now:
+            self.submit(("new", "mp4", 5))
+            self.plugin._make_rpc_request.return_value = {"result": {"status": "error", "errorCode": "2"}}
+            self.submit()
+            now.return_value = 200
+            os.environ["QAS_ARIA2_LOCAL_DIR"] = ""
+            self.submit()
+            self.plugin.add_uri.assert_called_once()
+            os.environ["QAS_ARIA2_LOCAL_DIR"] = str(self.root)
+            self.submit()
+        self.assertEqual(self.plugin.add_uri.call_count, 2)
+        targets = [call.args[0][1]["out"] for call in self.plugin.add_uri.call_args_list]
+        self.assertNotEqual(targets[0], targets[1])
+        for target in targets:
+            self.assertRegex(target, r"^\.qas-[0-9a-f]{32}\.part$")
         self.assertEqual(old.read_bytes(), b"old")
 
     def test_lost_rpc_and_evicted_gid_have_different_retry_behaviour(self):
@@ -126,10 +221,10 @@ class Aria2VideoSizes(unittest.TestCase):
         self.assertTrue(stage.exists())
         self.plugin._make_rpc_request.return_value = {"error": {"code": 1, "message": "GID 123 is not found"}}
         self.submit()
-        self.assertFalse(stage.exists())
+        self.assertEqual(stage.read_bytes(), b"partial")
         self.assertEqual(old.read_bytes(), b"old")
         self.assertNotIn("aria2_pending_upgrades", self.task)
-        self.assertIn("retry_after", self.task["aria2_pending"]["new"])
+        self.assertNotIn("aria2_pending", self.task)
         self.submit()
         self.plugin.add_uri.assert_called_once()
 

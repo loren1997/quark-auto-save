@@ -929,6 +929,20 @@ class AppIntegrationTests(unittest.TestCase):
         self.assertEqual(response.json["data"]["savepath"], "/自定义目录")
         self.assertEqual(response.json["data"]["addition"]["aria2"]["save_path"], "自定义目录")
 
+    def test_download_progress_does_not_block_edits_or_accept_untrusted_cleanup(self):
+        task = {"taskname": "测试", "shareurl": "https://pan.quark.cn/s/test", "savepath": "/测试",
+                "aria2_tracking": {"video": {"gid": "old"}}}
+        self.config["tasklist"] = [task]
+        self.write_config()
+        page = self.client.get("/data").json["data"]
+        self.assertNotIn("aria2_tracking", page["tasklist"][0])
+        task["aria2_tracking"]["video"]["gid"] = "new"
+        self.write_config()
+        page["tasklist"][0].update(runweek=[5], upgrade_cleanup={"fake": ".qas-upgrade-" + "0"*24})
+        response = self.client.post("/update", json=page)
+        self.assertTrue(response.json["success"])
+        self.assertEqual(self.saved_config()["tasklist"], [dict(task, runweek=[5])])
+
     def test_stale_revision_cannot_overwrite_a_repaired_share(self):
         original = {"taskname": "测试", "shareurl": "https://pan.quark.cn/s/old", "savepath": "/测试"}
         self.config["tasklist"] = [original]

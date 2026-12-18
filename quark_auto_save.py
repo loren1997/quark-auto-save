@@ -299,6 +299,38 @@ def _owned_video_name(f):
     return f["file_name"].removesuffix(f".qas-{f['fid']}.bak") if f.get("fid") else f["file_name"]
 
 
+def _discard_superseded_downloads(task, rootpath, by_name):
+    """丢弃失去原文件的旧升级队列项，不据此补交另一个文件。"""
+    pending = task.get("aria2_pending")
+    if not isinstance(pending, dict) or not pending:
+        return
+    by_id = {str(f["fid"]): f for f in by_name.values() if f.get("fid")}
+    for fid, entry in list(pending.items()):
+        if not isinstance(entry, dict) or not entry.get("replaced_video_names") or entry.get("stage"):
+            continue
+        path, _, name = entry.get("path", "").rpartition("/")
+        saved = by_name.get(name)
+        old = by_id.get(fid)
+        size = file_size_bytes(entry.get("size"))
+        if (path == rootpath and saved and saved.get("fid") and is_video_file(saved)
+                and size and (file_size_bytes(saved.get("size")) or 0) > size
+                and (old is None or old["file_name"] == f"{name}.qas-{fid}.bak")
+                and video_name_matches_task(task["taskname"], name)):
+            pending.pop(fid)
+            print(f"Aria2下载: 网盘已有更大同名版本，移除失效的旧版排队记录 {name}")
+    if not pending:
+        task.pop("aria2_pending", None)
+
+
+def ambiguous_episodes(files):
+    """同目录出现一组重复数字占位名时，不把它们当作几百集的连续剧。"""
+    stems = {os.path.splitext(f["file_name"])[0] for f in files if is_video_file(f)}
+    repeated = {s for s in stems if re.fullmatch(r"([1-9])\1{2,}", s)}
+    if len(repeated) < 2 or not any(len(s) >= 4 for s in repeated):
+        return set()
+    return {s for s in repeated if str(int(s) - 1) not in stems and str(int(s) + 1) not in stems}
+
+
 def _episode_stem(filename):
     stem = _resource_release_labels(os.path.splitext(filename)[0])
     return re.sub(r"(s\d{1,2}e\d{1,3})[ ._-]+(?:19|20)\d{2}$", r"\1", stem, flags=re.I)
@@ -357,10 +389,13 @@ def _episode_repair_files(task, files, required_episodes, *, title_matched=False
     mr.set_taskname(task["taskname"])
     pattern, replace = mr.magic_regex_conv(task.get("pattern", ""), task.get("replace", ""))
     selected, numbers = {}, set()
+    ambiguous = ambiguous_episodes(files)
     for item in files:
         if not is_video_file(item):
             continue
         filename = item.get("file_name", "")
+        if os.path.splitext(filename)[0] in ambiguous:
+            continue
         episode = _resource_episode_number(task, filename, title_matched=title_matched, source_season=source_season)
         if episode not in required_episodes or episode in numbers or not re.search(pattern, filename):
             continue
@@ -377,7 +412,9 @@ def _last_video_episode(task, videos, *, source_season=None):
     if source_season is not None:
         # Across a current directory and its archives, count only episodes this task can actually save.
         pattern, _ = MagicRename(CONFIG_DATA.get("magic_regex", {})).magic_regex_conv(task.get("pattern", ""), "")
-    return max((n for v in videos if re.search(pattern, v["file_name"]) and (n := _resource_episode_number(
+    ambiguous = ambiguous_episodes(videos)
+    return max((n for v in videos if os.path.splitext(v["file_name"])[0] not in ambiguous
+                and re.search(pattern, v["file_name"]) and (n := _resource_episode_number(
         task, v["file_name"], title_matched=True, source_season=source_season))), default=0)
 
 
@@ -538,6 +575,11 @@ def _has_title_evidence(task, record, aliases=()):
                 and resource_description_matches(task, {"taskname": post["title"]}, aliases))
 
 
+# 这些记录由运行进程生成。网页提交的任务副本可能过期，也不能作为文件操作凭据。
+TRANSFER_STATE = ("aria2_pending", "aria2_pending_dirs", "aria2_video_sizes",
+                  "aria2_pending_upgrades", "aria2_tracking", "upgrade_cleanup", "upgrade_pending")
+
+
 def apply_media_rename_defaults(task):
     if not task.get("resource_id"):
         return task
@@ -546,10 +588,8 @@ def apply_media_rename_defaults(task):
     migrated_path = task.get("savepath") in ("/追更", "/追更/" + safe_title)
     if migrated_path:
         task["savepath"] = "/cartoon"
-        task.pop("aria2_pending", None)
-        task.pop("aria2_pending_dirs", None)
-        task.pop("aria2_video_sizes", None)
-        task.pop("aria2_pending_upgrades", None)
+        for field in TRANSFER_STATE:
+            task.pop(field, None)
     if task.get("savepath") == "/cartoon":
         aria2 = task.setdefault("addition", {}).setdefault("aria2", {})
         if migrated_path or aria2.get("save_path") in (None, "", "cartoon", "追更/" + safe_title):
@@ -746,6 +786,16 @@ class Config:
         except (OSError, ValueError) as exc:
             print(f"资源记录保存失败（{type(exc).__name__}），本次转存与搜索继续")
 
+    def restore_transfer_state(tasks, saved_tasks):
+        for task in tasks:
+            matches = [saved for saved in saved_tasks if all(saved.get(key) == task.get(key)
+                       for key in ("taskname", "shareurl", "savepath"))]
+            saved = matches[0] if len(matches) == 1 else {}
+            for field in TRANSFER_STATE:
+                task.pop(field, None)
+                if field in saved:
+                    task[field] = deepcopy(saved[field])
+
     def merge_task_state(config_data, original, updated):
         matches = [task for task in config_data.get("tasklist", []) if all(
             task.get(key) == original.get(key) for key in ("taskname", "shareurl", "savepath")
@@ -753,8 +803,7 @@ class Config:
         if len(matches) != 1:
             return False
         fields = ("shareurl", "shareurl_ban", "startfid", "repair_history", "search_aliases", "addition",
-                  "pattern", "replace", "savepath", "rename_pending", "aria2_pending", "aria2_pending_dirs",
-                  "aria2_video_sizes", "aria2_pending_upgrades")
+                  "pattern", "replace", "savepath", "rename_pending", *TRANSFER_STATE)
         Config._merge_changes(matches[0], {key: original[key] for key in fields if key in original},
                              {key: updated[key] for key in fields if key in updated})
         return True
@@ -1039,6 +1088,8 @@ class MagicRename:
                 # 非正则类替换变量
                 if key == "{TASKNAME}":
                     replace = replace.replace(key, self.magic_variable["{TASKNAME}"])
+                elif key == "{E}" and not match:
+                    return file_name
                 elif key == "{SXX}" and not match:
                     replace = replace.replace(key, "S01")
                 elif key == "{I}":
@@ -1051,6 +1102,11 @@ class MagicRename:
         else:
             file_name = replace
         return file_name
+
+    @staticmethod
+    def ambiguous_number(replace, name, ambiguous):
+        stem = os.path.splitext(name)[0]
+        return ("{E}" in replace or "{EXX}" in replace) and (stem in ambiguous or bool(re.fullmatch(r"\d{4,}", stem)))
 
     def media_name(self, pattern, replace, file_name):
         """保留媒体类型和安全文件名；不适用的字幕规则保留原名。"""
@@ -1235,6 +1291,7 @@ class Quark:
             )
             del headers["cookie"]
         try:
+            kwargs.setdefault("timeout", (5, 15))
             response = requests.request(method, url, headers=headers, **kwargs)
             # print(f"{response.text}")
             # response.raise_for_status()  # 检查请求是否成功，但返回非200也会抛出异常
@@ -1429,6 +1486,9 @@ class Quark:
 
     def ls_dir(self, pdir_fid, **kwargs):
         list_merge = []
+        seen = set()
+        expected = None
+        incomplete = {"code": 1, "status": 503, "message": "网盘目录读取不完整"}
         page = 1
         while True:
             url = f"{self.BASE_URL}/1/clouddrive/file/sort"
@@ -1446,16 +1506,32 @@ class Quark:
                 "fetch_all_file": 1,  # 跟随Web端，作用未知
                 "fetch_risk_file_name": 1,  # 如无此参数，违规文件名会被变 ***
             }
-            response = self._send_request("GET", url, params=querystring).json()
+            try:
+                response = self._send_request("GET", url, params=querystring).json()
+            except (requests.RequestException, ValueError):
+                return incomplete
+            if not isinstance(response, dict) or "code" not in response:
+                return incomplete
             if response["code"] != 0:
                 return response
-            if response["data"]["list"]:
-                list_merge += response["data"]["list"]
-                page += 1
-            else:
+            data, metadata = response.get("data"), response.get("metadata")
+            files = data.get("list") if isinstance(data, dict) else None
+            total = metadata.get("_total") if isinstance(metadata, dict) else None
+            if (response.get("status", 200) != 200 or not isinstance(files, list)
+                    or type(total) is not int or total < 0 or (page > 1 and total != expected)):
+                return incomplete
+            expected = total
+            for entry in files:
+                fid = entry.get("fid") if isinstance(entry, dict) else None
+                if not isinstance(fid, (str, int)) or not fid or fid in seen:
+                    return incomplete
+                seen.add(fid)
+            list_merge.extend(files)
+            if len(list_merge) == total:
                 break
-            if len(list_merge) >= response["metadata"]["_total"]:
-                break
+            if not files or len(list_merge) > total:
+                return incomplete
+            page += 1
         response["data"]["list"] = list_merge
         return response
 
@@ -1484,8 +1560,10 @@ class Quark:
         return response
 
     def query_task(self, task_id):
-        retry_index = 0
-        while True:
+        deadline = time.monotonic() + 120
+        # 解压插件将 code=1 视为仍在处理，查询失败必须返回终止状态。
+        failure = {"status": 503, "code": 503, "message": "夸克任务查询失败"}
+        for retry_index in range(240):
             url = f"{self.BASE_URL}/1/clouddrive/task"
             querystring = {
                 "pr": "ucpro",
@@ -1496,25 +1574,30 @@ class Quark:
                 "__dt": int(random.uniform(1, 5) * 60 * 1000),
                 "__t": datetime.now().timestamp(),
             }
-            response = self._send_request("GET", url, params=querystring).json()
-            if response["status"] != 200:
-                return response
-            if response["data"]["status"] == 2:
+            try:
+                response = self._send_request("GET", url, params=querystring).json()
+            except (requests.RequestException, ValueError):
+                response = None
+            if not isinstance(response, dict):
+                return failure
+            if response.get("status") != 200 or response.get("code") != 0:
+                return response if response.get("code") not in (0, 1, None) else failure
+            data = response.get("data")
+            if not isinstance(data, dict) or data.get("status") not in (0, 1, 2):
+                return failure
+            if data["status"] == 2:
                 if retry_index > 0:
                     print()
+                return response
+            if time.monotonic() >= deadline:
                 break
+            if retry_index == 0:
+                print(f"正在等待[{data.get('task_title', '夸克任务')}]执行结果", end="", flush=True)
             else:
-                if retry_index == 0:
-                    print(
-                        f"正在等待[{response['data']['task_title']}]执行结果",
-                        end="",
-                        flush=True,
-                    )
-                else:
-                    print(".", end="", flush=True)
-                retry_index += 1
-                time.sleep(0.500)
-        return response
+                print(".", end="", flush=True)
+            time.sleep(0.5)
+        print("夸克任务查询超时，结果尚未确认")
+        return {"status": 504, "code": 504, "message": "夸克任务查询超时"}
 
     def download(self, fids):
         url = f"{self.BASE_URL}/1/clouddrive/file/download"
@@ -2820,24 +2903,41 @@ class Quark:
                 return ((response.get("data") or {}).get("save_as") or {}).get("save_as_top_fids") or []
         return []
 
-    def _upgrade_video(self, task, item, rootpath, destination_fid, pwd_id, stoken, stage, stage_name, previous_ids):
+    def _checked_file_operation(self, response, message):
+        if not isinstance(response, dict) or response.get("code") != 0:
+            raise ValueError(message)
+        data = response.get("data")
+        task_id = data.get("task_id") if isinstance(data, dict) else None
+        if task_id is not None and self.query_task(task_id).get("code") != 0:
+            raise ValueError(message)
+
+    def _recycle_upgrade_stage(self, task, stage_fid, stage_name):
+        # 直到下次父目录确认消失才忘记此目录，避免缓存中的旧目录触发重复下载。
+        task.setdefault("upgrade_cleanup", {})[str(stage_fid)] = stage_name
+        try:
+            response = self.ls_dir(stage_fid)
+            data = response.get("data") if isinstance(response, dict) else None
+            if not isinstance(data, dict) or response.get("code") != 0 or data.get("list") != []:
+                raise ValueError("暂存目录非空或未能确认")
+            self._checked_file_operation(self.delete([stage_fid]), "空暂存目录回收失败")
+        except (requests.RequestException, ValueError, KeyError, TypeError):
+            print("升级暂存目录尚未回收，下次运行将再次确认目录为空后清理")
+
+    def _upgrade_video(self, task, item, rootpath, destination_fid, pwd_id, stoken, stage, stage_name, previous_ids, resume):
         target = item["file_name_re"]
         size = file_size_bytes(item.get("size"))
 
-        def contents(fid):
-            response = self.ls_dir(fid)
-            files = (response.get("data") or {}).get("list")
-            if response.get("code") != 0 or not isinstance(files, list):
-                raise ValueError("目录读取失败")
-            return files
-
-        def checked(response, message):
-            if response.get("code") != 0:
-                raise ValueError(message)
-            data = response.get("data")
-            task_id = data.get("task_id") if isinstance(data, dict) else None
-            if task_id and self.query_task(task_id).get("code") != 0:
-                raise ValueError(message)
+        def contents(fid, confirm=None, message="目录读取失败"):
+            # 夸克的目录列表可能晚于写操作完成。
+            for delay in (0, 0.5, 1) if confirm else (0,):
+                if delay:
+                    time.sleep(delay)
+                response = self.ls_dir(fid)
+                data = response.get("data") if isinstance(response, dict) else None
+                files = data.get("list") if isinstance(data, dict) else None
+                if isinstance(files, list) and response.get("code") == 0 and (not confirm or confirm(files)):
+                    return files
+            raise ValueError(message)
 
         def matches_source(f):
             return (not f.get("dir") and file_size_bytes(f.get("size")) == size
@@ -2853,77 +2953,103 @@ class Quark:
                     matches.append((f, original))
             return matches
 
+        def winner_visible(files):
+            return any(f["fid"] == winner["fid"] and f["file_name"] == target and matches_source(f)
+                       for f in files)
+
         held = []
+        unused_stage = None
         try:
-            if stage:
-                if not stage.get("dir"):
-                    raise ValueError("暂存位置被占用")
-                stage_fid = stage["fid"]
-            else:
-                result = self.mkdir(rootpath.rstrip("/") + "/" + stage_name)
-                if result.get("code") != 0:
-                    raise ValueError("无法创建暂存目录")
-                stage_fid = result["data"]["fid"]
-            if stage_fid == destination_fid or stage_fid in previous_ids:
-                raise ValueError("暂存目录 ID 不符")
-            stage_files = contents(stage_fid)
             current = contents(destination_fid)
             winner = next((f for f in current if f["file_name"] == target and matches_source(f)), None)
-            if winner is None:
+            if resume:
+                if not winner or winner["fid"] != resume["fid"] or not isinstance(resume.get("old"), dict):
+                    raise ValueError("无法确认上次换入的视频")
+                replaced = resume["old"]
+                stage_name = resume["stage_name"]
+                if (not re.fullmatch(r"\.qas-upgrade-[a-f0-9]{24}", stage_name)
+                        or str(resume["stage_fid"]) in ("0", str(destination_fid))):
+                    raise ValueError("上次暂存目录记录无效")
+                stage_fid = next((f["fid"] for f in current if f.get("dir") is True
+                                  and f["fid"] == resume["stage_fid"] and f["file_name"] == stage_name), None)
+            else:
+                if winner:
+                    raise ValueError("目标目录已有等大的视频")
+                if stage:
+                    if stage.get("dir") is not True:
+                        raise ValueError("暂存位置被占用")
+                    stage_fid = stage["fid"]
+                else:
+                    result = self.mkdir(rootpath.rstrip("/") + "/" + stage_name)
+                    if result.get("code") != 0:
+                        raise ValueError("无法创建暂存目录")
+                    stage_fid = result["data"]["fid"]
+                if (not isinstance(stage_fid, (str, int)) or not stage_fid
+                        or str(stage_fid) in ("0", str(destination_fid)) or stage_fid in previous_ids):
+                    raise ValueError("暂存目录 ID 不符")
+                if not stage:
+                    unused_stage = stage_fid
+                stage_files = contents(stage_fid)
                 if not stage_files:
+                    unused_stage = stage_fid
                     saved = self._save_media_batch([item], stage_fid, pwd_id, stoken)
                     if len(saved) != 1:
                         raise ValueError("未取得新文件 ID")
-                    stage_files = contents(stage_fid)
+                    stage_files = contents(stage_fid, bool, "未能确认新文件已转存")
                     if (len(stage_files) != 1 or str(stage_files[0]["fid"]) != str(saved[0])
                             or stage_files[0]["fid"] in previous_ids):
                         raise ValueError("新文件 ID 未经目录确认")
                     if not matches_source(stage_files[0]):
-                        checked(self.delete(saved), "无法回收大小不符的暂存副本")
+                        self._checked_file_operation(self.delete(saved), "无法回收大小不符的暂存副本")
                         raise ValueError("暂存大小或校验值不符，下次重新转存")
                 if (len(stage_files) != 1 or stage_files[0]["file_name"] not in (item["file_name"], target)
                         or not matches_source(stage_files[0])):
                     raise ValueError("暂存文件的名称或大小不符")
+                unused_stage = None
                 winner = stage_files[0]
                 if winner["file_name"] != target:
-                    checked(self.rename(winner["fid"], target), "新文件更名失败")
-                    stage_files = contents(stage_fid)
-                    if not any(f["fid"] == winner["fid"] and f["file_name"] == target and matches_source(f)
-                               for f in stage_files):
-                        raise ValueError("新文件更名未确认")
+                    self._checked_file_operation(self.rename(winner["fid"], target), "新文件更名失败")
+                    contents(stage_fid, winner_visible, "新文件更名未确认")
                 current = contents(destination_fid)
                 old = versions(current)
                 if any(f["fid"] not in previous_ids or file_size_bytes(f.get("size")) is None
                        or file_size_bytes(f["size"]) >= size for f, _ in old):
                     raise ValueError("目标目录已有更大、等大或大小未知的视频")
+                # 旧任务遗留的 .bak 只参与大小比较，不能当成本次新建的备份回收或恢复。
+                replaced = {str(f["fid"]): original for f, original in old if f["file_name"] == original}
                 for f, original in old:
-                    if original.casefold() != target.casefold():
+                    if f["file_name"] != original or original.casefold() != target.casefold():
                         continue
                     held.append((f["fid"], original))
-                    if f["file_name"] == original:
-                        checked(self.rename(f["fid"], f"{original}.qas-{f['fid']}.bak"), "无法暂保同名旧版")
-                checked(self.move_files([winner["fid"]], destination_fid), "移动新文件失败")
-                current = contents(destination_fid)
-                if not any(f["fid"] == winner["fid"] and f["file_name"] == target and matches_source(f)
-                           for f in current):
-                    raise ValueError("目标目录中的新文件未确认")
+                    self._checked_file_operation(self.rename(f["fid"], f"{original}.qas-{f['fid']}.bak"), "无法暂保同名旧版")
+                task.setdefault("upgrade_pending", {})[target] = {
+                    "fid": winner["fid"], "size": size, "old": replaced,
+                    "stage_name": stage_name, "stage_fid": stage_fid}
+                self._checked_file_operation(self.move_files([winner["fid"]], destination_fid), "移动新文件失败")
+                current = contents(destination_fid, winner_visible, "目标目录中的新文件未确认")
             held.clear()
             if any(f["fid"] != winner["fid"] and
                    (file_size_bytes(f.get("size")) is None or file_size_bytes(f["size"]) >= size)
                    for f, _ in versions(current)):
                 raise ValueError("目标目录版本已变更")
-            old = [(f["fid"], original) for f, original in versions(current) if f["fid"] != winner["fid"] and f["fid"] in previous_ids
-                   and (old_size := file_size_bytes(f.get("size"))) is not None and old_size < size]
+            old = [f["fid"] for f, original in versions(current) if f["fid"] != winner["fid"]
+                   and replaced.get(str(f["fid"])) == original and file_size_bytes(f.get("size")) < size]
             if old:
-                checked(self.delete([fid for fid, _ in old]), "较小旧版回收失败")
-                for fid, _ in old:
-                    for field in ("aria2_pending", "rename_pending"):
-                        task.get(field, {}).pop(str(fid), None)
-            if not contents(stage_fid):
-                checked(self.delete([stage_fid]), "空暂存目录回收失败")
+                self._checked_file_operation(self.delete(old), "较小旧版回收失败")
+            for fid in replaced:
+                for field in ("aria2_pending", "rename_pending", "aria2_tracking"):
+                    task.get(field, {}).pop(fid, None)
+            if stage_fid:
+                self._recycle_upgrade_stage(task, stage_fid, stage_name)
+            task["upgrade_pending"].pop(target)
+            if not task["upgrade_pending"]:
+                task.pop("upgrade_pending")
             print(f"已更新较大视频：{target}，新版本 {format_bytes(size)}")
-            return winner["fid"], [name for _, name in old] or [target]
+            return winner["fid"], list(replaced.values()) or [target]
         except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
+            if unused_stage:
+                # 转存请求可能稍后完成，留到下一轮先尝试接续，换源后仅清理空目录。
+                task.setdefault("upgrade_cleanup", {})[str(unused_stage)] = stage_name
             reason = str(exc) if isinstance(exc, ValueError) and not isinstance(exc, requests.RequestException) else type(exc).__name__
             print(f"视频升级待重试：{target}（{reason}）")
         finally:
@@ -2932,7 +3058,7 @@ class Quark:
                     current = contents(destination_fid)
                     if (not any(f["file_name"] == original for f in current)
                             and any(f["fid"] == fid and f["file_name"] == f"{original}.qas-{fid}.bak" for f in current)):
-                        checked(self.rename(fid, original), "旧版还原失败")
+                        self._checked_file_operation(self.rename(fid, original), "旧版还原失败")
                 except (requests.RequestException, ValueError, KeyError, TypeError):
                     print(f"旧版仍保留在网盘：{original}，下次运行重试")
 
@@ -2974,6 +3100,7 @@ class Quark:
         eligible = []
         skipped_2160p = 0
         for source_fid, _, source_files in state["directories"]:
+            ambiguous = ambiguous_episodes(source_files)
             verified = (_episode_repair_files(task, source_files, set(allowed_episode_fids.values()), title_matched=True,
                                               source_season=state.get("archive_seasons", {}).get(str(source_fid)))
                         if allowed_episode_fids is not None else None)
@@ -2985,13 +3112,15 @@ class Quark:
                         skipped_2160p += 1
                     if video and verified is not None:
                         allowed = item["fid"] in verified and verified[item["fid"]] == allowed_episode_fids.get(item["fid"])
-                    if allowed:
+                    if allowed and mr.ambiguous_number(replace, item["file_name"], ambiguous):
+                        print(f"集号无法确认，跳过 {item['file_name']}，避免错误命名或覆盖")
+                    elif allowed:
                         eligible.append(dict(item, file_name_re=mr.media_name(pattern, replace, item["file_name"])))
                 if item.get("fid") == task.get("startfid", ""):
                     break
         if skipped_2160p:
             print(f"保存规则跳过 {skipped_2160p} 个标有 2160p 的视频。若 4K 和 2160p 都要转存，请检查保存规则是否匹配两种写法。")
-        if not eligible:
+        if not eligible and not task.get("upgrade_cleanup"):
             return tree
         if rootpath not in self.savepath_fid:
             existing = self.get_fids([rootpath])
@@ -3013,6 +3142,12 @@ class Quark:
             mr.set_dir_file_list(existing_files, replace)
             mr.sort_file_list(eligible)
         by_name = {item["file_name"]: item for item in existing_files}
+        _discard_superseded_downloads(task, rootpath, by_name)
+        cleanup = task.pop("upgrade_cleanup", {})
+        if not isinstance(cleanup, dict):
+            cleanup = {}
+        if not isinstance(task.get("upgrade_pending"), dict):
+            task.pop("upgrade_pending", None)
         names = by_name.keys()
         shared_path = rootpath == "/cartoon" or sum(
             other.get("savepath", "").rstrip("/") == rootpath.rstrip("/")
@@ -3067,16 +3202,23 @@ class Quark:
             if video and (versions or stage_name in names):
                 incoming = file_size_bytes(item.get("size"))
                 sizes = [file_size_bytes(v.get("size")) for v in versions]
+                stage = by_name.get(stage_name)
+                resume = task.get("upgrade_pending", {}).get(renamed)
+                if (not isinstance(resume, dict) or not resume.get("fid")
+                        or resume["fid"] != by_name.get(renamed, {}).get("fid")
+                        or resume.get("size") != incoming):
+                    resume = None
                 if incoming is None or None in sizes:
                     print(f"保留已有视频：{renamed}，无法确认新旧文件的字节数")
-                elif incoming > max(sizes, default=0) or (stage_name in names and incoming == max(sizes)):
+                elif incoming > max(sizes, default=0) or (resume and incoming == max(sizes)):
                     if (shared_path and not video_name_matches_task(task["taskname"], renamed)
                             and not all(recorded_video(v) for v in versions)):
                         print(f"保留已有视频：共享目录中无法确认 {renamed} 属于《{task['taskname']}》")
                         continue
-                    stage = by_name.get(stage_name)
+                    if stage:
+                        cleanup.pop(str(stage["fid"]), None)
                     result = self._upgrade_video(task, item, rootpath, destination_fid, pwd_id, stoken,
-                                                 stage, stage_name, {v["fid"] for v in versions})
+                                                 stage, stage_name, {v["fid"] for v in versions}, resume)
                     if result:
                         fid, previous = result
                         add_saved(dict(item, file_name=renamed), fid, previous)
@@ -3092,6 +3234,14 @@ class Quark:
             else:
                 pending.append(item)
             reserved.add(renamed)
+
+        for fid, name in cleanup.items():
+            if not isinstance(name, str) or not re.fullmatch(r"\.qas-upgrade-[a-f0-9]{24}", name):
+                continue
+            stage = by_name.get(name)
+            if (stage and stage.get("dir") is True and stage.get("fid") and str(stage["fid"]) == fid
+                    and fid not in ("0", str(destination_fid))):
+                self._recycle_upgrade_stage(task, stage["fid"], name)
 
         if skipped_size:
             print(f"跳过 {skipped_size} 个同名视频，已有版本大小相同或更大")
@@ -3354,7 +3504,7 @@ def do_save(account, tasklist=[], latest=False, *, scheduled=False, original_onl
             aria2_config = task["addition"].get("aria2", {})
             retry_download = aria2_config.get("auto_download") and (
                 aria2_config.get("download_existing") or task.get("aria2_pending") or task.get("aria2_pending_dirs")
-                or task.get("aria2_pending_upgrades")
+                or task.get("aria2_pending_upgrades") or task.get("aria2_tracking")
             )
             if is_new_tree or retry_download:
                 print(f"🧩 调用插件")
@@ -3387,6 +3537,64 @@ def do_save(account, tasklist=[], latest=False, *, scheduled=False, original_onl
     print()
 
 
+def download_followups(config):
+    """只复核已提交的下载；新转存和历史补交仍由原任务的运行周期控制。"""
+    if "-aria2" in os.environ.get("PLUGIN_FLAGS", "").split(","):
+        return
+    has_mount = bool(os.environ.get("QAS_ARIA2_LOCAL_DIR"))
+    now = time.time()
+    for task in config.get("tasklist", []):
+        if not task.get("addition", {}).get("aria2", {}).get("auto_download", True):
+            continue
+        pending = task.get("aria2_pending", {})
+        if not isinstance(pending, dict):
+            continue
+        retries = {fid: entry for fid, entry in pending.items()
+                   if isinstance(entry, dict) and entry.get("attempt") and "retry_stage" in entry
+                   and (not entry["retry_stage"] or has_mount) and entry.get("retry_after", 0) <= now}
+        if retries or task.get("aria2_tracking") or (has_mount and task.get("aria2_pending_upgrades")):
+            yield task, retries
+
+
+def check_downloads(config_path):
+    from plugins.aria2 import Aria2
+    config = Config.read_json(config_path)
+    cookies = Config.get_cookies(config.get("cookie")) or []
+    settings = config.get("plugins", {}).get("aria2", {})
+    if not cookies or not settings:
+        return
+    plugin = Aria2(**settings)
+    if not plugin.is_active:
+        print("Aria2下载: RPC 连接失败，下次继续复核")
+        return
+    account = Quark(cookies[0])
+    for task, retries in download_followups(config):
+        work = deepcopy(task)
+        work["aria2_pending"] = deepcopy(retries)
+        work.pop("aria2_pending_dirs", None)
+        work.setdefault("addition", {}).setdefault("aria2", {})["download_existing"] = False
+        shared = sum(other.get("savepath", "").rstrip("/") == task["savepath"].rstrip("/")
+                     for other in config["tasklist"]) > 1
+        report_progress("download", task=task["taskname"], source="Aria2")
+        plugin.run(work, account=account, tree=None, shared_path=shared)
+        # 逐任务保存回执，不能用筛选后的重试队列覆盖其余待提交文件。
+        pending = {fid: entry for fid, entry in task.get("aria2_pending", {}).items() if fid not in retries}
+        pending.update(work.get("aria2_pending", {}))
+        if pending:
+            work["aria2_pending"] = pending
+        updated = task.copy()
+        for field in ("aria2_pending", "aria2_tracking", "aria2_pending_upgrades", "aria2_video_sizes"):
+            if field in work:
+                updated[field] = work[field]
+            else:
+                updated.pop(field, None)
+        if task != updated:
+            with Config.locked(config_path):
+                current = Config.read_json(config_path)
+                if Config.merge_task_state(current, task, updated):
+                    Config.write_json(config_path, current)
+
+
 def main():
     report_progress("start", task="读取配置")
     global CONFIG_DATA
@@ -3396,6 +3604,10 @@ def main():
     print()
     # 读取启动参数
     config_path = sys.argv[1] if len(sys.argv) > 1 else "quark_config.json"
+    if os.environ.get("QAS_CHECK_DOWNLOADS") == "1":
+        check_downloads(config_path)
+        report_progress("finish")
+        return
     # 推送测试
     if os.environ.get("QUARK_TEST", "").lower() == "true":
         print(f"===============通知测试===============")
@@ -3477,6 +3689,7 @@ def main():
         print(f"===============转存任务===============")
         # 任务列表
         if tasklist_from_env:
+            Config.restore_transfer_state(tasklist_from_env, CONFIG_DATA.get("tasklist", []))
             originals = deepcopy(tasklist_from_env)
             if manual_mode == "original":
                 tasklist_from_env[0].pop("runweek", None)

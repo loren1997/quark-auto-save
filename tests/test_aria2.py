@@ -44,10 +44,136 @@ class Aria2Tests(unittest.TestCase):
         self.assertEqual(options["dir"], "/downloads/追更/测试剧")
         self.assertEqual(options["out"], "01.mkv")
         self.assertEqual(options["pause"], "false")
+        self.assertEqual({key: options[key] for key in (
+            "max-connection-per-server", "split", "max-tries", "retry-wait",
+            "timeout", "connect-timeout", "lowest-speed-limit")}, {
+            "max-connection-per-server": "4", "split": "4", "max-tries": "3", "retry-wait": "5",
+            "timeout": "30", "connect-timeout": "15", "lowest-speed-limit": "1024"})
         self.assertIn("Cookie: PRIVATE_COOKIE", options["header"])
         self.assertNotIn("aria2_pending", self.task)
         self.assertIn("GID: accepted-gid", self.output.getvalue())
         self.assertNotIn("PRIVATE_COOKIE", self.output.getvalue())
+
+    def test_jsonrpc_400_distinguishes_evicted_gid_without_logging_server_message(self):
+        response = Mock(status_code=400)
+        response.json.return_value = {"error": {"code": 1, "message": "GID 123 is not found PRIVATE_COOKIE"}}
+        self.plugin.run(self.task, account=self.account, tree=self.tree)
+        with patch("plugins.aria2.requests.post", return_value=response):
+            self.plugin.run(self.task, account=self.account)
+        response.raise_for_status.assert_not_called()
+        self.assertNotIn("aria2_tracking", self.task)
+        self.assertNotIn("aria2_pending", self.task)
+        self.assertNotIn("PRIVATE_COOKIE", self.output.getvalue())
+        self.assertIn("下载记录已失效", self.output.getvalue())
+        self.plugin.add_uri.assert_called_once()
+
+    def test_lost_add_response_is_reconciled_without_submitting_twice(self):
+        plugin = Aria2()
+        plugin.is_active = True
+        plugin._make_rpc_request = Mock(side_effect=[
+            {}, {"result": {"status": "active"}}, {"result": {"status": "complete", "totalLength": "12"}}])
+        plugin.run(self.task, account=self.account, tree=self.tree)
+        proposed = plugin._make_rpc_request.call_args.args[1][1]["gid"]
+        self.assertRegex(proposed, r"^[0-9a-f]{16}$")
+        self.assertEqual(self.task["aria2_tracking"]["saved-01"]["gid"], proposed)
+        self.assertNotIn("PRIVATE_COOKIE", json.dumps(self.task))
+        plugin.run(self.task, account=self.account, tree=self.tree)
+        plugin.run(self.task, account=self.account)
+        self.account.download.assert_called_once()
+        self.assertNotIn("aria2_tracking", self.task)
+        self.assertIn("提交响应丢失", self.output.getvalue())
+        self.assertIn("已确认下载完成", self.output.getvalue())
+
+    def test_active_paused_removed_or_permanent_errors_do_not_restart(self):
+        for state in ("removed", "error"):
+            with self.subTest(state=state):
+                task = copy.deepcopy(self.task)
+                self.plugin.add_uri.reset_mock()
+                self.plugin._make_rpc_request = Mock()
+                self.plugin.run(task, account=self.account, tree=self.tree)
+                for status in ("active", "waiting", "paused", state):
+                    self.plugin._make_rpc_request.return_value = {"result": {
+                        "status": status, "errorCode": "9", "errorMessage": "PRIVATE_COOKIE",
+                        "completedLength": "0", "downloadSpeed": "0"}}
+                    self.plugin.run(task, account=self.account, tree=self.tree)
+                self.assertNotIn("aria2_tracking", task)
+                self.assertNotIn("aria2_pending", task)
+                self.assertNotIn("aria2_video_sizes", task)
+                self.plugin.add_uri.assert_called_once()
+                self.assertNotIn("PRIVATE_COOKIE", self.output.getvalue())
+
+    def test_padded_episode_respects_an_old_running_gid_with_unpadded_episode(self):
+        self.task["aria2_video_sizes"] = {
+            "/downloads/追更/测试剧/测试剧.s01e4": {"gid": "old", "name": "测试剧.S01E4.mkv", "size": 20}}
+        self.task["aria2_pending"] = {"f": {"path": "/追更/测试剧/测试剧.S01E04.mp4", "size": 21}}
+        self.plugin._make_rpc_request = Mock(return_value={"result": {"status": "active"}})
+        self.plugin.run(self.task, account=self.account)
+        self.plugin.add_uri.assert_not_called()
+        self.assertIn("f", self.task["aria2_pending"])
+        self.assertIn("/downloads/追更/测试剧/测试剧.s01e04", self.task["aria2_video_sizes"])
+
+    def test_removed_legacy_gid_drops_the_same_pending_video_even_without_size(self):
+        self.task["aria2_video_sizes"] = {
+            "/downloads/追更/测试剧/01": {"gid": "old", "name": "01.mkv"}}
+        self.task["aria2_pending"] = {"saved-01": "/追更/测试剧/01.mkv"}
+        self.plugin._make_rpc_request = Mock(return_value={"result": {"status": "paused"}})
+        self.plugin.run(self.task, account=self.account)
+        self.assertIn("saved-01", self.task["aria2_pending"])
+        self.plugin._make_rpc_request.return_value = {"result": {"status": "removed"}}
+        self.plugin.run(self.task, account=self.account)
+        self.assertNotIn("aria2_pending", self.task)
+        self.plugin.run(self.task, account=self.account)
+        self.plugin.add_uri.assert_not_called()
+        self.account.download.assert_not_called()
+
+    def test_batch_status_authenticates_each_request_and_handles_individual_errors(self):
+        self.tree.create_node("02", "share-02", parent="root", data={
+            "is_dir": False, "fid": "saved-02", "path": "/追更/测试剧/02.mkv"})
+        self.plugin.add_uri.side_effect = ["first", "second"]
+        self.plugin.secret = "SECRET_RPC"
+        self.plugin.run(self.task, account=self.account, tree=self.tree)
+        response = Mock(status_code=200)
+        response.json.return_value = {"result": [
+            [{"status": "complete", "totalLength": "10"}],
+            {"code": 1, "message": "GID second is not found"}]}
+        with patch("plugins.aria2.requests.post", return_value=response) as post:
+            self.plugin.run(self.task, account=self.account)
+        post.assert_called_once()
+        body = post.call_args.kwargs["json"]
+        self.assertEqual(body["method"], "system.multicall")
+        self.assertEqual(len(body["params"]), 1)
+        self.assertEqual([call["params"][:2] for call in body["params"][0]],
+                         [["token:SECRET_RPC", "first"], ["token:SECRET_RPC", "second"]])
+        self.assertEqual(list(self.task["aria2_video_sizes"]), ["/downloads/追更/测试剧/01"])
+        self.assertNotIn("aria2_tracking", self.task)
+        self.assertNotIn("aria2_pending", self.task)
+        self.assertNotIn("SECRET_RPC", self.output.getvalue())
+
+    def test_retry_renewal_is_bounded_even_if_fresh_link_request_fails(self):
+        self.plugin._make_rpc_request = Mock(return_value={"result": {"status": "error", "errorCode": "22"}})
+        with patch("plugins.aria2.time.time", return_value=100) as now:
+            self.plugin.run(self.task, account=self.account, tree=self.tree)
+            self.account.download.side_effect = lambda _: ({"code": 1}, "")
+            for step in (200, 300, 400):
+                now.return_value = step
+                self.plugin.run(self.task, account=self.account)
+        self.assertEqual(self.account.download.call_count, 3)
+        self.plugin.add_uri.assert_called_once()
+        self.assertNotIn("aria2_tracking", self.task)
+        self.assertNotIn("aria2_pending", self.task)
+        self.assertIn("次数已达上限", self.output.getvalue())
+
+    def test_stale_upgrade_does_not_submit_renamed_or_wrong_size_file(self):
+        self.task["aria2_pending"] = {"saved-01": {
+            "path": "/追更/测试剧/01.mkv", "size": 20, "replaced_video_names": ["01.mp4"]}}
+        for name, size in (("01.mkv.qas-fid.bak", 20), ("01.mkv", 10)):
+            self.account.download.side_effect = lambda _: ({"code": 0, "data": [{
+                "fid": "saved-01", "file_name": name, "size": size,
+                "download_url": "https://download.invalid/PRIVATE_URL"}]}, "")
+            self.plugin.run(self.task, account=self.account)
+        self.plugin.add_uri.assert_not_called()
+        self.assertNotIn("PRIVATE_URL", self.output.getvalue())
+        self.assertIn("saved-01", self.task["aria2_pending"])
 
     def test_missing_auto_download_defaults_on_including_partial_options(self):
         self.assertTrue(Aria2.default_task_config["auto_download"])

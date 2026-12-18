@@ -133,6 +133,20 @@ class ConfigPersistenceTests(unittest.TestCase):
                 Config.merge_runtime_state(current, original, updated)
                 self.assertEqual(current, expected)
 
+    def test_client_cannot_inject_or_erase_transfer_receipts_and_cleanup(self):
+        task = {"taskname": "测试", "shareurl": "one", "savepath": "/cartoon"}
+        new = dict(task, aria2_tracking={"fid": {"gid": "real"}}, upgrade_cleanup={"123": "owned"},
+                   upgrade_pending={"owned": "456"})
+        current = {"tasklist": [task.copy()]}
+        Config.merge_task_state(current, task, new)
+        forged = dict(task, upgrade_cleanup={"456": "untrusted"}, aria2_pending_upgrades={"gid": "fake"})
+        other = dict(forged, shareurl="other")
+        Config.restore_transfer_state([forged, other], current["tasklist"])
+        self.assertEqual(forged, new)
+        self.assertEqual(other, dict(task, shareurl="other"))
+        Config.merge_task_state(current, new, task)
+        self.assertEqual(current["tasklist"], [task])
+
     def test_rename_retry_state_survives_runtime_merge_and_clears_on_success(self):
         original = {"tasklist": [task()]}
         updated = deepcopy(original)

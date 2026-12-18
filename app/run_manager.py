@@ -270,6 +270,8 @@ class RunManager:
                 secrets = secret_values([config, payload])
                 tasks = payload.get("tasklist") or []
                 title = payload.get("discovery_id") or (tasks[0]["taskname"] if tasks else "全部任务")
+                if trigger == "downloads":
+                    title = "Aria2 下载复核"
                 record = {"id": uuid.uuid4().hex, "status": "queued", "trigger": trigger,
                           "task": redact(title, secrets), "stage": "start", "source": "", "query": "",
                           "discovery_id": payload.get("discovery_id", ""), "created_at": now(),
@@ -412,7 +414,7 @@ class RunManager:
         timed_out = threading.Event()
         try:
             environment = os.environ.copy()
-            for key in ("TASKLIST", "QUARK_TEST", "COOKIE", "PUSH_CONFIG", "QAS_RUN_PAYLOAD", "QAS_MANUAL_RUN"):
+            for key in ("TASKLIST", "QUARK_TEST", "COOKIE", "PUSH_CONFIG", "QAS_RUN_PAYLOAD", "QAS_MANUAL_RUN", "QAS_CHECK_DOWNLOADS"):
                 environment.pop(key, None)
             environment.update(PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1", QAS_RUN_PROGRESS="1")
             script = self.script_path
@@ -424,7 +426,9 @@ class RunManager:
                                    PUSH_CONFIG=json.dumps(payload.get("push_config", {})))
             elif payload.get("tasklist"):
                 environment["TASKLIST"] = json.dumps(payload["tasklist"], ensure_ascii=False)
-            if record["trigger"] == "manual_original":
+            if record["trigger"] == "downloads":
+                environment["QAS_CHECK_DOWNLOADS"] = "1"
+            elif record["trigger"] == "manual_original":
                 environment["QAS_MANUAL_RUN"] = "original"
             elif record["trigger"] == "manual" and not payload.get("quark_test") and "discovery_id" not in payload:
                 environment["QAS_MANUAL_RUN"] = "1"

@@ -1217,7 +1217,7 @@
           return {queued: '排队中', running: '运行中', waiting: '等待自动查找', succeeded: '运行结束', failed: '运行失败', interrupted: '已中断'}[status] || status;
         },
         runTriggerLabel(trigger) {
-          return {manual: '手动运行', manual_original: '运行原链接', scheduled: '定时运行', discovery: '热门订阅'}[trigger] || '运行';
+          return {manual: '手动运行', manual_original: '运行原链接', scheduled: '定时运行', discovery: '热门订阅', downloads: '下载复核'}[trigger] || '运行';
         },
         runStageLabel(run) {
           if (run.status === 'queued') return '排队中，等待前一项完成';

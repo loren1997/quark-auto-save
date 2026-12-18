@@ -22,7 +22,8 @@ def file_size_bytes(value):
 
 
 def video_stem(name):
-    return os.path.splitext(name)[0].casefold()
+    # 仅比较时统一 S01E4 与 S01E04，保留用户实际设置的重命名格式。
+    return re.sub(r"(s\d{1,2}e)([1-9])$", r"\g<1>0\2", os.path.splitext(name)[0].casefold())
 
 
 def video_name_matches_task(taskname, filename):
