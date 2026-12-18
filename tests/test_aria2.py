@@ -230,7 +230,7 @@ class Aria2Tests(unittest.TestCase):
         self.assertEqual(self.plugin.add_uri.call_count, 3)
         opts = [c.args[0][1] for c in self.plugin.add_uri.call_args_list]
         self.assertEqual([o["split"] for o in opts], ["4", "4", "1"])
-        self.assertEqual(opts[-1]["async-dns"], "false")
+        self.assertNotIn("async-dns", opts[-1])
         self.assertTrue(all(o.get("check-certificate") != "false" for o in opts))
         self.assertIn("TLS 握手", self.output.getvalue())
         self.assertNotIn("PRIVATE_COOKIE", json.dumps(self.task))

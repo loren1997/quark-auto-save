@@ -11,6 +11,7 @@ from pathlib import Path
 import posixpath
 import re
 import secrets
+import stat
 import sys
 import time
 from urllib.parse import urlsplit
@@ -22,6 +23,7 @@ if __name__ == "__main__" and __file__ != "<stdin>":
 
 from media_files import file_size_bytes, is_video_file, video_stem
 from plugins.aria2 import Aria2 as _Aria2
+from scripts.publish_download import publish_download
 from quark_auto_save import Config, Quark as _Quark
 
 
@@ -276,61 +278,104 @@ def recovery_timeout(size):
     return min(24 * 3600, 7200 + (size // (48 * 1024)))
 
 
+# 大文件逐段确认范围和长度，始终只开一条下载连接。
+RANGE_SIZE = 16 * 1024 * 1024
+
+
 def stream_video(output, account, target, link, deadline, digest):
     url, cookie, expected = link
-    headers = {"Cookie": cookie, "User-Agent": account.USER_AGENT, "Accept-Encoding": "identity"}
-    offset = output.tell()
-    if offset:
-        headers["Range"] = f"bytes={offset}-"
-    seconds = remaining(deadline)
-    with requests.get(url, headers=headers, allow_redirects=False, verify=True, stream=True,
-                      timeout=(min(10, seconds), min(30, seconds))) as response:
-        if response.headers.get("Content-Encoding", "identity").lower() != "identity":
-            raise RecoveryError("视频响应编码异常，停止写入")
-        if offset and response.status_code == 206:
-            if response.headers.get("Content-Range") != f"bytes {offset}-{target.size - 1}/{target.size}":
-                raise RecoveryError("续传响应范围与已下载内容不符")
-            print(f"已确认续传位置，保留 {offset} 字节", file=sys.stderr, flush=True)
-        elif response.status_code == 200 and "Content-Range" not in response.headers:
-            if offset:
-                print("服务器返回完整文件，重新校验并从头下载", file=sys.stderr, flush=True)
-                output.seek(0)
-                output.truncate()
-                offset = 0
-                digest = hashlib.md5(usedforsecurity=False)
-        else:
-            raise RecoveryError(f"下载响应状态异常（HTTP {response.status_code}）")
-        length = response.headers.get("Content-Length")
-        if length is not None and file_size_bytes(length) != target.size - offset:
-            raise RecoveryError("下载响应大小与网盘文件不符")
-        last_update, last_size = time.monotonic(), offset
-        milestone = (offset * 10 // target.size + 1) * 10
-        for chunk in response.iter_content(128 * 1024):
-            remaining(deadline)
-            done = output.tell() + len(chunk)
-            if done > target.size:
-                raise RecoveryError("下载响应超出预期大小")
-            output.write(chunk)
-            digest.update(chunk)
-            progress = done * 10000 // target.size
-            now = time.monotonic()
-            if progress >= milestone * 100 or now - last_update >= 20:
-                rate = (done - last_size) / max(now - last_update, 0.001) / 1024
-                percent = f"{progress / 100:.2f}" if progress < 10000 else "100"
-                print(f"已下载 {percent}% · {done / 2**20:.2f} MiB / {target.size / 2**20:.2f} MiB · {rate:.1f} KiB/s",
-                      file=sys.stderr, flush=True)
-                last_update, last_size, milestone = now, done, (progress // 1000 + 1) * 10
+    initial = last_size = output.tell()
+    last_update = time.monotonic()
+    milestone = (initial * 10 // target.size + 1) * 10
+    segmented = target.size > RANGE_SIZE
+    while output.tell() < target.size:
+        end = min(output.tell() + RANGE_SIZE, target.size)
+        headers = {"Cookie": cookie, "User-Agent": account.USER_AGENT, "Accept-Encoding": "identity"}
+        offset = output.tell()
+        if segmented:
+            headers["Range"] = f"bytes={offset}-{end - 1}"
+        elif offset:
+            headers["Range"] = f"bytes={offset}-"
+        seconds = remaining(deadline)
+        with requests.get(url, headers=headers, allow_redirects=False, verify=True, stream=True,
+                          timeout=(min(10, seconds), min(30, seconds))) as response:
+            if response.headers.get("Content-Encoding", "identity").lower() != "identity":
+                raise RecoveryError("视频响应编码异常，停止写入")
+            if (offset or segmented) and response.status_code == 206:
+                if response.headers.get("Content-Range") != f"bytes {offset}-{end - 1}/{target.size}":
+                    raise RecoveryError("续传响应范围与已下载内容不符")
+                if offset == initial and offset:
+                    print(f"已确认续传位置，保留 {offset} 字节", file=sys.stderr, flush=True)
+            elif response.status_code == 200 and "Content-Range" not in response.headers:
+                end = target.size
+                if offset:
+                    print("服务器返回完整文件，重新校验并从头下载", file=sys.stderr, flush=True)
+                    output.seek(0)
+                    output.truncate()
+                    offset = 0
+                    digest = hashlib.md5(usedforsecurity=False)
+                    milestone, last_size = 10, 0
+            else:
+                raise RecoveryError(f"下载响应状态异常（HTTP {response.status_code}）")
+            length = response.headers.get("Content-Length")
+            if length is not None and file_size_bytes(length) != end - offset:
+                raise RecoveryError("下载响应大小与网盘文件不符")
+            for chunk in response.iter_content(128 * 1024):
+                remaining(deadline)
+                done = output.tell() + len(chunk)
+                if done > end:
+                    raise RecoveryError("下载响应超出预期大小")
+                output.write(chunk)
+                digest.update(chunk)
+                progress = done * 10000 // target.size
+                now = time.monotonic()
+                if progress >= milestone * 100 or now - last_update >= 20:
+                    rate = (done - last_size) / max(now - last_update, 0.001) / 1024
+                    percent = f"{progress / 100:.2f}" if progress < 10000 else "100"
+                    print(f"已下载 {percent}% · {done / 2**20:.2f} MiB / {target.size / 2**20:.2f} MiB · {rate:.1f} KiB/s",
+                          file=sys.stderr, flush=True)
+                    last_update, last_size, milestone = now, done, (progress // 1000 + 1) * 10
+        if output.tell() != end:
+            raise requests.exceptions.ChunkedEncodingError("下载响应提前结束")
     if output.tell() != target.size or digest.hexdigest() != expected:
         raise RecoveryError("下载内容未通过大小和 MD5 校验")
 
 
-def recover(config, suffix, download, *, before_publish=None, deadline=None):
+def copy_checkpoint(checkpoint, target, md5, folder, output, digest, deadline):
+    """仅从本次回执绑定的普通文件读取前缀。绝不猜测或覆盖其他残留文件。"""
+    name = checkpoint.get("part")
+    if (not isinstance(name, str) or not re.fullmatch(r"\.qas-tls-[a-f0-9]{32}\.part", name)
+            or checkpoint.get("md5") != md5 or checkpoint.get("gid") != target.gid
+            or checkpoint.get("fid") != target.fid or checkpoint.get("size") != target.size):
+        raise RecoveryError("续传记录与网盘文件不符")
+    source = folder / name
+    info = source.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or not 0 <= info.st_size <= target.size or os.path.samestat(info, os.fstat(output.fileno()))):
+        raise RecoveryError("续传临时文件类型或大小异常")
+    with open(source, "rb", opener=lambda p, flags: os.open(p, flags | getattr(os, "O_NOFOLLOW", 0))) as saved:
+        if not os.path.samestat(info, os.fstat(saved.fileno())):
+            raise RecoveryError("续传临时文件发生变化")
+        while output.tell() < info.st_size:
+            remaining(deadline)
+            chunk = saved.read(min(1024**2, info.st_size - output.tell()))
+            if not chunk:
+                raise RecoveryError("续传临时文件长度不足")
+            output.write(chunk)
+            digest.update(chunk)
+        if os.fstat(saved.fileno()).st_size != info.st_size:
+            raise RecoveryError("续传临时文件仍在写入")
+    print(f"已重新读取并计算 {info.st_size} 字节的摘要，等待完整文件校验", file=sys.stderr, flush=True)
+    return source, info
+
+
+def recover(config, suffix, download, *, before_publish=None, deadline=None, checkpoint=None, remember=None):
     """成功返回已核对的 Target。deadline 使用 time.monotonic() 的绝对时间。"""
     try:
         if deadline is None:
             deadline = time.monotonic() + recovery_timeout(select_target(config, suffix).size)
         remaining(deadline)
-        return _recover(config, suffix, download, before_publish, deadline)
+        return _recover(config, suffix, download, before_publish, deadline, checkpoint, remember)
     except RecoveryError:
         raise
     except requests.RequestException as exc:
@@ -341,7 +386,7 @@ def recover(config, suffix, download, *, before_publish=None, deadline=None):
         raise RecoveryError(f"恢复检查未通过（{type(exc).__name__}）") from None
 
 
-def _recover(config, suffix, download, before_publish, deadline):
+def _recover(config, suffix, download, before_publish, deadline, checkpoint, remember):
     target = select_target(config, suffix)
     plugin = Aria2(deadline=deadline, **config["plugins"]["aria2"])
     if not plugin.is_active:
@@ -361,10 +406,19 @@ def _recover(config, suffix, download, before_publish, deadline):
     print(f"核对通过，开始下载 {target.size} 字节", file=sys.stderr, flush=True)
     # 独占创建并沿用容器 umask，避免发布后播放器无权读取 0600 的文件。
     temporary = destination.parent / f".qas-tls-{secrets.token_hex(16)}.part"
-    with temporary.open("xb") as output:
+    previous = None
+    retain = False
+    with temporary.open("x+b") as output:
         identity = os.fstat(output.fileno())
         try:
             digest = hashlib.md5(usedforsecurity=False)
+            if automatic and target.from_tls_failure:
+                if checkpoint is not None:
+                    previous = copy_checkpoint(checkpoint, target, link[2], destination.parent, output,
+                                               digest, deadline)
+                elif remember is not None:
+                    remember({"part": temporary.name, "md5": link[2], "gid": target.gid,
+                              "fid": target.fid, "size": target.size})
             for attempt in range(2):
                 try:
                     stream_video(output, account, target, link, deadline, digest)
@@ -375,6 +429,12 @@ def _recover(config, suffix, download, before_publish, deadline):
                         raise
                     print(f"连接中断（{type(exc).__name__}），重新取链后重试一次", file=sys.stderr, flush=True)
                     _, link = fresh_link(account, target, link[2])
+                    # 上一请求可能忽略 Range 并从头开始，按真实临时文件重算摘要。
+                    output.seek(0)
+                    digest = hashlib.md5(usedforsecurity=False)
+                    while chunk := output.read(1024**2):
+                        remaining(deadline)
+                        digest.update(chunk)
             remaining(deadline)
             output.flush()
             os.fsync(output.fileno())
@@ -388,11 +448,25 @@ def _recover(config, suffix, download, before_publish, deadline):
             if check_destination(target) != destination or not os.path.samestat(identity, temporary.lstat()):
                 raise RecoveryError("目标在下载过程中发生变化")
             remaining(deadline)
-            # 同目录硬链接保证目标已存在时发布失败，绝不覆盖旧文件。
-            os.link(temporary, destination, follow_symlinks=False)
+            try:
+                publish_download(temporary, destination)
+            except FileExistsError:
+                raise RecoveryError("目标文件已存在，未覆盖原文件") from None
+            except OSError as exc:
+                retain = True
+                raise RecoveryError(f"共享目录无法安全生成正式文件（错误码 {exc.errno}），已保留校验通过的临时文件") from None
+            if previous:
+                source, info = previous
+                try:
+                    latest = source.lstat()
+                    if (os.path.samestat(info, latest) and info.st_size == latest.st_size
+                            and info.st_mtime_ns == latest.st_mtime_ns):
+                        source.unlink()
+                except OSError:
+                    print("视频已保存，旧续传临时文件未清理", file=sys.stderr, flush=True)
         finally:
             output.close()
-            if temporary.exists() and os.path.samestat(identity, temporary.lstat()):
+            if not retain and temporary.exists() and os.path.samestat(identity, temporary.lstat()):
                 temporary.unlink()
     return target
 

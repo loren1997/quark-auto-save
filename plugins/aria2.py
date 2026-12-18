@@ -847,7 +847,8 @@ class Aria2:
                 "gid": stage[5:21] if stage else uuid.uuid4().hex[:16],
             })
             if isinstance(entry, dict) and entry.get("tls_retry") and entry.get("attempt") == self._max_refreshes:
-                options.update({"split": "1", "max-connection-per-server": "1", "async-dns": "false"})
+                # 保留下载器的 DNS 设置。部分容器关闭异步解析后无法解析下载域名。
+                options.update({"split": "1", "max-connection-per-server": "1"})
         try:
             return self.add_uri([[file_url], options]), True
         except ConnectionError:

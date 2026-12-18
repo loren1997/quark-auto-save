@@ -245,6 +245,41 @@ class RecoveryTests(unittest.TestCase):
         self.queue["aria2.tellStopped"] = []
         self.status_reply = {"error": {"code": 1, "message": f"GID {self.gid} is not found"}}
 
+    def prepare_checkpoint(self, data):
+        self.use_fid_record()
+        prefix = self.folder / (".qas-tls-" + "3" * 32 + ".part")
+        prefix.write_bytes(data)
+        return prefix, dict(part=prefix.name, gid=self.gid, fid=self.saved["fid"],
+                            size=len(self.content), md5=self.direct["md5"])
+
+    def test_auto_recovery_resumes_only_its_bound_prefix(self):
+        prefix, binding = self.prepare_checkpoint(self.content[:5])
+        self.response.status_code = 206
+        self.response.headers = {"Content-Range": "bytes 5-12/13", "Content-Length": "8"}
+        self.response.iter_content.return_value = [self.content[5:]]
+        tls.recover(self.config, self.gid, True, before_publish=lambda: None, checkpoint=binding)
+        self.assertEqual(self.get.call_args.kwargs["headers"]["Range"], "bytes=5-")
+        self.assertEqual(self.path.read_bytes(), self.content)
+        self.assertFalse(prefix.exists())
+
+    def test_checkpoint_on_disk_already_complete_is_checked_without_redownloading(self):
+        prefix, binding = self.prepare_checkpoint(self.content)
+        tls.recover(self.config, self.gid, True, before_publish=lambda: None, checkpoint=binding)
+        self.get.assert_not_called()
+        self.assertEqual(self.path.read_bytes(), self.content)
+        self.assertFalse(prefix.exists())
+
+    def test_checkpoint_rejects_wrong_file_or_corrupt_prefix_and_preserves_original(self):
+        prefix, binding = self.prepare_checkpoint(b"X" * len(self.content))
+        for changes in ({"part": "../" + prefix.name}, {"fid": "other"}, {"gid": "a" * 16},
+                        {"size": 1}, {"md5": "0" * 32}, {}):
+            with self.subTest(changes=changes), self.assertRaises(tls.RecoveryError):
+                tls.recover(self.config, self.gid, True, before_publish=lambda: None,
+                            checkpoint=dict(binding, **changes))
+            self.assertEqual(list(self.folder.iterdir()), [prefix])
+            self.assertEqual(prefix.read_bytes(), b"X" * len(self.content))
+        self.get.assert_not_called()
+
     def test_auto_recovery_with_receipt_rechecks_all_queues_after_history_cleared(self):
         self.use_fid_record()
         self.clear_stopped()
@@ -548,6 +583,14 @@ class RecoveryTests(unittest.TestCase):
             tls.recover(self.config, self.gid, True)
         self.assertNotIn("private", str(error.exception) + self.stderr.getvalue() + self.stdout.getvalue())
         self.assertEqual(list(self.folder.iterdir()), [])
+    def test_failed_publication_keeps_verified_temporary_download(self):
+        with patch.object(tls, "publish_download", side_effect=OSError(22, "private")):
+            with self.assertRaisesRegex(tls.RecoveryError, "错误码 22"):
+                tls.recover(self.config, self.gid, True)
+        self.assertFalse(self.path.exists())
+        temporary, = self.folder.glob(".qas-tls-*.part")
+        self.assertEqual(temporary.read_bytes(), self.content)
+
     def test_atomic_no_replace_when_destination_appears(self):
         link = os.link
 

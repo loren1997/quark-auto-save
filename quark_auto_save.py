@@ -3647,7 +3647,8 @@ def _can_recover_tls(task, key, record):
     settings = task.get("addition", {}).get("aria2", {})
     if not settings.get("auto_download", True) or settings.get("pause"):
         return False
-    if (not isinstance(record, dict) or not isinstance(record.get("fid"), str) or not record["fid"]
+    if (not isinstance(record, dict) or record.get("cancelled") or record.get("confirmed")
+            or not isinstance(record.get("fid"), str) or not record["fid"]
             or not isinstance(record.get("name"), str) or not is_video_file({"file_name": record["name"]})
             or not file_size_bytes(record.get("size"))
             or not isinstance(record.get("gid"), str) or not re.fullmatch(r"[a-fA-F0-9]{16}", record["gid"])):
@@ -3667,15 +3668,22 @@ def next_tls_recovery(config):
         return None
     for task in config.get("tasklist", []):
         for key, record in task.get("aria2_tls_failures", {}).items():
-            # V3.13.27 的运行若被容器重建中断，只留下 attempted_at。独立恢复锁
-            # 释放后允许新版本重新核对一次，明确失败的记录仍需手动重试。
+            # 旧版没有 attempt_timeout 时可重新领取。新版仅允许已绑定临时文件的
+            # 记录在恢复进程意外退出后续传一次。运行管理器和子进程分别持有互斥锁。
             if (_can_recover_tls(task, key, record) and not record.get("failed")
-                    and "attempt_timeout" not in record):
+                    and ("attempt_timeout" not in record or
+                         (isinstance(record.get("checkpoint"), dict) and not record.get("resumed")))):
                 return task, key, record
     return None
 
 
 def recover_tls_download(config_path):
+    # 管理进程意外退出时，仍须等正在写入的下载子进程释放锁。
+    with Config.locked(os.fspath(config_path) + ".tls-worker"):
+        return _recover_tls_download(config_path)
+
+
+def _recover_tls_download(config_path):
     from scripts.recover_aria2_tls import RecoveryError, recover, recovery_timeout
 
     with Config.locked(config_path):
@@ -3685,6 +3693,9 @@ def recover_tls_download(config_path):
             return True
         task, key, record = selected
         interrupted = "attempted_at" in record
+        checkpoint = record.get("checkpoint")
+        if checkpoint is not None:
+            record["resumed"] = True
         record["attempted_at"] = time.time()
         record["attempt_timeout"] = recovery_timeout(file_size_bytes(record["size"]))
         Config.write_json(config_path, config)
@@ -3694,9 +3705,21 @@ def recover_tls_download(config_path):
                    if other.get("aria2_tls_failures", {}).get(key) == record]
         return matches[0] if len(matches) == 1 else None
 
+    def remember(binding):
+        with Config.locked(config_path):
+            current = Config.read_json(config_path)
+            other = claimed_task(current)
+            if not other or not _can_recover_tls(other, key, record):
+                raise RecoveryError("下载记录已变化，停止写入")
+            record["checkpoint"] = binding
+            other["aria2_tls_failures"][key] = record
+            Config.write_json(config_path, current)
+
     name = record["name"]
     report_progress("download", task=task.get("taskname", ""), source="HTTPS 下载恢复", query=name)
-    if interrupted:
+    if checkpoint is not None:
+        print("上次恢复已中断，正在核对已绑定的临时文件和网盘摘要")
+    elif interrupted:
         print("上版恢复任务已中断，重新核对，不复用旧版临时文件")
     print(f"HTTPS 下载恢复：正在核对 {name}，GID 尾号 {record['gid'][-5:]}")
     try:
@@ -3715,6 +3738,7 @@ def recover_tls_download(config_path):
                     raise RecoveryError("任务、账号或下载状态已变化，停止写入")
 
             target = recover(config, record["gid"], True, before_publish=before_publish,
+                             checkpoint=checkpoint, remember=remember,
                              deadline=time.monotonic() + record["attempt_timeout"])
             current = Config.read_json(config_path)
             other = claimed_task(current)

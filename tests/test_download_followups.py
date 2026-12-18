@@ -157,6 +157,26 @@ class DownloadFollowupTests(unittest.TestCase):
             self.assertTrue(qas.recover_tls_download(self.path))
             recover.assert_called_once()
 
+    def test_interrupted_bound_checkpoint_is_reclaimed_only_once(self):
+        self.prepare_tls()
+        binding = {"part": ".qas-tls-" + "1" * 32 + ".part", "gid": self.gid,
+                   "fid": "f", "md5": "a" * 32, "size": 20}
+
+        def interrupted(config, gid, download, *, before_publish, deadline, checkpoint, remember):
+            if checkpoint is None:
+                remember(binding)
+            else:
+                self.assertEqual(checkpoint, binding)
+            raise SystemExit(1)
+
+        with patch.object(tls, "recover", side_effect=interrupted) as recover:
+            for attempt in range(2):
+                self.assertIsNotNone(qas.next_tls_recovery(qas.Config.read_json(self.path)))
+                with self.assertRaises(SystemExit):
+                    qas.recover_tls_download(self.path)
+            self.assertIsNone(qas.next_tls_recovery(qas.Config.read_json(self.path)))
+            self.assertEqual(recover.call_count, 2)
+
     def test_recovery_failure_is_claimed_once_and_does_not_leak_exception(self):
         self.prepare_tls()
         with patch.object(tls, "recover", side_effect=RuntimeError("secret text")) as recover, \
@@ -175,7 +195,7 @@ class DownloadFollowupTests(unittest.TestCase):
     def test_config_changes_while_streaming_prevent_publication(self):
         self.prepare_tls()
 
-        def change(config, gid, download, *, before_publish, deadline):
+        def change(config, gid, download, *, before_publish, deadline, checkpoint, remember):
             current = qas.Config.read_json(self.path)
             self.assertIsNone(qas.next_tls_recovery(current))
             current["tasklist"][0]["addition"]["aria2"]["save_path"] = "changed"
