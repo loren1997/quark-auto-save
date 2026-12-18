@@ -141,7 +141,8 @@ class Aria2TlsRecoveryTests(unittest.TestCase):
             self.task["aria2_tls_failures"] = {self.key: failed.copy()}
             self.plugin.run(self.task, account=self.account, manual_latest=dict(self.latest, **change))
             self.assertEqual(self.task["aria2_tls_failures"][self.key], failed)
-        for state in ({}, {"attempted_at": 2400.0}, {"attempted_at": 9999.0}):
+        for state in ({}, {"attempted_at": 2400.0}, {"attempted_at": 9999.0},
+                      {"attempted_at": 1000.0, "attempt_timeout": 50000}):
             receipt = dict(self.receipt, **state)
             self.task["aria2_tls_failures"] = {self.key: receipt.copy()}
             self.plugin.run(self.task, account=self.account, manual_latest=self.latest)

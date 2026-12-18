@@ -11,6 +11,83 @@ from scripts import recover_aria2_tls as tls
 
 
 class RecoveryTransportTests(unittest.TestCase):
+    @staticmethod
+    def response(http_status, **body):
+        response = tls.requests.Response()
+        response.status_code = http_status
+        response._content = json.dumps(body).encode()
+        return response
+
+    def test_cloud_reads_retry_transient_errors_without_reusing_bad_response(self):
+        client = tls.Quark("token=private")
+        client.deadline = tls.time.monotonic() + 60
+        with patch.object(tls.requests, "request") as request, patch.object(tls.time, "sleep") as sleep, \
+                patch("sys.stderr", new_callable=io.StringIO) as logs, patch("sys.stdout", new_callable=io.StringIO) as out:
+            request.side_effect = [
+                tls.requests.Timeout("private"),
+                self.response(502, code=123, message="private", data=[{"download_url": "private"}]),
+                self.response(200, code=0, data=[{"fid": "source"}]),
+            ]
+            data, _ = client.download(["source"])
+            self.assertEqual(data["data"], [{"fid": "source"}])
+            self.assertEqual(sleep.call_args_list, [call(0.5), call(1.0)])
+            self.assertEqual(request.call_count, 3)
+            for attempt in request.call_args_list:
+                self.assertTrue(attempt.kwargs["verify"])
+                self.assertFalse(attempt.kwargs["allow_redirects"])
+                self.assertEqual(attempt.kwargs["json"], {"fids": ["source"]})
+            self.assertIn("夸克下载信息读取（网络请求异常", logs.getvalue())
+            self.assertIn("HTTP=502，业务码=123", logs.getvalue())
+            self.assertNotIn("private", logs.getvalue() + out.getvalue())
+
+    def test_cloud_directory_retry_limit_and_stage_diagnostics(self):
+        client = tls.Quark("token=private")
+        client.deadline = tls.time.monotonic() + 60
+        for read, stage in ((lambda: client.get_fids(["/cartoon"]), "夸克保存目录定位"),
+                            (lambda: client.ls_dir("folder"), "夸克目录列表读取")):
+            with self.subTest(stage=stage), patch.object(tls.requests, "request") as request, \
+                    patch.object(tls.time, "sleep") as sleep, patch("sys.stderr", new_callable=io.StringIO) as logs:
+                request.return_value = self.response(503, status=503, code=201, message="private")
+                with self.assertRaisesRegex(tls.RecoveryError, stage + "失败.*HTTP=503，状态=503，业务码=201") as err:
+                    read()
+                self.assertEqual(request.call_count, 3)
+                self.assertEqual(sleep.call_args_list, [call(0.5), call(1.0)])
+                self.assertNotIn("private", logs.getvalue() + str(err.exception))
+
+    def test_cloud_denials_and_malformed_codes_are_never_retried_or_logged_raw(self):
+        client = tls.Quark("token=private")
+        client.deadline = tls.time.monotonic() + 60
+        limited = self.response(503, code=1)
+        limited.headers["Retry-After"] = "60"
+        for response in (self.response(401, code=1), self.response(403, code=1),
+                         self.response(429, code=1), self.response(503, status=429, code=1),
+                         limited, self.response(503, code="429"),
+                         self.response(503, code=403), self.response(500, code=1, message="登录失败 private"),
+                         self.response(500, code=1, message="访问频繁 private"),
+                         self.response(200, status=403, code=0), self.response(200, code=False),
+                         self.response(200, status="private", code="private", message="private")):
+            with self.subTest(http=response.status_code), patch.object(tls.requests, "request", return_value=response) as request, \
+                    patch.object(tls.time, "sleep") as sleep:
+                with self.assertRaises(tls.RecoveryError) as error:
+                    client.get_fids(["/cartoon"])
+                self.assertNotIn("private", str(error.exception))
+                request.assert_called_once()
+                sleep.assert_not_called()
+
+    def test_cloud_reads_enforce_deadline_and_reject_other_endpoints(self):
+        client = tls.Quark("token=private")
+        client.deadline = 10
+        with patch.object(tls.requests, "request", return_value=self.response(504, code=1)) as request, \
+                patch.object(tls.time, "sleep") as sleep, patch.object(tls.time, "monotonic", return_value=9.75):
+            with self.assertRaises(tls.RecoveryError):
+                client._send_request("POST", client.BASE_URL + "/1/clouddrive/file")
+            request.assert_not_called()
+            with self.assertRaisesRegex(tls.RecoveryError, "夸克下载信息读取失败"):
+                client.download(["source"])
+            request.assert_called_once()
+            self.assertEqual(request.call_args.kwargs["timeout"], (0.25, 0.25))
+            sleep.assert_not_called()
+
     def test_rpc_and_cloud_requests_verify_certificates_and_reject_redirects(self):
         deadline = tls.time.monotonic() + 60
         with patch.object(tls.requests, "post") as post:
@@ -361,6 +438,36 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(self.run_cli("--download"), 0)
         self.assertEqual(self.path.read_bytes(), self.content)
         self.assertEqual(self.get.call_args.args[0], updated["download_url"])
+        self.assertEqual(self.get.call_args.kwargs["headers"]["Range"], "bytes=5-")
+        self.assertIn("从头下载", self.stderr.getvalue())
+
+    def test_retry_resumes_only_a_verified_range_and_hashes_the_whole_file(self):
+        def partial():
+            yield self.content[:5]
+            raise tls.requests.ConnectionError("private")
+
+        for start, rest in ((4, self.content[5:]), (5, b"x" * 8), (5, self.content[5:])):
+            first = Mock()
+            first.__enter__ = Mock(return_value=self.response)
+            first.__exit__ = Mock(return_value=False)
+            self.response.iter_content.return_value = partial()
+            second = Mock()
+            second.__enter__ = Mock(return_value=second)
+            second.__exit__ = Mock(return_value=False)
+            second.status_code = 206
+            second.headers = {"Content-Range": f"bytes {start}-12/13", "Content-Length": "8"}
+            second.iter_content.return_value = [rest]
+            self.get.side_effect = [first, second]
+            with self.subTest(start=start, rest=rest):
+                if start != 5 or rest != self.content[5:]:
+                    with self.assertRaises(tls.RecoveryError):
+                        tls.recover(self.config, self.gid, True)
+                    self.assertEqual(list(self.folder.iterdir()), [])
+                else:
+                    tls.recover(self.config, self.gid, True)
+                    self.assertEqual(self.path.read_bytes(), self.content)
+                    self.assertIn("保留 5 字节", self.stderr.getvalue())
+                self.assertEqual(self.get.call_args.kwargs["headers"]["Range"], "bytes=5-")
 
     def test_changed_hash_on_retry_does_not_publish(self):
         self.use_fid_record()
@@ -414,8 +521,26 @@ class RecoveryTests(unittest.TestCase):
 
             self.response.iter_content.return_value = slow()
             tls.recover(self.config, self.gid, True, deadline=200)
-        self.assertIn("已下载 7%", self.stderr.getvalue())
-        self.assertIn("已下载 15%", self.stderr.getvalue())
+        self.assertIn("已下载 7.69%", self.stderr.getvalue())
+        self.assertIn("已下载 15.38%", self.stderr.getvalue())
+
+    def test_sub_percent_progress_and_slow_transfer_budget(self):
+        self.assertEqual(tls.recovery_timeout(1), 7200)
+        self.assertGreater(tls.recovery_timeout(3 * 1024**3), 12 * 3600)
+        self.assertEqual(tls.recovery_timeout(10**12), 24 * 3600)
+        target = tls.replace(tls.select_target(self.config, self.gid), size=2**30)
+        self.response.headers = {}
+        with patch.object(tls.time, "monotonic", return_value=100) as clock:
+            def slow():
+                clock.return_value = 121
+                yield b"v" * 2150400
+                raise tls.requests.Timeout()
+
+            self.response.iter_content.return_value = slow()
+            with self.assertRaises(tls.requests.Timeout):
+                tls.stream_video(io.BytesIO(), self.account, target, (self.direct["download_url"], "", ""), 500,
+                                 hashlib.md5(usedforsecurity=False))
+        self.assertIn("已下载 0.20% · 2.05 MiB / 1024.00 MiB · 100.0 KiB/s", self.stderr.getvalue())
 
     def test_recovery_api_does_not_expose_exception_details(self):
         self.get.side_effect = tls.requests.Timeout("https://private.test/?token=private")

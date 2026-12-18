@@ -92,7 +92,8 @@ class BackgroundRunTests(RunFixture):
             started, run = manager.start({}, trigger="https_recovery")
             self.assertTrue(started)
             result = self.finish(manager, run["id"])
-            self.assertEqual(timer.call_args.args[0], 7500)
+            from scripts.recover_aria2_tls import recovery_timeout
+            self.assertEqual(timer.call_args.args[0], recovery_timeout(10**12) + 300)
         self.assertEqual(result["status"], "succeeded")
         self.assertEqual((result["trigger"], result["task"]), ("https_recovery", "HTTPS 下载恢复"))
         self.assertEqual((result["stage"], result["source"], result["query"]), ("download", "HTTPS", "[已隐藏]"))

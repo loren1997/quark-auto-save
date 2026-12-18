@@ -72,6 +72,7 @@ def main():
     detail_started = threading.Event()
     release_detail = threading.Event()
     extra_lines = []
+    recovery_lines = []
 
     def fake_runs():
         if request.method == "GET":
@@ -103,6 +104,8 @@ def main():
         elif record["status"] == "succeeded":
             lines.append("测试转存完成，Aria2 已接收下载任务")
             lines.extend(extra_lines)
+        if record["trigger"] == "https_recovery":
+            lines = list(recovery_lines)
         after = int(request.args.get("after", "0"))
         if hold_detail.is_set():
             hold_detail.clear()
@@ -385,6 +388,41 @@ def main():
                 page.reload()
                 page.locator("a.nav-link").filter(has_text="运行日志").click()
                 page.get_by_role("heading", name="订阅队列（1）", exact=True).wait_for()
+                # Recovery progress is derived from complete log lines, including legacy runs.
+                recovery = dict(records[0], id="f" * 32, trigger="https_recovery", task="HTTPS 下载恢复",
+                                status="running", stage="download", discovery_id="", query="示例.mp4")
+                records.insert(0, recovery)
+                recovery_lines.append("已下载 0%")
+                page.wait_for_function("!app.runsLoading")
+                page.evaluate("app.refreshRuns()")
+                page.locator("#run-history").select_option(recovery["id"])
+                assert page.locator("#run-history option:checked").inner_text().count("HTTPS 下载恢复") == 1
+                bar = page.get_by_role("progressbar", name="HTTPS 文件接收进度")
+                bar.wait_for()
+                assert bar.get_attribute("aria-valuenow") == "0"
+                assert page.evaluate("!!app.transferRun")
+                for other in records[1:]:
+                    if other["status"] in ("queued", "running"):
+                        other["status"] = "succeeded"
+                page.evaluate("app.refreshRuns()")
+                page.wait_for_function("!app.transferRun && app.backgroundRun?.trigger === 'https_recovery'")
+                recovery_lines.extend(["已下载 0.23% · 6.77 MiB / 2893.13 MiB · 125.5 KiB/s", "已下载 99% · 残缺"])
+                page.evaluate("app.refreshRuns()")
+                view = page.locator("#https-recovery-progress")
+                view.get_by_text("125.5 KiB/s").wait_for()
+                assert "6.77 MiB / 2893.13 MiB" in view.inner_text()
+                assert bar.get_attribute("aria-valuenow") == "0.23"
+                page.set_viewport_size({"width": 390, "height": 844})
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+                recovery_lines.append("已下载 100% · 2893.13 MiB / 2893.13 MiB · 2020.0 KiB/s")
+                page.evaluate("app.refreshRuns()")
+                view.get_by_text("正在核对文件", exact=False).wait_for()
+                assert "已保存" not in view.inner_text()
+                recovery_lines.append("HTTPS 下载恢复：已通过大小和 MD5 校验，已保存到 /downloads/cartoon/示例.mp4")
+                recovery.update(status="succeeded", stage="finish", query="")
+                page.evaluate("app.refreshRuns()")
+                view.get_by_text("文件已保存", exact=False).wait_for()
+                assert "已下载 0%" in page.get_by_label("运行日志内容").inner_text()
                 assert not errors, errors
                 browser.close()
             print("UI smoke passed: merged animation sources, separate TV dramas, weekday filtering and empty days, original subscription IDs, cached and refreshed calendars, subscription queue, task controls, mobile, run history and settings")

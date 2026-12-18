@@ -3667,13 +3667,16 @@ def next_tls_recovery(config):
         return None
     for task in config.get("tasklist", []):
         for key, record in task.get("aria2_tls_failures", {}).items():
-            if _can_recover_tls(task, key, record) and "attempted_at" not in record and not record.get("failed"):
+            # V3.13.27 的运行若被容器重建中断，只留下 attempted_at。独立恢复锁
+            # 释放后允许新版本重新核对一次，明确失败的记录仍需手动重试。
+            if (_can_recover_tls(task, key, record) and not record.get("failed")
+                    and "attempt_timeout" not in record):
                 return task, key, record
     return None
 
 
 def recover_tls_download(config_path):
-    from scripts.recover_aria2_tls import RecoveryError, recover
+    from scripts.recover_aria2_tls import RecoveryError, recover, recovery_timeout
 
     with Config.locked(config_path):
         config = Config.read_json(config_path)
@@ -3681,7 +3684,9 @@ def recover_tls_download(config_path):
         if not selected:
             return True
         task, key, record = selected
+        interrupted = "attempted_at" in record
         record["attempted_at"] = time.time()
+        record["attempt_timeout"] = recovery_timeout(file_size_bytes(record["size"]))
         Config.write_json(config_path, config)
 
     def claimed_task(current):
@@ -3691,6 +3696,8 @@ def recover_tls_download(config_path):
 
     name = record["name"]
     report_progress("download", task=task.get("taskname", ""), source="HTTPS 下载恢复", query=name)
+    if interrupted:
+        print("上版恢复任务已中断，重新核对，不复用旧版临时文件")
     print(f"HTTPS 下载恢复：正在核对 {name}，GID 尾号 {record['gid'][-5:]}")
     try:
         # 网络传输不占配置锁。最后核对、发布本地文件和写入完成记录期间阻止并发配置修改。
@@ -3708,7 +3715,7 @@ def recover_tls_download(config_path):
                     raise RecoveryError("任务、账号或下载状态已变化，停止写入")
 
             target = recover(config, record["gid"], True, before_publish=before_publish,
-                             deadline=time.monotonic() + 7200)
+                             deadline=time.monotonic() + record["attempt_timeout"])
             current = Config.read_json(config_path)
             other = claimed_task(current)
             del other["aria2_tls_failures"][key]

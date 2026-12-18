@@ -18,7 +18,8 @@ import uuid
 STAGES = {"start", "signin", "task", "search", "verify", "gap", "transfer", "rename", "download", "finish"}
 ACTIVE = {"queued", "running"}
 RUN_GATE, RECOVERY_GATE = ".active.lock", ".recovery.lock"
-RECOVERY_TIMEOUT = 7500
+# 主程序按文件大小限制传输，最长 24 小时，另预留校验及退出时间。
+RECOVERY_TIMEOUT = 24 * 3600 + 300
 ID_PATTERN = re.compile(r"[a-f0-9]{32}")
 MAX_QUEUED, MAX_LINES, MAX_BYTES = 20, 1000, 512 * 1024
 SUMMARY_FIELDS = {"id", "status", "trigger", "task", "stage", "source", "query", "discovery_id",

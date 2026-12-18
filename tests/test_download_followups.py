@@ -140,6 +140,23 @@ class DownloadFollowupTests(unittest.TestCase):
         self.assertEqual(saved["tasklist"][0]["aria2_pending"], {"unrelated": "/cartoon/其他.mp4"})
         self.add.assert_not_called()
 
+    def test_interrupted_legacy_receipt_gets_only_one_size_aware_attempt(self):
+        self.prepare_tls()
+        self.receipt.update(attempted_at=1000.0, size=3 * 1024**3, failed=True)
+        self.assertIsNone(qas.next_tls_recovery(self.config))
+        self.receipt.pop("failed")
+        qas.Config.write_json(self.path, self.config)
+        with patch.object(tls, "recover", side_effect=tls.RecoveryError("停止")) as recover:
+            self.assertFalse(qas.recover_tls_download(self.path))
+            saved = qas.Config.read_json(self.path)
+            receipt = saved["tasklist"][0]["aria2_tls_failures"][self.key]
+            self.assertGreater(receipt["attempt_timeout"], 8 * 3600)
+            self.assertGreater(recover.call_args.kwargs["deadline"], qas.time.monotonic() + 8 * 3600)
+            receipt.pop("failed")
+            self.assertIsNone(qas.next_tls_recovery(saved))
+            self.assertTrue(qas.recover_tls_download(self.path))
+            recover.assert_called_once()
+
     def test_recovery_failure_is_claimed_once_and_does_not_leak_exception(self):
         self.prepare_tls()
         with patch.object(tls, "recover", side_effect=RuntimeError("secret text")) as recover, \

@@ -57,13 +57,63 @@ class Aria2(_Aria2):
 
 
 class Quark(_Quark):
+    _read_stages = {
+        ("POST", _Quark.BASE_URL + "/1/clouddrive/file/info/path_list"): "夸克保存目录定位",
+        ("GET", _Quark.BASE_URL + "/1/clouddrive/file/sort"): "夸克目录列表读取",
+        ("POST", _Quark.BASE_URL + "/1/clouddrive/file/download"): "夸克下载信息读取",
+    }
+
+    @staticmethod
+    def _read_error(response):
+        try:
+            data = response.json()
+        except ValueError:
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        http, status, code = response.status_code, data.get("status"), data.get("code")
+        if http == 200 and data.get("status", 200) == 200 and type(code) is int and code == 0:
+            return "", False
+
+        # 只记录受限数值和固定分类，不能打印接口原文或下载地址。
+        codes = [f"{label}={n}" for label, n in (("HTTP", http), ("状态", status), ("业务码", code))
+                 if type(n) is int and abs(n) < 10**8]
+        message = str(data.get("message", "")).lower()
+        retry = False
+        if (any(n in (401, 403, "401", "403") for n in (http, status, code))
+                or re.search(r"登录|登陆|认证|权限|未授权|login|auth|invalid token", message)):
+            reason = "登录失效或权限不足"
+        elif (any(n in (429, "429") for n in (http, status, code)) or isinstance(response.headers.get("Retry-After"), str)
+              or re.search(r"限流|频繁|验证码|风控|captcha|too many|rate limit", message)):
+            reason = "访问受限"
+        elif any(type(n) is int and 300 <= n < 500 and n != 408 for n in (http, status)):
+            reason = "请求被拒绝或重定向"
+        elif http == 500 and message == "request error":
+            # 父类将请求异常包装为固定的 500 响应。
+            reason, retry = "网络请求异常", True
+        elif any(n in (408, 500, 502, 503, 504) for n in (http, status)):
+            reason, retry = "接口暂不可用", True
+        else:
+            reason = "接口拒绝请求" if type(code) is int and code else "响应格式异常"
+        return "，".join([reason, *codes]), retry
+
     def _send_request(self, method, url, **kwargs):
-        seconds = remaining(self.deadline)
-        response = super()._send_request(method, url, verify=True, allow_redirects=False,
-                                         timeout=(min(5, seconds), min(15, seconds)), **kwargs)
-        if response.status_code != 200 or response.json().get("code") != 0:
-            raise RecoveryError("夸克接口读取失败，请检查账号和网络")
-        return response
+        stage = self._read_stages.get((method, url))
+        if not stage:
+            raise RecoveryError("恢复只允许读取夸克目录和下载信息")
+        for attempt in range(3):
+            seconds = remaining(self.deadline)
+            response = super()._send_request(method, url, verify=True, allow_redirects=False,
+                                             timeout=(min(5, seconds), min(15, seconds)), **kwargs)
+            reason, retry = self._read_error(response)
+            seconds = remaining(self.deadline)
+            if not reason:
+                return response
+            delay = 0.5 * 2 ** attempt
+            if not retry or attempt == 2 or seconds <= delay:
+                raise RecoveryError(f"{stage}失败（{reason}）")
+            print(f"{stage}（{reason}），重试 {attempt + 1}/2", file=sys.stderr, flush=True)
+            time.sleep(delay)
 
 
 @dataclass(frozen=True)
@@ -221,37 +271,64 @@ def fresh_link(account, target, expected_md5=None):
     return replace(target, fid=str(fid)), (url, cookie or account.cookie, md5)
 
 
-def stream_video(output, account, target, link, deadline):
+def recovery_timeout(size):
+    # 给大文件预留低速传输时间，独立的连接与读取超时仍会中断无响应请求。
+    return min(24 * 3600, 7200 + (size // (48 * 1024)))
+
+
+def stream_video(output, account, target, link, deadline, digest):
     url, cookie, expected = link
     headers = {"Cookie": cookie, "User-Agent": account.USER_AGENT, "Accept-Encoding": "identity"}
-    digest = hashlib.md5(usedforsecurity=False)
+    offset = output.tell()
+    if offset:
+        headers["Range"] = f"bytes={offset}-"
     seconds = remaining(deadline)
-    last_update, milestone = time.monotonic(), 10
     with requests.get(url, headers=headers, allow_redirects=False, verify=True, stream=True,
                       timeout=(min(10, seconds), min(30, seconds))) as response:
+        if response.headers.get("Content-Encoding", "identity").lower() != "identity":
+            raise RecoveryError("视频响应编码异常，停止写入")
+        if offset and response.status_code == 206:
+            if response.headers.get("Content-Range") != f"bytes {offset}-{target.size - 1}/{target.size}":
+                raise RecoveryError("续传响应范围与已下载内容不符")
+            print(f"已确认续传位置，保留 {offset} 字节", file=sys.stderr, flush=True)
+        elif response.status_code == 200 and "Content-Range" not in response.headers:
+            if offset:
+                print("服务器返回完整文件，重新校验并从头下载", file=sys.stderr, flush=True)
+                output.seek(0)
+                output.truncate()
+                offset = 0
+                digest = hashlib.md5(usedforsecurity=False)
+        else:
+            raise RecoveryError(f"下载响应状态异常（HTTP {response.status_code}）")
         length = response.headers.get("Content-Length")
-        if response.status_code != 200 or (length is not None and file_size_bytes(length) != target.size):
-            raise RecoveryError("下载响应状态或大小异常")
-        for chunk in response.iter_content(256 * 1024):
+        if length is not None and file_size_bytes(length) != target.size - offset:
+            raise RecoveryError("下载响应大小与网盘文件不符")
+        last_update, last_size = time.monotonic(), offset
+        milestone = (offset * 10 // target.size + 1) * 10
+        for chunk in response.iter_content(128 * 1024):
             remaining(deadline)
-            if output.tell() + len(chunk) > target.size:
+            done = output.tell() + len(chunk)
+            if done > target.size:
                 raise RecoveryError("下载响应超出预期大小")
             output.write(chunk)
             digest.update(chunk)
-            progress = output.tell() * 100 // target.size
+            progress = done * 10000 // target.size
             now = time.monotonic()
-            if progress >= milestone or now - last_update >= 20:
-                print(f"已下载 {progress}%", file=sys.stderr, flush=True)
-                last_update, milestone = now, (progress // 10 + 1) * 10
+            if progress >= milestone * 100 or now - last_update >= 20:
+                rate = (done - last_size) / max(now - last_update, 0.001) / 1024
+                percent = f"{progress / 100:.2f}" if progress < 10000 else "100"
+                print(f"已下载 {percent}% · {done / 2**20:.2f} MiB / {target.size / 2**20:.2f} MiB · {rate:.1f} KiB/s",
+                      file=sys.stderr, flush=True)
+                last_update, last_size, milestone = now, done, (progress // 1000 + 1) * 10
     if output.tell() != target.size or digest.hexdigest() != expected:
         raise RecoveryError("下载内容未通过大小和 MD5 校验")
 
 
 def recover(config, suffix, download, *, before_publish=None, deadline=None):
     """成功返回已核对的 Target。deadline 使用 time.monotonic() 的绝对时间。"""
-    if deadline is None:
-        deadline = time.monotonic() + 7200
     try:
+        if deadline is None:
+            deadline = time.monotonic() + recovery_timeout(select_target(config, suffix).size)
         remaining(deadline)
         return _recover(config, suffix, download, before_publish, deadline)
     except RecoveryError:
@@ -287,17 +364,16 @@ def _recover(config, suffix, download, before_publish, deadline):
     with temporary.open("xb") as output:
         identity = os.fstat(output.fileno())
         try:
+            digest = hashlib.md5(usedforsecurity=False)
             for attempt in range(2):
                 try:
-                    stream_video(output, account, target, link, deadline)
+                    stream_video(output, account, target, link, deadline, digest)
                     break
                 except requests.RequestException as exc:
                     remaining(deadline)
-                    if attempt:
+                    if attempt or output.tell() >= target.size:
                         raise
                     print(f"连接中断（{type(exc).__name__}），重新取链后重试一次", file=sys.stderr, flush=True)
-                    output.seek(0)
-                    output.truncate()
                     _, link = fresh_link(account, target, link[2])
             remaining(deadline)
             output.flush()

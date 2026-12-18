@@ -132,7 +132,7 @@
             <div v-if="runs.length" class="form-group">
               <label for="run-history">运行记录</label>
               <select id="run-history" class="form-control" :value="selectedRunId" @change="selectRun($event.target.value)">
-                <option v-for="run in runs" :key="run.id" :value="run.id">{{ run.created_at | ts2date }} · {{ runTriggerLabel(run.trigger) }} · {{ run.task || '全部任务' }} · {{ runStatusLabel(run.status) }}</option>
+                <option v-for="run in runs" :key="run.id" :value="run.id">{{ run.created_at | ts2date }} · {{ runHistoryLabel(run) }} · {{ runStatusLabel(run.status) }}</option>
               </select>
             </div>
             <div v-if="runDetail" class="card mb-3">
@@ -145,12 +145,29 @@
                   <strong>当前位置：</strong>{{ runStageLabel(runDetail) }}
                   <span v-if="isRunActive(runDetail)" class="spinner-border spinner-border-sm ml-1" aria-hidden="true"></span>
                 </div>
-                <div v-if="isRunActive(runDetail) && runDetail.source"><strong>当前来源：</strong>{{ runDetail.source }}</div>
+                <div v-if="isRunActive(runDetail) && runDetail.source && runDetail.source !== runDetail.task"><strong>当前来源：</strong>{{ runDetail.source }}</div>
                 <div v-if="isRunActive(runDetail) && runDetail.query" style="overflow-wrap: anywhere;"><strong>当前查询或文件：</strong>{{ runDetail.query }}</div>
                 <div class="small text-muted mt-2">开始：{{ (runDetail.started_at || runDetail.created_at) | ts2date }}<span v-if="runDetail.finished_at"> · 结束：{{ runDetail.finished_at | ts2date }}</span></div>
                 <div v-if="runDetail.error" class="alert alert-warning mt-3 mb-0">{{ runDetail.error }}</div>
                 <div v-if="runDetail.warning" class="alert alert-warning mt-3 mb-0">本轮日志包含失败或未完成项，请查看下方具体原因。</div>
-                <p v-if="runDetail.trigger === 'https_recovery'" class="small text-muted mb-0 mt-2">恢复由主程序直接下载，AriaNg 不显示这次进度。下方日志显示校验结果和保存位置。</p>
+                <div v-if="runDetail.trigger === 'https_recovery'" class="mt-3">
+                  <div v-if="recoveryProgress" id="https-recovery-progress">
+                    <div class="d-flex flex-wrap justify-content-between align-items-baseline mb-1" role="status" aria-atomic="true">
+                      <strong class="mr-2">已接收 {{ recoveryProgress.percent }}%</strong>
+                      <span v-if="recoveryProgress.saved" class="text-success">大小和 MD5 校验通过，文件已保存</span>
+                      <span v-else-if="isRunActive(runDetail) && recoveryProgress.percent === 100">正在核对文件，等待保存结果</span>
+                      <span v-else-if="isRunActive(runDetail) && recoveryProgress.speed">{{ recoveryProgress.speed }}</span>
+                    </div>
+                    <div class="progress" role="progressbar" aria-label="HTTPS 文件接收进度"
+                         aria-valuemin="0" aria-valuemax="100" :aria-valuenow="recoveryProgress.percent">
+                      <div class="progress-bar"
+                           :class="{'bg-success': recoveryProgress.saved, 'bg-warning': !isRunActive(runDetail) && !recoveryProgress.saved}"
+                           :style="{width: recoveryProgress.percent + '%'}"></div>
+                    </div>
+                    <div v-if="recoveryProgress.amount" class="small mt-1">{{ recoveryProgress.amount }}</div>
+                  </div>
+                  <p class="small text-muted mb-0 mt-2">AriaNg 中的 0 B 错误记录来自原下载。主程序独立恢复文件，校验结果和保存位置见下方日志。</p>
+                </div>
                 <p v-else-if="runDetail.status === 'succeeded'" class="small text-muted mb-0 mt-2">本轮已结束，请查看下方的补集、转存和下载提交结果。</p>
               </div>
             </div>
@@ -540,7 +557,7 @@
                       </div>
                     </div>
                     <div class="card-footer bg-white">
-                      <button type="button" class="btn btn-primary btn-block" :disabled="!!subscribing || isSubscribed(item) || !!discoveryRun(item) || isPendingSubscription(item)" @click="subscribeDiscovery(item)">{{ isSubscribed(item) ? '已订阅' : discoveryRun(item) ? runStatusLabel(discoveryRun(item).status) : isPendingSubscription(item) ? '等待自动查找' : subscribing === item.id ? '正在加入…' : backgroundRun ? '加入订阅队列' : '一键订阅并转存' }}</button>
+                      <button type="button" class="btn btn-primary btn-block" :disabled="!!subscribing || isSubscribed(item) || !!discoveryRun(item) || isPendingSubscription(item)" @click="subscribeDiscovery(item)">{{ isSubscribed(item) ? '已订阅' : discoveryRun(item) ? runStatusLabel(discoveryRun(item).status) : isPendingSubscription(item) ? '等待自动查找' : subscribing === item.id ? '正在加入…' : transferRun ? '加入订阅队列' : '一键订阅并转存' }}</button>
                     </div>
                   </article>
                 </div>
@@ -595,8 +612,8 @@
                   <div class="col-auto">
                     <button type="button" class="btn btn-outline-primary btn-sm" @click="copyTaskToClipboard(index)" title="复制任务参数到粘贴板"><i class=" bi bi-clipboard-check-fill"></i></button>
                     <button class="btn btn-warning btn-sm" v-if="task.shareurl_ban" :title="task.shareurl_ban" disabled><i class="bi bi-exclamation-triangle-fill"></i></button>
-                    <button type="button" class="btn btn-outline-primary btn-sm" :disabled="runRequestPending || !!backgroundRun || !task.shareurl" @click="runScriptNow(index, 'original')" title="直接使用此任务当前的分享链接运行"><i class="bi bi-play-fill" aria-hidden="true"></i>运行原链接</button>
-                    <button type="button" class="btn btn-outline-primary btn-sm" :disabled="runRequestPending || !!backgroundRun" @click="runScriptNow(index)" title="查找最新有效链接后运行；未找到则保留原链接">换源运行</button>
+                    <button type="button" class="btn btn-outline-primary btn-sm" :disabled="runRequestPending || !!transferRun || !task.shareurl" @click="runScriptNow(index, 'original')" title="直接使用此任务当前的分享链接运行"><i class="bi bi-play-fill" aria-hidden="true"></i>运行原链接</button>
+                    <button type="button" class="btn btn-outline-primary btn-sm" :disabled="runRequestPending || !!transferRun" @click="runScriptNow(index)" title="查找最新有效链接后运行；未找到则保留原链接">换源运行</button>
                     <button type="button" class="btn btn-outline-danger btn-sm" @click="removeTask(index)" title="删除此任务"><i class="bi bi-trash3-fill"></i></button>
                   </div>
                 </div>
@@ -741,7 +758,7 @@
 
           <div class="bottom-buttons" v-if="activeTab !== 'runs'">
             <button class="btn btn-success" data-toggle="tooltip" data-placement="top" title="保存 CTRL+S"><i class="bi bi-floppy2-fill"></i></button>
-            <button type="button" class="btn btn-primary" data-toggle="tooltip" data-placement="top" title="后台运行：先查最新有效链接，未找到则保留原链接 CTRL+R" :disabled="runRequestPending || !!backgroundRun" @click="runScriptNow()"><i class="bi bi-play-fill"></i></button>
+            <button type="button" class="btn btn-primary" data-toggle="tooltip" data-placement="top" title="后台运行：先查最新有效链接，未找到则保留原链接 CTRL+R" :disabled="runRequestPending || !!transferRun" @click="runScriptNow()"><i class="bi bi-play-fill"></i></button>
             <button type="button" class="btn btn-info" data-toggle="tooltip" data-placement="top" title="单击回顶，双击到底" @click="scrollToX(0)" @dblclick="scrollToX()"><i class="bi bi-chevron-bar-up"></i></button>
           </div>
         </form>
@@ -1012,10 +1029,27 @@
           return [...groups.values()];
         },
         backgroundRun() {
-          return this.runs.find(run => run.status === 'running') || this.queuedRuns[0];
+          return this.transferRun || this.runs.find(run => run.trigger === 'https_recovery' && this.isRunActive(run));
+        },
+        transferRun() {
+          return this.runs.find(run => run.trigger !== 'https_recovery' && run.status === 'running') || this.queuedRuns[0];
+        },
+        recoveryProgress() {
+          if (this.runDetail?.trigger !== 'https_recovery') return null;
+          const lines = this.runLog.split('\n');
+          // 恢复重试可能重新从零开始，取最后一条完整记录，兼容旧版整数百分比。
+          const format = /^已下载 (\d{1,3}(?:\.\d{1,2})?)%(?: · (\d+(?:\.\d+)? MiB \/ \d+(?:\.\d+)? MiB) · (\d+(?:\.\d+)? (?:[KMG]i)?B\/s))?$/;
+          for (let i = lines.length - 1; i >= 0; i--) {
+            const match = format.exec(lines[i]);
+            if (!match || Number(match[1]) > 100) continue;
+            const saved = this.runDetail.status === 'succeeded' && !this.runDetail.warning &&
+              lines.some(line => line.startsWith('HTTPS 下载恢复：已通过大小和 MD5 校验，已保存到 '));
+            return {percent: Number(match[1]), amount: match[2], speed: match[3], saved};
+          }
+          return null;
         },
         queuedRuns() {
-          return this.runs.filter(run => run.status === 'queued').slice().sort((a, b) => a.created_at.localeCompare(b.created_at));
+          return this.runs.filter(run => run.status === 'queued' && run.trigger !== 'https_recovery').slice().sort((a, b) => a.created_at.localeCompare(b.created_at));
         },
       },
       filters: {
@@ -1227,6 +1261,11 @@
         },
         runTriggerLabel(trigger) {
           return {manual: '手动运行', manual_original: '运行原链接', scheduled: '定时运行', discovery: '热门订阅', downloads: '下载复核', https_recovery: 'HTTPS 下载恢复'}[trigger] || '运行';
+        },
+        runHistoryLabel(run) {
+          const trigger = this.runTriggerLabel(run.trigger);
+          const name = run.trigger === 'https_recovery' ? run.query : (run.task || '全部任务');
+          return name && name !== trigger ? trigger + ' · ' + name : trigger;
         },
         runStageLabel(run) {
           if (run.status === 'queued') return '排队中，等待前一项完成';

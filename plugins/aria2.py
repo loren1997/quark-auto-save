@@ -212,8 +212,10 @@ class Aria2:
     def _tls_retryable(receipt):
         # 已领取的恢复任务在后台运行期间保持独占，进程中断后由用户手动重排。
         started = receipt.get("attempted_at")
+        timeout = receipt.get("attempt_timeout", 7200)
         return (receipt.get("failed") is True or
-                (type(started) in (float, int) and started > 0 and time.time() - started > 7600))
+                (type(started) in (float, int) and started > 0 and type(timeout) is int
+                 and time.time() - started > timeout + 400))
 
     def _same_tls_video(self, receipt, fid, name, size):
         return (bool(size) and receipt.get("fid") == fid and receipt.get("name") == name
@@ -508,6 +510,7 @@ class Aria2:
             if (isinstance(receipt, dict) and self._same_tls_video(receipt, fid, name, size)
                     and self._tls_retryable(receipt) and self._tls_ready(task, receipt, folder, remote_dir)):
                 receipt.pop("attempted_at", None)
+                receipt.pop("attempt_timeout", None)
                 receipt.pop("failed", None)
                 print(f"Aria2下载: 已重新安排 HTTPS 下载恢复 {name}")
             return
