@@ -248,6 +248,14 @@ class BackgroundRunTests(RunFixture):
         self.assertEqual(manager.get(run["id"], 1)["logs"][0]["cursor"], 2)
         self.assertIn("[下载链接已隐藏]", rendered)
 
+    def test_unsubmitted_video_marks_the_run_with_a_warning(self):
+        self.script.write_text("print('Aria2下载: 旧版下载记录已失效，本轮未提交 测试.mp4')\n", encoding="utf-8")
+        manager = self.manager()
+        _, run = manager.start({})
+        result = self.finish(manager, run["id"])
+        self.assertEqual(result["status"], "succeeded")
+        self.assertTrue(result["warning"])
+
     def test_manual_and_scheduled_runs_share_exclusion_lock(self):
         self.script.write_text("import time\nprint('started', flush=True)\ntime.sleep(0.3)\n", encoding="utf-8")
         manager = self.manager()

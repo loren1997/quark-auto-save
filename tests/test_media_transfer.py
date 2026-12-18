@@ -1,11 +1,15 @@
 import contextlib
 import copy
 import io
+import os
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
 import quark_auto_save as qas
 from media_files import is_media_file, is_video_file, video_stem
+from plugins.aria2 import Aria2
 
 
 def file(fid, name, directory=False):
@@ -216,6 +220,48 @@ class MediaTransferTests(unittest.TestCase):
         self.assertIs(plugin.run.call_args.kwargs["tree"], False)
         self.assertEqual(self.saved, [])
         repair.assert_not_called()
+
+    def test_manual_original_reconciles_latest_before_and_after_cloud_save(self):
+        plugin = Aria2()
+        plugin.is_active = True
+        plugin.add_uri = Mock(return_value="b" * 16)
+        plugin._make_rpc_request = Mock(side_effect=lambda method, params:
+            {"error": {"code": 1, "message": "GID expired is not found"}}
+            if method == "aria2.tellStatus" else {"result": []})
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "cartoon").mkdir()
+        self.enterContext(patch.dict(os.environ, QAS_ARIA2_LOCAL_DIR=str(root)))
+        self.enterContext(patch.object(qas.Config, "load_plugins", return_value=({"aria2": plugin}, {}, {})))
+        self.enterContext(patch.object(self.account, "update_savepath_fid"))
+        self.task.update(taskname="测试剧 (2023)", replace="{TASKNAME}.S01E{E}.{EXT}",
+                         addition={"aria2": {"auto_download": True, "download_existing": False}})
+        self.source[""] = [dict(file(n, n+" 4KHQ.mp4"), size=100) for n in ("108", "107")]
+        name = "测试剧 (2023).S01E108.mp4"
+        previous = name.replace("108", "107")
+        for already_saved in (True, False):
+            with self.subTest(already_saved=already_saved):
+                plugin.add_uri.reset_mock()
+                self.saved = []
+                task = copy.deepcopy(self.task)
+                task["aria2_video_sizes"] = {
+                    "/downloads/cartoon/" + video_stem(n): {"name": n, "size": 100, "gid": g*16}
+                    for n, g in ((name, "a"), (previous, "c"))}
+                self.target = [dict(file("saved-107", previous), size=100)]
+                if already_saved:
+                    self.target.append(dict(file("saved-108", name), size=100))
+                with patch.object(self.account, "download", return_value=({"code": 0, "data": [{
+                        "fid": "saved-108", "file_name": name, "size": 100,
+                        "download_url": "https://example.invalid/video"}]}, "")) as download:
+                    qas.do_save(self.account, [task], original_only=True)
+                self.assertEqual(self.saved, [] if already_saved else [(["108"], "original")])
+                download.assert_called_once_with(["saved-108"])
+                plugin.add_uri.assert_called_once()
+                options = plugin.add_uri.call_args.args[0][1]
+                self.assertEqual((options["dir"], options["out"]), ("/downloads/cartoon", name))
+                self.assertEqual(list(task["aria2_tracking"]), ["saved-108"])
+                self.assertEqual(list(task["aria2_video_sizes"]), ["/downloads/cartoon/" + video_stem(previous)])
+                self.assertFalse(task["addition"]["aria2"]["download_existing"])
+                self.assertNotIn("manual_latest", task)
 
     def test_partial_scan_never_saves_subtitles_or_requests_replacement(self):
         for response in ({"code": 503}, {"code": 0, "data": {"list": [], "truncated": True}}):

@@ -34,6 +34,73 @@ class Aria2VideoSizes(unittest.TestCase):
                             "path": f"/cartoon/{self.stem}.{name}"})
         self.plugin.run(self.task, account=self.account, tree=tree if entries else None)
 
+    def legacy_latest(self):
+        os.environ["QAS_ARIA2_LOCAL_DIR"] = str(self.root.resolve())
+        name = self.stem + ".mp4"
+        latest = {"fid": "current", "name": name, "size": 20}
+        self.task["aria2_video_sizes"] = {
+            "/downloads/cartoon/" + self.stem.casefold(): {"name": name, "size": 20, "gid": "a" * 16}}
+        self.plugin._make_rpc_request.side_effect = lambda method, params: (
+            {"error": {"code": 1, "message": "GID old is not found"}} if method == "aria2.tellStatus"
+            else {"result": []})
+        return latest
+
+    def test_expired_gid_requires_scoped_manual_request_and_verified_directory(self):
+        latest = self.legacy_latest()
+        self.task["aria2_pending"] = {"current": {"path": "/cartoon/" + latest["name"], "size": 20}}
+        self.submit()
+        self.assertNotIn("aria2_pending", self.task)
+        for root in ("", str(self.dir.resolve())):
+            with patch.dict(os.environ, QAS_ARIA2_LOCAL_DIR=root):
+                self.plugin.run(self.task, account=self.account, manual_latest=latest)
+        for suffix in (".mkv", ".mp4", ".mp4.aria2", ".mkv.aria2"):
+            existing = self.dir / (self.stem + suffix)
+            existing.write_bytes(b"partial")
+            self.plugin.run(self.task, account=self.account, manual_latest=latest)
+            self.assertEqual(existing.read_bytes(), b"partial")
+            existing.unlink()
+        self.plugin.add_uri.assert_not_called()
+        self.account.download.assert_not_called()
+
+    def test_expired_gid_checks_all_queues_and_remembers_cancellation(self):
+        latest = self.legacy_latest()
+        normal = self.plugin._make_rpc_request.side_effect
+        path = "/downloads/cartoon/" + self.stem + ".mkv"
+        for method, status in [("aria2.tellStopped", "complete"), ("aria2.tellWaiting", "paused"),
+                               ("aria2.tellWaiting", "waiting"), ("aria2.tellActive", "active"),
+                               ("aria2.tellStopped", "removed")]:
+            def rpc(query, params):
+                if query != method:
+                    return normal(query, params)
+                if query != "aria2.tellActive" and params[0] == 0:
+                    return {"result": [{"files": [{"path": "/other"}]}] * 100}
+                return {"result": [{"status": status, "files": [{"path": path}]}]}
+            with self.subTest(status=status):
+                self.plugin._make_rpc_request.side_effect = rpc
+                self.plugin.run(self.task, account=self.account, manual_latest=latest)
+                self.assertNotIn("aria2_pending", self.task)
+        self.plugin._make_rpc_request.side_effect = normal
+        self.plugin.run(self.task, account=self.account, manual_latest=latest)
+        self.plugin.add_uri.assert_not_called()
+        self.account.download.assert_not_called()
+
+    def test_expired_gid_rejects_unknown_queues_and_changed_download_identity(self):
+        latest = self.legacy_latest()
+        normal = self.plugin._make_rpc_request.side_effect
+        self.plugin._make_rpc_request.side_effect = lambda method, params: (
+            {} if method == "aria2.tellWaiting" else normal(method, params))
+        self.plugin.run(self.task, account=self.account, manual_latest=latest)
+        self.account.download.assert_not_called()
+        self.plugin._make_rpc_request.side_effect = normal
+        self.account.download.side_effect = None
+        for changes in ({"fid": "different"}, {"file_name": "other.mp4"}, {"size": 21}, {"size": None}):
+            item = {"fid": latest["fid"], "file_name": latest["name"], "size": latest["size"],
+                    "download_url": "https://example.invalid/test", **changes}
+            self.account.download.return_value = ({"code": 0, "data": [item]}, "")
+            self.plugin.run(self.task, account=self.account, manual_latest=latest)
+        self.assertEqual(self.account.download.call_count, 4)
+        self.plugin.add_uri.assert_not_called()
+
     def test_same_batch_selects_largest_across_extensions_and_keeps_subtitles(self):
         self.task["addition"]["aria2"]["download_subtitles"] = True
         self.submit(("a", "mp4", 656), ("b", "mkv", 2560), ("c", "srt", 50))

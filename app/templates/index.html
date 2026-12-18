@@ -97,7 +97,7 @@
             </div>
             <p class="text-muted">任务在后台执行，关闭页面不会中断。这里记录手动、订阅和定时运行；显示的下载阶段表示提交给下载器，实际进度请在 Aria2 查看。</p>
             <p v-if="downloadSummary" class="small" id="download-summary">
-              主程序共享下载目录{{ downloadSummary.local }} · 待提交 {{ downloadSummary.pending }} 个 ·
+              主程序共享下载目录{{ downloadSummary.local }} · 全部任务待提交 {{ downloadSummary.pending }} 个 ·
               跟踪中 {{ downloadSummary.tracking }} 个
               <span v-if="downloadSummary.tls_failures" class="text-danger">
                 · TLS 握手中断记录 {{ downloadSummary.tls_failures }} 条，恢复所需的 GID 尾号见下载复核日志
@@ -139,7 +139,7 @@
               <div class="card-body">
                 <div class="d-flex flex-wrap justify-content-between align-items-center">
                   <h5 class="mb-2">{{ runDetail.task || '全部任务' }}</h5>
-                  <span class="badge mb-2" :class="isRunActive(runDetail) ? 'badge-primary' : runDetail.status === 'succeeded' ? 'badge-success' : 'badge-warning'">{{ runStatusLabel(runDetail.status) }}</span>
+                  <span class="badge mb-2" :class="isRunActive(runDetail) ? 'badge-primary' : runDetail.status === 'succeeded' && !runDetail.warning ? 'badge-success' : 'badge-warning'">{{ runDetail.status === 'succeeded' && runDetail.warning ? '已结束，有未完成项' : runStatusLabel(runDetail.status) }}</span>
                 </div>
                 <div role="status" aria-live="polite">
                   <strong>当前位置：</strong>{{ runStageLabel(runDetail) }}

@@ -2739,7 +2739,7 @@ class Quark:
         except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
             print(f"补集暂未完成（{type(exc).__name__}）；保留原订阅和已有文件")
 
-    def do_save_task(self, task, latest=False, *, original_only=False):
+    def do_save_task(self, task, latest=False, *, original_only=False, manual_latest=None):
         if not task_is_due(task):
             print("任务不在运行周期内，跳过；失效分享将在任务运行日复查并自动换源")
             return
@@ -2787,6 +2787,8 @@ class Quark:
             task.pop("shareurl_ban", None)
 
         scan_state = {}
+        if original_only and manual_latest is not None:
+            scan_state["manual_latest"] = manual_latest
         auto_selected = task.get("resource_id") or any(
             isinstance(entry, dict) and entry.get("to_id") == pwd_id for entry in task.get("repair_history", [])
         )
@@ -3154,6 +3156,18 @@ class Quark:
             for other in CONFIG_DATA.get("tasklist", [])
         ) > 1
 
+        # 仅手动原链接提供本次分享的最新一集，不从历史下载记录反推应下载的集数。
+        eligible = largest_video_versions(eligible)
+        manual_latest = (scan_state or {}).get("manual_latest")
+        latest_name = None
+        if manual_latest is not None:
+            title = re.escape(media_title(task["taskname"]))
+            episode = re.compile(title + r"[ ._-]S(\d{1,3})E(\d{1,4})\.[^.]+", re.I)
+            numbered = [(int(m[1]), int(m[2]), item["file_name_re"]) for item in eligible
+                        if is_video_file(item) and (m := episode.fullmatch(item["file_name_re"])) and int(m[2])]
+            if numbered:
+                latest_name = max(numbered)[2]
+
         def add_saved(item, fid, replaced_names=()):
             fid = str(fid)
             if tree.contains(fid):
@@ -3166,6 +3180,8 @@ class Quark:
                     "is_dir": False, "obj_category": item.get("obj_category", "")}
             if size := file_size_bytes(item.get("size")):
                 data["size"] = size
+                if renamed == latest_name:
+                    manual_latest.update(fid=fid, name=renamed, size=size)
             if replaced_names:
                 data["replaced_video_names"] = list(replaced_names)
             tree.create_node(self._get_file_icon(item) + renamed, fid, parent=pdir_fid, data=data)
@@ -3183,7 +3199,7 @@ class Quark:
         reserved = set()
         pending = []
         skipped_size = 0
-        for item in largest_video_versions(eligible):
+        for item in eligible:
             original, renamed = item["file_name"], item["file_name_re"]
             video = is_video_file(item)
             versions = videos.get(video_stem(renamed), []) if video else []
@@ -3224,6 +3240,11 @@ class Quark:
                         add_saved(dict(item, file_name=renamed), fid, previous)
                 else:
                     skipped_size += 1
+                    saved = by_name.get(renamed)
+                    if (renamed == latest_name and saved and saved.get("fid") and is_video_file(saved)
+                            and incoming == max(sizes) == file_size_bytes(saved.get("size"))
+                            and not stage and renamed not in task.get("upgrade_pending", {})):
+                        manual_latest.update(fid=str(saved["fid"]), name=renamed, size=incoming)
                 continue
             if renamed in reserved:
                 continue
@@ -3478,8 +3499,11 @@ def do_save(account, tasklist=[], latest=False, *, scheduled=False, original_onl
             print("任务不在运行周期内，跳过" + ("；已失效分享待换源，等待任务运行日" if task.get("shareurl_ban") else ""))
         else:
             refresh = latest or (scheduled and task.get("auto_repair", CONFIG_DATA.get("auto_repair", True)))
-            is_new_tree = (account.do_save_task(task, original_only=True) if original_only
-                           else account.do_save_task(task, latest=refresh))
+            manual_latest = {}
+            save_options = {"original_only": True} if original_only else {"latest": refresh}
+            if original_only and task.get("aria2_video_sizes") and "aria2" in plugins:
+                save_options["manual_latest"] = manual_latest
+            is_new_tree = account.do_save_task(task, **save_options)
             if original_only and is_new_tree is None:
                 continue
 
@@ -3505,6 +3529,7 @@ def do_save(account, tasklist=[], latest=False, *, scheduled=False, original_onl
             retry_download = aria2_config.get("auto_download") and (
                 aria2_config.get("download_existing") or task.get("aria2_pending") or task.get("aria2_pending_dirs")
                 or task.get("aria2_pending_upgrades") or task.get("aria2_tracking")
+                or (manual_latest and "aria2" in plugins)
             )
             if is_new_tree or retry_download:
                 print(f"🧩 调用插件")
@@ -3518,6 +3543,8 @@ def do_save(account, tasklist=[], latest=False, *, scheduled=False, original_onl
                         options = {}
                         report_progress("download" if plugin_name == "aria2" else "task", task=task["taskname"], source=plugin_name)
                         if plugin_name == "aria2":
+                            if manual_latest:
+                                options["manual_latest"] = manual_latest
                             options["shared_path"] = task["savepath"].rstrip("/") == "/cartoon" or sum(
                                 other.get("savepath", "").rstrip("/") == task["savepath"].rstrip("/")
                                 for other in CONFIG_DATA.get("tasklist", tasklist)

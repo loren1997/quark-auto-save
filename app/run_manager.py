@@ -404,7 +404,7 @@ class RunManager:
                 record["logs"].append({"cursor": record["cursor"], "text": line})
                 while len(record["logs"]) > MAX_LINES or sum(len(item["text"].encode()) for item in record["logs"]) > MAX_BYTES:
                     record["logs"].pop(0)
-                if any(word in line for word in ("仍有中间缺集", "未完成", "失败", "❌")):
+                if any(word in line for word in ("仍有中间缺集", "未完成", "失败", "❌", "本轮未提交", "个文件未提交")):
                     record["warning"] = True
                 logging.info("%s", line)
             self.condition.notify_all()

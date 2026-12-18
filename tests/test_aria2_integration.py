@@ -18,7 +18,7 @@ from plugins.aria2 import Aria2
 
 @unittest.skipUnless(shutil.which("aria2c"), "aria2c is not installed; CI installs it")
 class Aria2IntegrationTests(unittest.TestCase):
-    def test_existing_file_downloads_through_real_rpc_and_is_not_submitted_twice(self):
+    def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         output = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
         self.enterContext(patch.dict(os.environ, {"NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}))
@@ -77,6 +77,65 @@ class Aria2IntegrationTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, {"QAS_ARIA2_LOCAL_DIR": str(root / "downloads")}))
         plugin = Aria2(host_port=f"127.0.0.1:{port}", secret="integration-only", dir=str(root / "downloads"))
         self.assertTrue(plugin.is_active, output.getvalue() + log_path.read_text(errors="replace"))
+        self.root, self.sample, self.server, self.plugin = root, sample, server, plugin
+        self.output, self.log_path = output, log_path
+
+    def terminal_status(self, gid):
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            status = self.plugin.statuses_by_gid([gid], ["status", "errorCode"])[gid]["result"]
+            if status["status"] in ("error", "complete"):
+                return status
+            time.sleep(0.05)
+        self.fail(self.output.getvalue() + self.log_path.read_text(errors="replace"))
+
+    def test_manual_latest_recovers_only_missing_episode_with_expired_gid(self):
+        plugin, sample = self.plugin, self.sample
+        folder = self.root / "downloads" / "cartoon"
+        folder.mkdir()
+        self.assertEqual(list(folder.iterdir()), [])
+        initial_dir = plugin._make_rpc_request("aria2.getGlobalOption")["result"]["dir"]
+        missing = "ffffffffffffffff"
+        self.assertTrue(plugin._missing_gid(plugin.statuses_by_gid([missing], ["status"])[missing]))
+        name = "示例 (2023).S01E108.mp4"
+        latest = {"fid": "cloud108", "name": name, "size": len(sample)}
+        key = (folder / "示例 (2023).s01e108").as_posix()
+        previous_key = (folder / "示例 (2023).s01e107").as_posix()
+        previous = {"gid": "aaaaaaaaaaaaaaaa", "name": "示例 (2023).S01E107.mp4", "size": len(sample)}
+        task = {"taskname": "示例 (2023)", "savepath": "/cartoon",
+                "addition": {"aria2": {"auto_download": True, "download_existing": False}},
+                "aria2_video_sizes": {key: {"gid": missing, "name": name, "size": len(sample)},
+                                      previous_key: previous.copy()}}
+        account = Mock(cookie="integration-only", USER_AGENT="quark-auto-save-test")
+        account.download.return_value = ({"code": 0, "data": [{
+            "fid": "cloud108", "file_name": name, "size": len(sample),
+            "download_url": f"http://127.0.0.1:{self.server.server_port}/sample.mp4",
+        }]}, "")
+
+        plugin.run(task, account=account, tree=False, manual_latest=latest)
+        self.assertIn("aria2_tracking", task, self.output.getvalue())
+        gid = task["aria2_tracking"]["cloud108"]["gid"]
+        self.assertNotEqual(gid, missing)
+        self.assertEqual(self.terminal_status(gid)["status"], "complete", self.output.getvalue())
+        plugin.run(task, account=account, tree=False)
+        self.assertTrue(task["aria2_video_sizes"][key]["confirmed"], self.output.getvalue())
+        self.assertEqual(task["aria2_video_sizes"][key]["gid"], gid)
+
+        plugin.run(task, account=account, tree=False, manual_latest=latest)
+        account.download.assert_called_once_with(["cloud108"])
+        account.ls_dir.assert_not_called()
+        self.assertNotIn("aria2_pending", task)
+        self.assertNotIn("aria2_tracking", task)
+        self.assertEqual(task["aria2_video_sizes"][previous_key], previous)
+        self.assertEqual(list(folder.iterdir()), [folder / name])
+        self.assertEqual((folder / name).read_bytes(), sample)
+        self.assertEqual(plugin._make_rpc_request("aria2.getGlobalOption")["result"]["dir"], initial_dir)
+        stats = plugin._make_rpc_request("aria2.getGlobalStat")["result"]
+        self.assertEqual((stats["numActive"], stats["numWaiting"], stats["numStoppedTotal"]), ("0", "0", "1"))
+
+    def test_existing_file_downloads_through_real_rpc_and_is_not_submitted_twice(self):
+        root, sample, server, plugin = self.root, self.sample, self.server, self.plugin
+        output, log_path = self.output, self.log_path
         account = Mock(cookie="integration-only", USER_AGENT="quark-auto-save-test")
         account.savepath_fid = {"/saved/series": "folder"}
         account.ls_dir.return_value = {"code": 0, "data": {"list": [
@@ -153,23 +212,14 @@ class Aria2IntegrationTests(unittest.TestCase):
             "split": "4", "max-connection-per-server": "4", "max-tries": "3", "timeout": "30",
             "connect-timeout": "15", "retry-wait": "5", "lowest-speed-limit": "1024"})
 
-        def terminal_status(gid):
-            deadline = time.monotonic() + 15
-            while time.monotonic() < deadline:
-                status = plugin.statuses_by_gid([gid], ["status", "errorCode"])[gid]["result"]
-                if status["status"] in ("error", "complete"):
-                    return status
-                time.sleep(0.05)
-            self.fail(output.getvalue() + log_path.read_text(errors="replace"))
-
         task["addition"]["aria2"]["pause"] = False
         plugin._make_rpc_request("aria2.unpause", [first["gid"]])
-        self.assertEqual(terminal_status(first["gid"])["errorCode"], "22")
+        self.assertEqual(self.terminal_status(first["gid"])["errorCode"], "22")
         first["submitted_at"] -= 60
         plugin.run(task, account=account)
         second = task["aria2_tracking"]["refresh"]
         self.assertNotEqual(second["gid"], first["gid"])
-        self.assertEqual(terminal_status(second["gid"])["status"], "complete")
+        self.assertEqual(self.terminal_status(second["gid"])["status"], "complete")
         plugin.run(task, account=account)
         self.assertNotIn("aria2_tracking", task)
         self.assertNotIn("aria2_pending", task)
