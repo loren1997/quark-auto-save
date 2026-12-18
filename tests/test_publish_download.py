@@ -17,6 +17,7 @@ class PublishDownloadTests(unittest.TestCase):
         self.destination = folder / "示例.S01E04.mkv"
         self.temporary.write_bytes(b"verified")
 
+    @patch.object(sys, "platform", "win32")
     def test_hard_link_keeps_temporary_for_caller_cleanup(self):
         with patch.object(ctypes, "CDLL") as library:
             publish_download(self.temporary, self.destination)
@@ -34,46 +35,47 @@ class PublishDownloadTests(unittest.TestCase):
         self.assertEqual(caught.exception.errno, errno.EXDEV)
         self.assertEqual(list(folder.iterdir()), [])
 
-    def test_no_fallback_on_other_platforms_or_unrelated_errors(self):
-        for platform, code in (("win32", errno.EINVAL), ("linux", errno.EEXIST),
-                               ("linux", errno.EACCES), ("linux", errno.EPERM), ("linux", errno.EIO)):
-            error = OSError(code, "link failed")
-            with self.subTest(platform=platform, code=code), patch.object(sys, "platform", platform), \
-                    patch.object(os, "link", side_effect=error), patch.object(ctypes, "CDLL") as library:
-                with self.assertRaises(OSError) as caught:
-                    publish_download(self.temporary, self.destination)
-                self.assertIs(caught.exception, error)
-                library.assert_not_called()
+    @patch.object(sys, "platform", "linux")
+    def test_linux_prefers_rename_even_when_link_would_report_success(self):
+        with patch.object(ctypes, "CDLL") as library, patch.object(os, "link") as link:
+            renameat2 = library.return_value.renameat2
+            renameat2.return_value = 0
+            publish_download(self.temporary, self.destination)
+            link.assert_not_called()
+            library.assert_called_once_with(None, use_errno=True)
+            renameat2.assert_called_once_with(-100, os.fsencode(self.temporary), -100,
+                                              os.fsencode(self.destination), 1)
 
     @patch.object(sys, "platform", "linux")
-    def test_unsupported_link_uses_renameat2_with_noreplace(self):
+    def test_unsupported_rename_falls_back_to_readable_hard_link(self):
         for code in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP, errno.ENOTSUP):
-            with self.subTest(code=code), patch.object(ctypes, "CDLL") as library, \
-                    patch.object(os, "link", side_effect=OSError(code, "unsupported")) as link:
-                renameat2 = library.return_value.renameat2
-                renameat2.return_value = 0
-                publish_download(self.temporary, self.destination)
-                link.assert_called_once_with(self.temporary, self.destination, follow_symlinks=False)
-                library.assert_called_once_with(None, use_errno=True)
-                renameat2.assert_called_once_with(-100, os.fsencode(self.temporary), -100,
-                                                  os.fsencode(self.destination), 1)
-
-    @patch.object(sys, "platform", "linux")
-    @patch.object(os, "link", side_effect=OSError(errno.EINVAL, "unsupported"))
-    def test_renameat2_missing_or_failed_preserves_both_files(self, link):
-        self.destination.write_bytes(b"concurrent")
-        for code in (errno.ENOSYS, errno.EINVAL, errno.EEXIST):
             with self.subTest(code=code), patch.object(ctypes, "CDLL") as library, \
                     patch.object(ctypes, "get_errno", return_value=code):
                 if code == errno.ENOSYS:
                     del library.return_value.renameat2
                 else:
                     library.return_value.renameat2.return_value = -1
+                publish_download(self.temporary, self.destination)
+                self.assertEqual(self.destination.read_bytes(), b"verified")
+                self.destination.unlink()
+
+    @patch.object(sys, "platform", "linux")
+    def test_never_retries_if_destination_exists_or_rename_io_fails(self):
+        for code in (errno.EEXIST, errno.EACCES, errno.EPERM, errno.EIO):
+            with self.subTest(code=code), patch.object(ctypes, "CDLL") as library, \
+                    patch.object(ctypes, "get_errno", return_value=code), patch.object(os, "link") as link:
+                library.return_value.renameat2.return_value = -1
                 with self.assertRaises(OSError) as caught:
                     publish_download(self.temporary, self.destination)
                 self.assertEqual(caught.exception.errno, code)
-                self.assertEqual(self.temporary.read_bytes(), b"verified")
-                self.assertEqual(self.destination.read_bytes(), b"concurrent")
+                link.assert_not_called()
+
+    @patch.object(sys, "platform", "win32")
+    def test_unreadable_hard_link_is_not_success(self):
+        with patch.object(Path, "open", side_effect=OSError(errno.EINVAL, "unreadable")):
+            with self.assertRaises(OSError):
+                publish_download(self.temporary, self.destination)
+        self.assertEqual(self.temporary.read_bytes(), b"verified")
 
     @unittest.skipUnless(sys.platform == "linux", "需要 Linux renameat2")
     @patch.object(os, "link", side_effect=OSError(errno.EINVAL, "unsupported"))

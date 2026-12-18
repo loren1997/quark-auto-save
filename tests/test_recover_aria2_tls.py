@@ -592,13 +592,13 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(temporary.read_bytes(), self.content)
 
     def test_atomic_no_replace_when_destination_appears(self):
-        link = os.link
+        publish = tls.publish_download
 
         def raced(source, target, **kwargs):
             target.write_bytes(b"concurrent")
-            link(source, target, **kwargs)
+            publish(source, target, **kwargs)
 
-        with patch.object(os, "link", side_effect=raced):
+        with patch.object(tls, "publish_download", side_effect=raced):
             self.assertEqual(self.run_cli("--download"), 1)
         self.assertEqual(list(self.folder.iterdir()), [self.path])
         self.assertEqual(self.path.read_bytes(), b"concurrent")
