@@ -439,6 +439,8 @@ class RunManager:
                         "QAS_MANUAL_RUN", "QAS_CHECK_DOWNLOADS", "QAS_RECOVER_TLS"):
                 environment.pop(key, None)
             environment.update(PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1", QAS_RUN_PROGRESS="1")
+            # 只有 Web 后台有定时下载复核。独立 CLI 不能依赖下一轮来发布新视频。
+            environment.setdefault("QAS_ARIA2_STAGE_NEW", "1")
             script = self.script_path
             if "discovery_id" in payload:
                 script = str(Path(__file__).resolve().parents[1] / "scripts" / "subscribe_and_run.py")

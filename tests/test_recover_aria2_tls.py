@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 import hashlib
 import io
 import json
@@ -155,6 +156,7 @@ class RecoveryTests(unittest.TestCase):
                            md5=hashlib.md5(self.content, usedforsecurity=False).hexdigest())
         self.account.download.return_value = ({"code": 0, "data": [self.direct]}, "new=private")
         self.get = self.enterContext(patch.object(tls.requests, "get"))
+        self.sleep = self.enterContext(patch.object(tls.time, "sleep"))
         self.response = self.get.return_value.__enter__.return_value
         self.response.status_code = 200
         self.response.headers = {"Content-Length": str(len(self.content))}
@@ -216,6 +218,18 @@ class RecoveryTests(unittest.TestCase):
                     tls.recover(self.config, self.gid, True)
         self.client.assert_not_called()
 
+    def test_managed_zero_byte_hostname_failure_binds_exact_partial_path(self):
+        self.use_fid_record()
+        self.task["aria2_tls_failures"][self.key]["partial"] = True
+        self.status["errorMessage"] = "SSL/TLS handshake failure: hostname does not match"
+        with self.assertRaises(tls.RecoveryError):
+            tls.recover(self.config, self.gid, True)
+        self.status["files"][0]["path"] += ".qas.part"
+        tls.recover(self.config, self.gid, True)
+        self.assertEqual(self.path.read_bytes(), self.content)
+        self.assertTrue(self.get.call_args.kwargs["verify"])
+        self.assertFalse(self.get.call_args.kwargs["allow_redirects"])
+
     def test_conflicts_including_later_pages(self):
         for method, status in (("aria2.tellWaiting", "paused"), ("aria2.tellActive", "active"),
                                ("aria2.tellStopped", "removed"), ("aria2.tellStopped", "complete")):
@@ -272,13 +286,19 @@ class RecoveryTests(unittest.TestCase):
     def test_checkpoint_rejects_wrong_file_or_corrupt_prefix_and_preserves_original(self):
         prefix, binding = self.prepare_checkpoint(b"X" * len(self.content))
         for changes in ({"part": "../" + prefix.name}, {"fid": "other"}, {"gid": "a" * 16},
-                        {"size": 1}, {"md5": "0" * 32}, {}):
+                        {"size": 1}, {"md5": "0" * 32}):
             with self.subTest(changes=changes), self.assertRaises(tls.RecoveryError):
                 tls.recover(self.config, self.gid, True, before_publish=lambda: None,
                             checkpoint=dict(binding, **changes))
             self.assertEqual(list(self.folder.iterdir()), [prefix])
             self.assertEqual(prefix.read_bytes(), b"X" * len(self.content))
         self.get.assert_not_called()
+        with self.assertRaises(tls.RecoveryError):
+            tls.recover(self.config, self.gid, True, before_publish=lambda: None, checkpoint=binding)
+        self.assertEqual(list(self.folder.iterdir()), [prefix])
+        self.assertEqual(prefix.read_bytes(), b"X" * len(self.content))
+        for request in self.get.call_args_list:
+            self.assertEqual(request.kwargs["headers"]["Range"], "bytes=0-0")
 
     def test_auto_recovery_with_receipt_rechecks_all_queues_after_history_cleared(self):
         self.use_fid_record()
@@ -371,13 +391,130 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(self.account.download.call_count, 2)
             validated.append(True)
 
-        result = tls.recover(self.config, self.gid, True, before_publish=before_publish)
+        with patch.object(tls, "file_crc64") as crc:
+            result = tls.recover(self.config, self.gid, True, before_publish=before_publish)
+            crc.assert_not_called()
+        self.get.assert_called_once()
         self.assertEqual(result, tls.select_target(self.config, self.gid))
         self.assertEqual(validated, [True])
         self.assertEqual(self.path.read_bytes(), self.content)
         self.assertEqual(self.account.get_fids.call_args_list, [call(["/cartoon"])] * 2)
         self.assertEqual(self.account.download.call_args_list, [call(["source"])] * 2)
         self.account.ls_dir.assert_not_called()
+
+    def prepare_crc_fallback(self):
+        self.use_fid_record()
+        self.direct["md5"] = "f" * 32
+        self.fresh = dict(self.direct, download_url="https://fresh.pds.quark.cn/file?private")
+        self.crc = 12345678901234567890
+        self.etag = '"' + "ab" * 16 + '-123"'
+
+    def crc_probes(self):
+        refreshed = ({"code": 0, "data": [self.fresh]}, "fresh=private")
+        self.account.download.side_effect = [self.account.download.return_value, refreshed, refreshed]
+        probes = []
+        for offset in (0, len(self.content) - 1):
+            probe = Mock(status_code=206, headers={
+                "Content-Length": "1", "Content-Range": f"bytes {offset}-{offset}/{len(self.content)}",
+                "ETag": self.etag, "x-oss-object-type": "Multipart", "x-oss-hash-crc64ecma": str(self.crc)})
+            probe.iter_content.return_value = iter([self.content[offset:offset + 1]])
+            probes.append(probe)
+        self.get.reset_mock()
+        self.get.side_effect = [self.get.return_value, *map(nullcontext, probes)]
+        return probes
+
+    def test_md5_mismatch_requires_fresh_link_matching_probes_and_whole_file_crc(self):
+        self.prepare_crc_fallback()
+        probes = self.crc_probes()
+        checked = []
+
+        def whole_file(output, deadline):
+            output.seek(0)
+            checked.append(output.read())
+            return self.crc
+
+        with patch.object(tls, "file_crc64", side_effect=whole_file) as crc:
+            self.assertEqual(self.run_cli("--download"), 0)
+        crc.assert_called_once()
+        self.assertEqual(checked, [self.content])
+        self.assertEqual(self.path.read_bytes(), self.content)
+        self.assertEqual(self.get.call_count, 3)
+        self.assertEqual(self.account.download.call_args_list[:2], [call(["source"])] * 2)
+        for index, offset in enumerate((0, len(self.content) - 1)):
+            request = self.get.call_args_list[index + 1]
+            self.assertEqual(request.args[0], self.fresh["download_url"])
+            self.assertEqual(request.kwargs["headers"]["Cookie"], "fresh=private")
+            self.assertEqual(request.kwargs["headers"]["Range"], f"bytes={offset}-{offset}")
+            self.assertEqual(request.kwargs["headers"]["Accept-Encoding"], "identity")
+            self.assertTrue(request.kwargs["verify"])
+            self.assertFalse(request.kwargs["allow_redirects"])
+            self.assertTrue(request.kwargs["stream"])
+            probes[index].iter_content.assert_called_once_with(1)
+        logs = self.stdout.getvalue() + self.stderr.getvalue()
+        for value in (self.etag, str(self.crc), self.direct["md5"], "https://"):
+            self.assertNotIn(value, logs)
+
+    def test_crc_fallback_rejects_changed_identity_or_untrusted_fresh_link_before_probing(self):
+        self.prepare_crc_fallback()
+        for changes in ({"fid": "other"}, {"file_name": "other.mkv"}, {"size": 14}, {"pdir_fid": "moved"},
+                        {"md5": "b" * 32}, {"download_url": "https://untrusted.invalid/?private"}):
+            with self.subTest(changes=changes), patch.dict(self.fresh, changes), patch.object(tls, "file_crc64") as crc:
+                self.crc_probes()
+                self.account.download.reset_mock()
+                self.assertEqual(self.run_cli("--download"), 1)
+                self.assertEqual(self.account.download.call_count, 2)
+                self.get.assert_called_once()
+                crc.assert_not_called()
+                self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_crc_fallback_rejects_missing_invalid_or_inconsistent_headers(self):
+        self.prepare_crc_fallback()
+        for index, header, value in (
+                (0, "Content-Range", None), (1, "Content-Range", "bytes 0-0/13"),
+                (0, "Content-Range", "bytes 0-0/14"), (1, "Content-Length", None),
+                (0, "Content-Length", "2"), (1, "Content-Encoding", "gzip"),
+                (0, "x-oss-object-type", None), (1, "x-oss-object-type", "Normal"),
+                (0, "ETag", None), (1, "ETag", '"' + "c" * 32 + '-123"'),
+                (0, "x-oss-hash-crc64ecma", None), (1, "x-oss-hash-crc64ecma", "42")):
+            with self.subTest(index=index, header=header, value=value), patch.object(tls, "file_crc64", return_value=self.crc):
+                probe = self.crc_probes()[index]
+                if value is None:
+                    del probe.headers[header]
+                else:
+                    probe.headers[header] = value
+                self.assertEqual(self.run_cli("--download"), 1)
+                self.assertEqual(list(self.folder.iterdir()), [])
+        for key, value in (("ETag", self.etag.strip('"')), ("ETag", '"' + "ab" * 16 + '"'),
+                           ("ETag", '"private-123"'), ("x-oss-hash-crc64ecma", "+" + str(self.crc))):
+            with self.subTest(key=key, value=value), patch.object(tls, "file_crc64", return_value=self.crc):
+                for probe in self.crc_probes():
+                    probe.headers[key] = value
+                self.assertEqual(self.run_cli("--download"), 1)
+                self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_crc_fallback_rejects_wrong_status_bytes_or_file_crc(self):
+        self.prepare_crc_fallback()
+        for index, status, chunks in ((0, 200, [self.content[:1]]), (0, 206, []), (0, 206, [b"x"]),
+                                      (1, 206, [b"x"]), (1, 206, [self.content[-1:], b"x"])):
+            with self.subTest(index=index, status=status, chunks=chunks), patch.object(tls, "file_crc64", return_value=self.crc):
+                probe = self.crc_probes()[index]
+                probe.status_code = status
+                probe.iter_content.return_value = iter(chunks)
+                self.assertEqual(self.run_cli("--download"), 1)
+                self.assertEqual(list(self.folder.iterdir()), [])
+        self.crc_probes()
+        with patch.object(tls, "file_crc64", return_value=self.crc + 1) as crc:
+            self.assertEqual(self.run_cli("--download"), 1)
+            crc.assert_called_once()
+        self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_crc_probe_network_error_is_redacted_and_never_publishes(self):
+        self.prepare_crc_fallback()
+        self.crc_probes()[1].iter_content.side_effect = tls.requests.Timeout("private URL and Cookie")
+        with patch.object(tls, "file_crc64", return_value=self.crc):
+            self.assertEqual(self.run_cli("--download"), 1)
+        self.assertEqual(self.get.call_count, 3)
+        self.assertEqual(list(self.folder.iterdir()), [])
 
     def test_download_response_parent_or_hash_cannot_change(self):
         self.use_fid_record()
@@ -457,7 +594,63 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(self.run_cli("--download"), 1)
         self.assertEqual(self.account.download.call_count, 2)
         self.assertEqual(self.get.call_count, 2)
+        self.sleep.assert_not_called()
         self.assertIn("Timeout", self.stderr.getvalue())
+        self.assertEqual(list(self.folder.iterdir()), [])
+
+    def video_response(self, start, stop):
+        size = len(self.content)
+        headers = {"Content-Length": str(size - start)}
+        if start:
+            headers["Content-Range"] = f"bytes {start}-{size - 1}/{size}"
+
+        def chunks():
+            yield self.content[start:stop]
+            if stop < size:
+                raise tls.requests.exceptions.ChunkedEncodingError("private")
+
+        response = Mock(status_code=206 if start else 200, headers=headers)
+        response.iter_content.return_value = chunks()
+        return nullcontext(response)
+
+    def test_progress_allows_repeated_interruptions_and_resets_stall_count(self):
+        self.get.side_effect = [
+            self.video_response(0, 3), self.video_response(3, 6), tls.requests.Timeout("private"),
+            self.video_response(6, 9), tls.requests.ConnectionError("private"), self.video_response(9, 13),
+        ]
+        self.assertEqual(self.run_cli("--download"), 0)
+        self.assertEqual(self.path.read_bytes(), self.content)
+        self.assertEqual(self.account.download.call_count, 7)  # 首次、五次重试、发布前核验
+        self.assertEqual(self.sleep.call_args_list, [call(0.5), call(1), call(2), call(4), call(8)])
+        ranges = [request.kwargs["headers"].get("Range") for request in self.get.call_args_list]
+        self.assertEqual(ranges, [None, "bytes=3-", "bytes=6-", "bytes=6-", "bytes=9-", "bytes=9-"])
+        for request in self.get.call_args_list:
+            self.assertTrue(request.kwargs["verify"])
+            self.assertFalse(request.kwargs["allow_redirects"])
+
+    def test_two_consecutive_stalls_stop_even_when_server_restarts_download(self):
+        self.get.side_effect = [self.video_response(0, 5), self.video_response(0, 2), self.video_response(0, 4)]
+        self.assertEqual(self.run_cli("--download"), 1)
+        self.assertEqual(self.get.call_count, 3)
+        self.assertEqual(self.account.download.call_count, 3)
+        self.assertEqual(self.sleep.call_count, 2)
+        self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_repeated_progress_still_stops_after_five_retries(self):
+        self.get.side_effect = [self.video_response(i, i + 1) for i in range(6)]
+        self.assertEqual(self.run_cli("--download"), 1)
+        self.assertEqual(self.get.call_count, 6)
+        self.assertEqual(self.account.download.call_count, 6)
+        self.assertEqual(self.sleep.call_count, 5)
+        self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_retry_backoff_cannot_exceed_transfer_deadline(self):
+        self.get.side_effect = [self.video_response(0, 5)]
+        with patch.object(tls.time, "monotonic", return_value=100), self.assertRaisesRegex(tls.RecoveryError, "时限"):
+            tls.recover(self.config, self.gid, True, deadline=100.25)
+        self.sleep.assert_not_called()
+        self.get.assert_called_once()
+        self.account.download.assert_called_once()
         self.assertEqual(list(self.folder.iterdir()), [])
 
     def test_retry_resets_partial_progress(self):
@@ -492,7 +685,8 @@ class RecoveryTests(unittest.TestCase):
             second.status_code = 206
             second.headers = {"Content-Range": f"bytes {start}-12/13", "Content-Length": "8"}
             second.iter_content.return_value = [rest]
-            self.get.side_effect = [first, second]
+            self.get.reset_mock()
+            self.get.side_effect = [first, second, nullcontext(Mock(status_code=200, headers={}))]
             with self.subTest(start=start, rest=rest):
                 if start != 5 or rest != self.content[5:]:
                     with self.assertRaises(tls.RecoveryError):
@@ -502,7 +696,9 @@ class RecoveryTests(unittest.TestCase):
                     tls.recover(self.config, self.gid, True)
                     self.assertEqual(self.path.read_bytes(), self.content)
                     self.assertIn("保留 5 字节", self.stderr.getvalue())
-                self.assertEqual(self.get.call_args.kwargs["headers"]["Range"], "bytes=5-")
+                ranges = [request.kwargs["headers"].get("Range") for request in self.get.call_args_list]
+                probe = ["bytes=0-0"] if start == 5 and rest != self.content[5:] else []
+                self.assertEqual(ranges, [None, "bytes=5-", *probe])
 
     def test_changed_hash_on_retry_does_not_publish(self):
         self.use_fid_record()

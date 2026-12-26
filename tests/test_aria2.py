@@ -54,6 +54,36 @@ class Aria2TlsRecoveryTests(unittest.TestCase):
         self.plugin.add_uri.assert_not_called()
         self.account.download.assert_not_called()
 
+    def test_zero_byte_hostname_mismatch_on_managed_download_uses_verified_https(self):
+        self.task["aria2_pending"] = {"file108": {"path": self.path, "size": 100}}
+        with patch.dict(os.environ, QAS_ARIA2_STAGE_NEW="1"):
+            self.plugin.run(self.task, account=self.account)
+        options = self.plugin.add_uri.call_args.args[0][1]
+        self.assertEqual(options["out"], self.name + ".qas.part")
+        self.assertEqual(options["check-certificate"], "true")
+        self.failure["errorMessage"] = "SSL/TLS handshake failure: hostname does not match"
+        self.failure["files"][0]["path"] += ".qas.part"
+        self.plugin.run(self.task, account=self.account)
+        self.assertEqual(self.task["aria2_tls_failures"][self.key],
+                         dict(self.receipt, gid="e" * 16, partial=True))
+        self.assertIn("证书域名不匹配", self.output.getvalue())
+        self.plugin.add_uri.assert_called_once()
+
+    def test_managed_download_requires_consistent_sizes_and_no_control_file(self):
+        part = self.folder / (self.name + ".qas.part")
+        part.write_bytes(b"x" * 100)
+        for done, control in ((99, False), (100, True)):
+            task = dict(self.task, aria2_tracking={"file108": dict(self.tracking, partial=True)})
+            if control:
+                Path(str(part) + ".aria2").touch()
+            status = dict(status="complete", totalLength="100", completedLength=str(done),
+                          files=[dict(path="/downloads/cartoon/" + part.name, completedLength="100")])
+            self.plugin._make_rpc_request.return_value = {"result": status}
+            self.plugin.run(task, account=self.account)
+            self.assertNotIn("aria2_video_sizes", task)
+            self.assertFalse((self.folder / self.name).exists())
+            self.assertEqual(part.read_bytes(), b"x" * 100)
+
     def test_ineligible_handoff_preserves_bounded_retry(self):
         for change in ("bad_gid", "unknown_size", "nested", "paused", "cancelled", "confirmed", "not_writable",
                        "missing_folder"):
@@ -134,6 +164,29 @@ class Aria2TlsRecoveryTests(unittest.TestCase):
         self.plugin.add_uri.assert_not_called()
         self.account.download.assert_not_called()
         self.account.ls_dir.assert_not_called()
+
+    def test_manual_retry_discards_checkpoint_only_after_explicit_failure(self):
+        part = self.folder / (".qas-tls-" + "1" * 32 + ".part")
+        checkpoint = {"part": part.name, "md5": "b" * 32, "gid": self.receipt["gid"],
+                      "fid": self.latest["fid"], "size": self.latest["size"]}
+        failed = dict(self.receipt, attempted_at=9900.0, attempt_timeout=7200, failed=True, checkpoint=checkpoint)
+        self.task["aria2_tls_failures"] = {self.key: failed}
+        self.plugin.run(self.task, account=self.account, manual_latest=self.latest)
+        self.assertEqual(self.task["aria2_tls_failures"][self.key], self.receipt)
+        self.assertFalse(part.exists())
+
+        part.write_bytes(b"partial")
+        interrupted = dict(self.receipt, attempted_at=1000.0, attempt_timeout=7200, checkpoint=checkpoint)
+        self.task["aria2_tls_failures"] = {self.key: interrupted}
+        self.plugin.run(self.task, account=self.account, manual_latest=self.latest)
+        self.assertEqual(self.task["aria2_tls_failures"][self.key], dict(self.receipt, checkpoint=checkpoint))
+
+        self.task["aria2_tls_failures"][self.key].update(failed=True, resumed=True)
+        self.plugin.run(self.task, account=self.account, manual_latest=self.latest)
+        self.assertEqual(self.task["aria2_tls_failures"][self.key], self.receipt)
+        self.assertEqual(part.read_bytes(), b"partial")
+        self.plugin.add_uri.assert_not_called()
+        self.account.download.assert_not_called()
 
     def test_manual_does_not_rearm_active_mismatched_or_already_present_video(self):
         failed = dict(self.receipt, attempted_at=9900.0, failed=True)

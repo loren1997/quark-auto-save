@@ -1,6 +1,7 @@
 from contextlib import nullcontext
 import hashlib
 import io
+import sys
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -105,3 +106,17 @@ class RecoveryRangeTests(unittest.TestCase):
         ]
         with self.assertRaisesRegex(tls.RecoveryError, "MD5"):
             self.stream()
+
+
+class CrcTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux liblzma")
+    def test_native_crc64_reads_all_bytes_from_start(self):
+        data = io.BytesIO(b"123456789")
+        data.seek(4)
+        self.assertEqual(tls.file_crc64(data, tls.time.monotonic() + 10), 0x995DC9BBDF1939FA)
+        self.assertEqual(data.tell(), 9)
+
+    def test_missing_native_library_fails_closed(self):
+        with patch.object(tls.sys, "platform", "linux"), patch("ctypes.CDLL", side_effect=OSError):
+            with self.assertRaisesRegex(tls.RecoveryError, "liblzma"):
+                tls.file_crc64(io.BytesIO(b"123"), tls.time.monotonic() + 10)

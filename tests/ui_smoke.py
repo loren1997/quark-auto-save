@@ -418,7 +418,7 @@ def main():
                 page.evaluate("app.refreshRuns()")
                 view.get_by_text("正在核对文件", exact=False).wait_for()
                 assert "已保存" not in view.inner_text()
-                recovery_lines.append("HTTPS 下载恢复：已通过大小和 MD5 校验，已保存到 /downloads/cartoon/示例.mp4")
+                recovery_lines.append("HTTPS 下载恢复：已通过大小和整文件校验，已保存到 /downloads/cartoon/示例.mp4")
                 recovery.update(status="succeeded", stage="finish", query="")
                 page.evaluate("app.refreshRuns()")
                 view.get_by_text("文件已保存", exact=False).wait_for()

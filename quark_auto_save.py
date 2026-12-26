@@ -3777,7 +3777,7 @@ def _recover_tls_download(config_path):
             other.setdefault("aria2_video_sizes", {})[key] = {
                 "name": target.name, "size": target.size, "gid": target.gid, "confirmed": True}
             Config.write_json(config_path, current)
-        print(f"HTTPS 下载恢复：已通过大小和 MD5 校验，已保存到 {target.remote_path}")
+        print(f"HTTPS 下载恢复：已通过大小和整文件校验，已保存到 {target.remote_path}")
         return True
     except Exception as exc:
         reason = str(exc) if isinstance(exc, RecoveryError) else type(exc).__name__

@@ -145,6 +145,36 @@ class Aria2IntegrationTests(unittest.TestCase):
         stats = plugin._make_rpc_request("aria2.getGlobalStat")["result"]
         self.assertEqual((stats["numActive"], stats["numWaiting"], stats["numStoppedTotal"]), ("0", "0", "1"))
 
+    def test_managed_download_publishes_only_after_review_and_preserves_conflicts(self):
+        os.environ["QAS_ARIA2_STAGE_NEW"] = "1"
+        folder = self.root / "downloads" / "cartoon"
+        account = Mock(cookie="integration-only", USER_AGENT="qas-test")
+        for conflict in (False, True):
+            name = "other.mp4" if conflict else "sample.mp4"
+            target = folder / name
+            temp = folder / (name + ".qas.part")
+            account.download.return_value = ({"code": 0, "data": [{"fid": "sample",
+                "download_url": f"http://127.0.0.1:{self.server.server_port}/sample.mp4"}]}, "")
+            task = {"taskname": "sample", "savepath": "/cartoon", "addition": {"aria2": {}},
+                    "aria2_pending": {"sample": {"path": "/cartoon/" + name, "size": len(self.sample)}}}
+            self.plugin.run(task, account=account)
+            gid = task["aria2_tracking"]["sample"]["gid"]
+            self.assertEqual(self.terminal_status(gid)["status"], "complete")
+            self.assertFalse(target.exists())
+            self.assertEqual(temp.read_bytes(), self.sample)
+            if conflict:
+                target.write_bytes(b"existing")
+            self.plugin.run(task, account=account)
+            if conflict:
+                self.assertEqual(target.read_bytes(), b"existing")
+                self.assertEqual(temp.read_bytes(), self.sample)
+                self.assertNotIn("aria2_video_sizes", task)
+            else:
+                self.assertEqual(target.read_bytes(), self.sample)
+                self.assertFalse(temp.exists())
+                self.assertNotIn("aria2_tracking", task)
+                self.assertTrue(next(iter(task["aria2_video_sizes"].values()))["confirmed"])
+
     def test_existing_file_downloads_through_real_rpc_and_is_not_submitted_twice(self):
         root, sample, server, plugin = self.root, self.sample, self.server, self.plugin
         output, log_path = self.output, self.log_path

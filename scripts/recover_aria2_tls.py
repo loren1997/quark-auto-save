@@ -128,6 +128,7 @@ class Target:
     relative: str
     remote_path: str
     from_tls_failure: bool = False
+    partial: bool = False
 
 
 def select_target(config, suffix):
@@ -160,7 +161,7 @@ def select_target(config, suffix):
     if not root.startswith("/") or key != posixpath.join(remote_dir, video_stem(name)):
         raise RecoveryError("任务下载路径与历史记录不符")
     return Target(gid, name, size, str(fid or ""), cloud_dir, relative, posixpath.join(remote_dir, name),
-                  from_tls_failure=from_tls_failure)
+                  from_tls_failure=from_tls_failure, partial=from_tls_failure and record.get("partial") is True)
 
 
 def check_aria2(plugin, target, *, automatic=False):
@@ -170,14 +171,13 @@ def check_aria2(plugin, target, *, automatic=False):
 
     def same_video(path):
         directory, name = posixpath.split(posixpath.normpath(path))
+        name = name.removesuffix(".qas.part")
         return directory == folder and is_video_file({"file_name": name}) and video_stem(name) == stem
 
     def failed(item):
         files = item.get("files") or []
-        return (item.get("status") == "error" and str(item.get("errorCode")) == "1"
-                and str(item.get("errorMessage", "")).strip().casefold() == "ssl/tls handshake failure: ssl i/o error"
-                and str(item.get("completedLength")) == "0" and len(files) == 1
-                and str(files[0].get("completedLength", 0)) == "0" and files[0].get("path") == target.remote_path)
+        expected = target.remote_path + (".qas.part" if target.partial else "")
+        return _Aria2._tls_interrupted(item) and files[0].get("path") == expected
 
     reply = plugin._make_rpc_request("aria2.tellStatus", [target.gid, fields])
     if not isinstance(reply, dict):
@@ -282,6 +282,64 @@ def recovery_timeout(size):
 RANGE_SIZE = 16 * 1024 * 1024
 
 
+def file_crc64(output, deadline):
+    """从实际文件重新读取全部字节，按 OSS 的 CRC64 约定计算。"""
+    if not sys.platform.startswith("linux"):
+        raise RecoveryError("当前系统无法复核整文件 CRC64")
+    try:
+        import ctypes
+        crc = ctypes.CDLL("liblzma.so.5").lzma_crc64
+        crc.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint64]
+        crc.restype = ctypes.c_uint64
+    except (ImportError, OSError, AttributeError):
+        raise RecoveryError("缺少 liblzma，无法复核整文件 CRC64") from None
+    if crc(b"123456789", 9, 0) != 0x995DC9BBDF1939FA:
+        raise RecoveryError("CRC64 自检失败")
+    output.seek(0)
+    value = 0
+    while chunk := output.read(4 * 1024**2):
+        remaining(deadline)
+        value = crc(chunk, len(chunk), value)
+    return value
+
+
+def verify_multipart(output, account, target, expected_md5, deadline):
+    # 部分分片对象的网盘 MD5 与下载字节不同。仍要求文件 ID、目录、大小及元数据全部未变。
+    if not getattr(target, "fid", "") or target.size < 2:
+        raise RecoveryError("下载内容未通过 MD5 校验")
+    _, (url, cookie, _) = fresh_link(account, target, expected_md5)
+    identity = None
+    for pos in (0, target.size - 1):
+        seconds = remaining(deadline)
+        headers = {"Cookie": cookie, "User-Agent": account.USER_AGENT, "Accept-Encoding": "identity",
+                   "Range": f"bytes={pos}-{pos}"}
+        with requests.get(url, headers=headers, allow_redirects=False, verify=True, stream=True,
+                          timeout=(min(10, seconds), min(30, seconds))) as response:
+            h = response.headers
+            etag = h.get("ETag", "")
+            crc = h.get("x-oss-hash-crc64ecma", "")
+            if (response.status_code != 206 or h.get("Content-Length") != "1"
+                    or h.get("Content-Encoding", "identity").lower() != "identity"
+                    or h.get("Content-Range") != f"bytes {pos}-{pos}/{target.size}"
+                    or h.get("x-oss-object-type", "").lower() != "multipart"
+                    or not re.fullmatch(r'"[0-9A-Fa-f]{32}-[1-9][0-9]{0,5}"', etag)
+                    or not re.fullmatch(r"[0-9]{1,20}", crc) or int(crc) >= 2**64):
+                raise RecoveryError("MD5 不一致，无法确认分片对象的整文件 CRC64")
+            if identity is not None and identity != (etag, crc):
+                raise RecoveryError("分片对象或整文件 CRC64 发生变化")
+            identity = (etag, crc)
+            data = iter(response.iter_content(1))
+            byte = next(data, b"")
+            if len(byte) != 1 or next(data, None) is not None:
+                raise RecoveryError("分片对象校验响应长度异常")
+        output.seek(pos)
+        if output.read(1) != byte:
+            raise RecoveryError("下载内容与分片对象的首尾字节不符")
+    if file_crc64(output, deadline) != int(crc) or output.tell() != target.size:
+        raise RecoveryError("下载内容未通过整文件 CRC64 校验")
+    print("网盘 MD5 与下载内容不同，已复核同一分片对象的首尾字节和整文件 CRC64", file=sys.stderr, flush=True)
+
+
 def stream_video(output, account, target, link, deadline, digest, check_current=None):
     url, cookie, expected = link
     initial = last_size = output.tell()
@@ -339,8 +397,14 @@ def stream_video(output, account, target, link, deadline, digest, check_current=
                     last_update, last_size, milestone = now, done, (progress // 1000 + 1) * 10
         if output.tell() != end:
             raise requests.exceptions.ChunkedEncodingError("下载响应提前结束")
-    if output.tell() != target.size or digest.hexdigest() != expected:
-        raise RecoveryError("下载内容未通过大小和 MD5 校验")
+    if output.tell() != target.size:
+        raise RecoveryError("下载内容未通过大小校验")
+    if digest.hexdigest() != expected:
+        try:
+            verify_multipart(output, account, target, expected, deadline)
+        finally:
+            # 复核失败不能把探测位置当作断点并重写原有内容。
+            output.seek(0, os.SEEK_END)
 
 
 def copy_checkpoint(checkpoint, target, md5, folder, output, digest, deadline):
@@ -424,15 +488,33 @@ def _recover(config, suffix, download, before_publish, deadline, checkpoint, rem
                 elif remember is not None:
                     remember({"part": temporary.name, "md5": link[2], "gid": target.gid,
                               "fid": target.fid, "size": target.size})
-            for attempt in range(2):
+            max_retries = 5
+            best_size = output.tell()
+            stalled = 0
+            for attempt in range(max_retries + 1):
                 try:
                     stream_video(output, account, target, link, deadline, digest, check_current)
                     break
                 except requests.RequestException as exc:
-                    remaining(deadline)
-                    if attempt or output.tell() >= target.size:
+                    seconds = remaining(deadline)
+                    done = output.tell()
+                    if attempt == max_retries or done >= target.size:
                         raise
-                    print(f"连接中断（{type(exc).__name__}），重新取链后重试一次", file=sys.stderr, flush=True)
+                    # 服务器可能忽略 Range 从头返回，重复写入旧前缀不算进展。
+                    stalled = 0 if done > best_size else stalled + 1
+                    if stalled >= 2:
+                        raise
+                    best_size = max(best_size, done)
+                    delay = 0.5 * 2 ** attempt if best_size else 0
+                    if seconds <= delay:
+                        raise RecoveryError("剩余恢复时限不足以重试") from None
+                    print(f"连接中断（{type(exc).__name__}），{delay:g} 秒后重新取链重试 {attempt + 1}/{max_retries}",
+                          file=sys.stderr, flush=True)
+                    if delay:
+                        time.sleep(delay)
+                        remaining(deadline)
+                    if check_current is not None:
+                        check_current()
                     _, link = fresh_link(account, target, link[2])
                     # 上一请求可能忽略 Range 并从头开始，按真实临时文件重算摘要。
                     output.seek(0)
@@ -492,7 +574,7 @@ def main(argv=None):
         print(f"恢复已停止（{type(exc).__name__}），请检查连接、配置及共享目录", file=sys.stderr)
         return 1
     if args.download:
-        print("视频已通过大小与 MD5 校验并写入下载目录。AriaNg 仍保留原失败记录。")
+        print("视频已通过大小与整文件校验并写入下载目录。AriaNg 仍保留原失败记录。")
     else:
         print("只读核对通过。加 --download 即可恢复该视频。")
     return 0
