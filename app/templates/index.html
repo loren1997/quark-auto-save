@@ -96,18 +96,31 @@
               <div class="col-auto"><button type="button" class="btn btn-outline-primary" :disabled="runsLoading" @click="refreshRuns()">刷新日志</button></div>
             </div>
             <p class="text-muted">任务在后台执行，关闭页面不会中断。普通下载进度请在 Aria2 查看。遇到零字节 TLS 握手中断时，请在下方选择「HTTPS 下载恢复」查看进度和结果。</p>
-            <p v-if="downloadSummary" class="small" id="download-summary">
+            <div v-if="runsLoginRequired" class="alert alert-warning" role="alert">
+              登录已失效，日志刷新已暂停。
+              <a href="/login" target="_blank" rel="noopener noreferrer" class="alert-link">重新登录（新标签页）</a>
+              后返回本页即可继续查看原记录，也可点击“刷新日志”。
+            </div>
+            <p v-if="downloadSummary && !runsError" class="small" id="download-summary">
               主程序共享下载目录{{ downloadSummary.local }} · 全部任务待提交 {{ downloadSummary.pending }} 个 ·
               跟踪中 {{ downloadSummary.tracking }} 个
-              <span v-if="downloadSummary.tls_failures" class="text-danger">
-                · TLS 握手中断记录 {{ downloadSummary.tls_failures }} 条，请保留 AriaNg 记录。自动恢复需要挂载可写的共享下载目录
+              <span v-if="downloadSummary.tls_failures" class="d-block text-muted">
+                TLS 握手中断历史记录 {{ downloadSummary.tls_failures }} 条，不代表缺集数。
+                <span v-if="downloadSummary.tls_pending != null">
+                  待恢复或续传 {{ downloadSummary.tls_pending }} · 已启动，结果待确认 {{ downloadSummary.tls_attempted }} ·
+                  恢复失败，已停止重试 {{ downloadSummary.tls_failed }} · 已确认或取消 {{ downloadSummary.tls_closed }} ·
+                  其他未安排恢复 {{ downloadSummary.tls_inactive }}
+                </span>
+                <span class="d-block">请保留 AriaNg 原始记录，恢复结果以“HTTPS 下载恢复”日志为准。
+                  <span v-if="downloadSummary.local !== '可读写'" class="text-danger">自动恢复需要挂载可读写的共享下载目录。</span>
+                </span>
               </span>
             </p>
             <div class="form-inline mb-3">
               <label for="run-retention-days" class="mr-2">历史日志保留</label>
               <input id="run-retention-days" type="number" min="1" max="365" step="1" class="form-control mr-2" style="width: 100px" v-model.number="formData.run_history.retention_days">
               <span class="mr-3">天</span>
-              <button type="button" class="btn btn-outline-primary" @click="saveConfig().then(() => refreshRuns())">保存设置</button>
+              <button type="button" class="btn btn-outline-primary" :disabled="runsLoginRequired" @click="saveConfig().then(() => refreshRuns())">保存设置</button>
               <small class="text-muted w-100 mt-2">按运行结束时间保留，默认 7 天，可设 1–365 天；每 5 分钟自动清理过期记录。运行中和排队任务不会删除。保存设置也会保存当前页面其他配置修改。</small>
             </div>
             <div v-if="queuedRuns.length" class="card mb-3">
@@ -127,15 +140,19 @@
                 </div>
               </div>
             </div>
+            <p v-if="pendingLoadError" class="text-muted small" role="status">暂时无法更新等待自动查找的订阅，稍后自动重试。</p>
             <div v-if="runsError" class="alert alert-warning" role="alert">{{ runsError }}</div>
-            <p v-if="!runs.length && !runsLoading" class="text-muted">暂无运行记录，启动任务后会自动显示。</p>
+            <p v-if="!runsLoginRequired && !runsError && !runDetail" class="text-muted" role="status">
+              {{ runsLoading ? '正在读取运行日志…' : '暂无运行记录，启动任务后会自动显示。' }}
+            </p>
             <div v-if="runs.length" class="form-group">
               <label for="run-history">运行记录</label>
               <select id="run-history" class="form-control" :value="selectedRunId" @change="selectRun($event.target.value)">
+                <option v-if="selectedRunMissing" :value="selectedRunId" disabled>请选择其他运行记录</option>
                 <option v-for="run in runs" :key="run.id" :value="run.id">{{ run.created_at | ts2date }} · {{ runHistoryLabel(run) }} · {{ runStatusLabel(run.status) }}</option>
               </select>
             </div>
-            <div v-if="runDetail" class="card mb-3">
+            <div v-if="runDetail && !runsError" class="card mb-3">
               <div class="card-body">
                 <div class="d-flex flex-wrap justify-content-between align-items-center">
                   <h5 class="mb-2">{{ runDetail.task || '全部任务' }}</h5>
@@ -148,13 +165,14 @@
                 <div v-if="isRunActive(runDetail) && runDetail.source && runDetail.source !== runDetail.task"><strong>当前来源：</strong>{{ runDetail.source }}</div>
                 <div v-if="isRunActive(runDetail) && runDetail.query" style="overflow-wrap: anywhere;"><strong>当前查询或文件：</strong>{{ runDetail.query }}</div>
                 <div class="small text-muted mt-2">开始：{{ (runDetail.started_at || runDetail.created_at) | ts2date }}<span v-if="runDetail.finished_at"> · 结束：{{ runDetail.finished_at | ts2date }}</span></div>
-                <div v-if="runDetail.error" class="alert alert-warning mt-3 mb-0">{{ runDetail.error }}</div>
-                <div v-if="runDetail.warning" class="alert alert-warning mt-3 mb-0">本轮日志包含失败或未完成项，请查看下方具体原因。</div>
+                <div v-if="recoveryNotice" class="alert alert-warning mt-3 mb-0">{{ recoveryNotice }}</div>
+                <div v-else-if="runDetail.error" class="alert alert-warning mt-3 mb-0">{{ runDetail.error }}</div>
+                <div v-else-if="runDetail.warning" class="alert alert-warning mt-3 mb-0">本轮日志包含失败或未完成项，请查看下方具体原因。</div>
                 <div v-if="runDetail.trigger === 'https_recovery'" class="mt-3">
                   <div v-if="recoveryProgress" id="https-recovery-progress">
                     <div class="d-flex flex-wrap justify-content-between align-items-baseline mb-1" role="status" aria-atomic="true">
                       <strong class="mr-2">已接收 {{ recoveryProgress.percent }}%</strong>
-                      <span v-if="recoveryProgress.saved" class="text-success">大小和 MD5 校验通过，文件已保存</span>
+                      <span v-if="recoveryProgress.saved" class="text-success">大小和整文件校验通过，文件已保存</span>
                       <span v-else-if="isRunActive(runDetail) && recoveryProgress.percent === 100">正在核对文件，等待保存结果</span>
                       <span v-else-if="isRunActive(runDetail) && recoveryProgress.speed">{{ recoveryProgress.speed }}</span>
                     </div>
@@ -171,11 +189,11 @@
                 <p v-else-if="runDetail.status === 'succeeded'" class="small text-muted mb-0 mt-2">本轮已结束，请查看下方的补集、转存和下载提交结果。</p>
               </div>
             </div>
-            <div v-if="runDetail" class="d-flex justify-content-between mb-2">
-              <span class="text-muted small">实时更新 · 每次运行最多保留 1000 行、512 KB 日志</span>
+            <div v-if="runDetail && (!runsError || runLog)" class="d-flex justify-content-between mb-2">
+              <span class="text-muted small">{{ runsError ? '上次读取的日志' : '实时更新' }} · 每次运行最多保留 1000 行、512 KB 日志</span>
               <label class="small mb-0"><input type="checkbox" v-model="runFollow"> 跟随最新日志</label>
             </div>
-            <pre v-if="runDetail" ref="runLogView" id="run-log-output" tabindex="0" aria-label="运行日志内容" class="border rounded p-3 bg-light" style="white-space: pre-wrap; overflow-wrap: anywhere; max-height: 65vh; overflow-y: auto;">{{ runLog || '正在等待任务输出…' }}</pre>
+            <pre v-if="runDetail && (!runsError || runLog)" ref="runLogView" id="run-log-output" tabindex="0" aria-label="运行日志内容" class="border rounded p-3 bg-light" style="white-space: pre-wrap; overflow-wrap: anywhere; max-height: 65vh; overflow-y: auto;">{{ runLog || (isRunActive(runDetail) ? '正在等待任务输出…' : '本次运行暂无可显示的日志。') }}</pre>
           </section>
 
           <div v-if="activeTab === 'config'">
@@ -967,6 +985,7 @@
         runs: [],
         downloadSummary: null,
         pendingSubscriptions: [],
+        pendingLoadError: false,
         selectedRunId: '',
         runDetail: null,
         runCursor: 0,
@@ -974,9 +993,10 @@
         runFollow: true,
         runNotice: '',
         runsError: '',
+        runsLoginRequired: false,
         runsLoading: false,
-          runRequestPending: false,
-          runsRevision: 0,
+        runRequestPending: false,
+        runsRevision: 0,
         runsTimer: null,
         taskDirs: [""],
         taskDirSelected: "",
@@ -1031,8 +1051,15 @@
         backgroundRun() {
           return this.transferRun || this.runs.find(run => run.trigger === 'https_recovery' && this.isRunActive(run));
         },
+        selectedRunMissing() {
+          return this.selectedRunId && !this.runs.some(run => run.id === this.selectedRunId);
+        },
         transferRun() {
           return this.runs.find(run => run.trigger !== 'https_recovery' && run.status === 'running') || this.queuedRuns[0];
+        },
+        recoveryNotice() {
+          if (this.runDetail?.trigger !== 'https_recovery' || this.runDetail.status !== 'failed') return '';
+          return this.runLog.split('\n').reverse().find(line => line.startsWith('HTTPS 下载恢复未完成：')) || '';
         },
         recoveryProgress() {
           if (this.runDetail?.trigger !== 'https_recovery') return null;
@@ -1043,7 +1070,7 @@
             const match = format.exec(lines[i]);
             if (!match || Number(match[1]) > 100) continue;
             const saved = this.runDetail.status === 'succeeded' && !this.runDetail.warning &&
-              lines.some(line => line.startsWith('HTTPS 下载恢复：已通过大小和 MD5 校验，已保存到 '));
+              lines.some(line => /^HTTPS 下载恢复：已通过大小和(?:整文件| MD5 )校验，已保存到 /.test(line));
             return {percent: Number(match[1]), amount: match[2], speed: match[3], saved};
           }
           return null;
@@ -1080,7 +1107,7 @@
         this.refreshRuns();
         this.runsTimer = setInterval(() => {
           if (!document.hidden) {
-            this.refreshRuns();
+            if (!this.runsLoginRequired) this.refreshRuns();
             if (this.activeTab === 'discovery' && this.calendar.refreshing) this.loadDiscovery();
             if (this.activeTab === 'config' && this.telegramAttemptId && ['starting', 'waiting_qr', 'waiting_password'].includes(this.telegramStatus?.state) && Date.now() >= this.telegramQrNextPoll) this.pollTelegramQr();
           }
@@ -1094,10 +1121,12 @@
           }
         });
         window.addEventListener('beforeunload', this.handleBeforeUnload);
+        window.addEventListener('focus', this.resumeRunLogs);
       },
       beforeDestroy() {
         clearInterval(this.runsTimer);
         window.removeEventListener('beforeunload', this.handleBeforeUnload);
+        window.removeEventListener('focus', this.resumeRunLogs);
       },
       methods: {
         telegramStateLabel(state) {
@@ -1280,13 +1309,8 @@
             const response = await axios.post('/api/runs', payload);
             if (!response.data.success) throw new Error(response.data.message || '启动失败');
             const run = response.data.data;
-            this.runsRevision++;
             this.runs = [run, ...this.runs.filter(item => item.id !== run.id)].slice(0, 20);
-            this.selectedRunId = run.id;
-            this.runDetail = run;
-            this.runCursor = 0;
-            this.runLog = '';
-            await this.refreshRuns();
+            await this.selectRun(run.id);
           } catch (error) {
             this.runNotice = error.response?.data?.message || error.message || '后台任务启动失败';
             await this.refreshRuns();
@@ -1295,47 +1319,69 @@
             this.runRequestPending = false;
           }
         },
+        clearRunDetail() {
+          this.runDetail = null;
+          this.runCursor = 0;
+          this.runLog = '';
+        },
         selectRun(id) {
           this.runsRevision++;
           this.selectedRunId = id;
-          this.runDetail = this.runs.find(run => run.id === id) || null;
-          this.runCursor = 0;
-          this.runLog = '';
-          this.refreshRuns();
+          this.runsError = '';
+          this.clearRunDetail();
+          return this.refreshRuns();
         },
         openRun(id) {
           this.selectRun(id);
           this.changeTab('runs');
+        },
+        resumeRunLogs() {
+          if (this.runsLoginRequired) this.refreshRuns();
+        },
+        runLoginExpired(error) {
+          return error.response?.status === 401 || error.message === '未登录';
+        },
+        async readRunData(url, params) {
+          const response = await axios.get(url, {params, timeout: 15000});
+          if (/\/login(?:[?#]|$)/.test(response.request?.responseURL || '')) throw new Error('未登录');
+          if (!response.data?.success) throw new Error(response.data?.message || '读取运行信息失败');
+          return response.data;
         },
         async refreshRuns() {
           if (this.runsLoading) return;
           this.runsLoading = true;
           const revision = this.runsRevision;
           try {
-            const [response, pending] = await Promise.all([axios.get('/api/runs'), axios.get('/api/discovery/pending')]);
+            const [response, pending] = await Promise.all([
+              this.readRunData('/api/runs'),
+              this.readRunData('/api/discovery/pending').catch(error => {
+                if (this.runLoginExpired(error)) throw error;
+                return null;
+              })
+            ]);
             if (revision !== this.runsRevision) return;
-            if (pending.data.success) this.pendingSubscriptions = pending.data.data;
-            if (!response.data.success) throw new Error(response.data.message || '读取运行记录失败');
+            this.runsLoginRequired = false;
+            this.pendingLoadError = !pending;
+            if (pending) this.pendingSubscriptions = pending.data;
             const previous = new Map(this.runs.map(run => [run.id, run.status]));
-            this.runs = response.data.data;
-            this.downloadSummary = response.data.downloads || null;
+            this.runs = response.data;
+            this.downloadSummary = response.downloads || null;
             const finished = this.runs.find(run => ['queued', 'running'].includes(previous.get(run.id)) && !this.isRunActive(run));
             if (finished) {
               this.runNotice = `${finished.task || '任务'}：${this.runStatusLabel(finished.status)}，结果见运行日志`;
-              if (!this.configModified) await this.fetchData();
+              if (!this.configModified) this.fetchData();
             }
-            if (!this.runs.some(run => run.id === this.selectedRunId)) {
-              this.selectedRunId = this.runs.length ? this.runs[0].id : '';
-              this.runCursor = 0;
-              this.runLog = '';
-              this.runDetail = null;
+            if (this.selectedRunMissing) {
+              this.clearRunDetail();
+              this.runsError = '所选运行记录已不在列表中，可能已过期。' + (this.runs.length ? '请重新选择。' : '暂无其他运行记录。');
+              return;
             }
+            if (!this.selectedRunId && this.runs.length) this.selectedRunId = this.runs[0].id;
             const id = this.selectedRunId;
             if (id) {
-              const detail = await axios.get(`/api/runs/${id}`, {params: {after: this.runCursor}});
-              if (!detail.data.success) throw new Error(detail.data.message || '读取日志失败');
-              if (id === this.selectedRunId && revision === this.runsRevision) {
-                const data = detail.data.data;
+              const {data} = await this.readRunData(`/api/runs/${id}`, {after: this.runCursor});
+              if (revision !== this.runsRevision) return;
+              if (id === this.selectedRunId) {
                 if (data.truncated) this.runLog = '较早日志已省略，以下显示当前保留的内容。\n';
                 this.runLog += (data.logs || []).map(line => line.text).join('\n') + ((data.logs || []).length ? '\n' : '');
                 this.runLog = this.runLog.split('\n').slice(-2000).join('\n');
@@ -1349,9 +1395,23 @@
             }
             this.runsError = '';
           } catch (error) {
-            this.runsError = error.response?.data?.message || error.message || '读取日志失败，稍后自动重试';
+            if (revision !== this.runsRevision) return;
+            if (this.runLoginExpired(error)) {
+              // 只保留所选 ID。重新登录后从头读取，不重放启动任务的请求。
+              this.runsLoginRequired = true;
+              this.runs = [];
+              this.downloadSummary = null;
+              this.pendingSubscriptions = [];
+              this.pendingLoadError = false;
+              this.runNotice = '';
+              this.runsError = '';
+              this.clearRunDetail();
+            } else {
+              this.runsError = error.response?.data?.message || '读取运行日志失败，请检查服务连接后刷新。';
+            }
           } finally {
             this.runsLoading = false;
+            if (revision !== this.runsRevision) this.refreshRuns();
           }
         },
         checkNewVersion() {

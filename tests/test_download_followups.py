@@ -46,11 +46,37 @@ class DownloadFollowupTests(unittest.TestCase):
         qas.Config.write_json(self.path, self.config)
 
     def test_download_summary_exposes_counts_and_local_access_only(self):
-        self.assertEqual(web.download_summary(), {"local": "未配置", "tracking": 1, "pending": 1, "tls_failures": 0})
+        self.assertEqual(web.download_summary(), {
+            "local": "未配置", "tracking": 1, "pending": 1, "tls_failures": 0,
+            "tls_pending": 0, "tls_attempted": 0, "tls_failed": 0, "tls_closed": 0, "tls_inactive": 0,
+        })
         os.environ["QAS_ARIA2_LOCAL_DIR"] = self.path
         self.assertEqual(web.download_summary()["local"], "不可用")
         os.environ["QAS_ARIA2_LOCAL_DIR"] = str(Path(self.path).parent)
         self.assertEqual(web.download_summary()["local"], "可读写")
+
+    def test_download_summary_separates_recovery_states_without_exposing_receipts(self):
+        self.prepare_tls()
+        self.task["aria2_tls_failures"].update({
+            "legacy": dict(self.receipt, attempted_at=1),
+            "claimed": dict(self.receipt, attempted_at=1, attempt_timeout=7200, checkpoint={"fid": "f"}),
+            "delayed": dict(self.receipt, attempted_at=1, attempt_timeout=7200, checkpoint={"fid": "f"},
+                            retry_after=4102444800),
+            "failed": dict(self.receipt, attempted_at=1, attempt_timeout=7200, failed=True),
+            "cancelled": dict(self.receipt, cancelled=True),
+            "replaced": dict(self.receipt, failed=True),
+            "invalid": None,
+        })
+        self.task["aria2_video_sizes"] = {"replaced": {"confirmed": True}}
+        qas.Config.write_json(self.path, self.config)
+        self.assertEqual(web.download_summary(), {
+            "local": "可读写", "tracking": 0, "pending": 1, "tls_failures": 8,
+            "tls_pending": 3, "tls_attempted": 1, "tls_failed": 1, "tls_closed": 2, "tls_inactive": 1,
+        })
+        self.assertEqual(qas.Config.read_json(self.path), self.config)
+        self.task["addition"]["aria2"]["pause"] = True
+        qas.Config.write_json(self.path, self.config)
+        self.assertEqual(web.download_summary()["tls_pending"], 0)
 
     def test_tls_exhaustion_persists_a_receipt_but_does_not_repeat_monitor_forever(self):
         self.task["aria2_tracking"]["f"]["attempt"] = 2
@@ -191,6 +217,53 @@ class DownloadFollowupTests(unittest.TestCase):
         web.run_download_monitor()
         self.manager.start.assert_not_called()
         self.add.assert_not_called()
+
+    def test_network_resume_waits_and_stops_after_two_delayed_attempts(self):
+        self.prepare_tls()
+        binding = {"part": ".qas-tls-" + "2" * 32 + ".part", "gid": self.gid,
+                   "fid": "f", "md5": "a" * 32, "size": 20}
+
+        def timeout(*args, checkpoint, remember, **kwargs):
+            if checkpoint is None:
+                remember(binding)
+            else:
+                self.assertEqual(checkpoint, binding)
+            raise tls.TransportError("网络中断")
+
+        with patch.object(tls, "recover", side_effect=timeout) as recover:
+            for delay in (120, 600, None):
+                start = qas.time.time()
+                self.assertFalse(qas.recover_tls_download(self.path))
+                current = qas.Config.read_json(self.path)
+                row = current["tasklist"][0]["aria2_tls_failures"][self.key]
+                self.assertIsNone(qas.next_tls_recovery(current))
+                self.assertTrue(row["resume_ready"])
+                self.assertEqual(row["checkpoint"], binding)
+                if delay:
+                    self.assertGreaterEqual(row["retry_after"], start + delay)
+                    self.assertEqual(web.download_summary()["tls_pending"], 1)
+                    self.assertTrue(qas.recover_tls_download(self.path))
+                    row["retry_after"] = 0
+                    qas.Config.write_json(self.path, current)
+                    self.assertIsNotNone(qas.next_tls_recovery(current))
+                else:
+                    self.assertTrue(row["failed"])
+                    self.assertNotIn("retry_after", row)
+            self.assertEqual(recover.call_count, 3)
+
+    def test_confirmed_smaller_history_requires_exact_upgrade_binding(self):
+        self.prepare_tls()
+        self.receipt.update(partial=True)
+        old = {"name": "测试.mkv", "size": 19, "gid": "1" * 16}
+        self.task["aria2_video_sizes"] = {self.key: dict(old, confirmed=True)}
+        self.assertIsNone(qas.next_tls_recovery(self.config))
+        self.receipt["previous"] = old
+        self.assertIsNotNone(qas.next_tls_recovery(self.config))
+        self.receipt["failed"] = True
+        self.assertEqual(web.tls_recovery_counts(self.config)["tls_failed"], 1)
+        self.receipt.pop("failed")
+        self.task["aria2_video_sizes"][self.key]["cancelled"] = True
+        self.assertIsNone(qas.next_tls_recovery(self.config))
 
     def test_config_changes_while_streaming_prevent_publication(self):
         self.prepare_tls()

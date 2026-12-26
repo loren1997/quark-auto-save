@@ -541,6 +541,26 @@ class BackgroundRunApiTests(RunFixture):
                               ("/api/runs/" + "a" * 32, "get"), ("/run_script_now", "post")):
             self.assertEqual(getattr(self.client, method)(route).status_code, 401)
 
+    def test_expired_session_can_reopen_saved_history_after_login_and_restart(self):
+        run_id = "b" * 32
+        self.web_manager._persist({"id": run_id, "status": "succeeded", "created_at": now(),
+                                   "finished_at": now(), "logs": [{"cursor": 1, "text": "历史日志"}], "cursor": 1})
+        self.assertEqual(self.client.get("/api/runs").json["data"][0]["id"], run_id)
+        with self.client.session_transaction() as session:
+            session.clear()
+        web.run_managers.clear()
+        for endpoint in ("/api/runs", f"/api/runs/{run_id}", "/api/discovery/pending"):
+            response = self.client.get(endpoint)
+            self.assertEqual(response.status_code, 401)
+            self.assertEqual(response.json, {"success": False, "message": "未登录"})
+        self.assertFalse(web.run_managers)
+        self.assertEqual(self.client.post("/login", data=self.config["webui"]).status_code, 302)
+        self.managers.append(web.get_run_manager())
+        result = self.client.get(f"/api/runs/{run_id}?after=0").json["data"]
+        self.assertEqual(result["logs"], [{"cursor": 1, "text": "历史日志"}])
+        self.assertEqual(result["id"], run_id)
+        self.assertEqual(len(self.client.get("/api/runs").json["data"]), 1)
+
     def test_original_link_run_passes_the_selected_task_and_records_its_mode(self):
         url = "https://pan.quark.cn/s/example#/list/share/folder"
         task = {"taskname": "指定作品", "shareurl": url}

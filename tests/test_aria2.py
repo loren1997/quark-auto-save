@@ -69,6 +69,62 @@ class Aria2TlsRecoveryTests(unittest.TestCase):
         self.assertIn("证书域名不匹配", self.output.getvalue())
         self.plugin.add_uri.assert_called_once()
 
+    def test_larger_managed_version_binds_smaller_archived_history_on_first_tls_failure(self):
+        old = dict(name="测试剧.S01E108.mkv", size=2732215910, gid="b" * 16)
+        history = dict(old, confirmed=True, fid="older")
+        self.task["aria2_video_sizes"] = {self.key: history.copy()}
+        self.task["aria2_pending"] = {"file108": {"path": self.path, "size": 2732354766}}
+        with patch.dict(os.environ, QAS_ARIA2_STAGE_NEW="1"):
+            self.plugin.run(self.task, account=self.account)
+        self.assertEqual(self.plugin.add_uri.call_args.args[0][1]["out"], self.name + ".qas.part")
+        self.failure["files"][0]["path"] += ".qas.part"
+        self.plugin.run(self.task, account=self.account)
+        self.assertNotIn("aria2_tracking", self.task)
+        self.assertNotIn("aria2_pending", self.task)
+        receipt = dict(self.receipt, gid="e" * 16, size=2732354766, partial=True, previous=old)
+        self.assertEqual(self.task["aria2_tls_failures"], {self.key: receipt})
+        self.assertEqual(self.task["aria2_video_sizes"], {self.key: history})
+        self.assertTrue(self.plugin._tls_history_allows(history, receipt))
+        self.assertIn("后台 HTTPS", self.output.getvalue())
+        self.plugin.add_uri.assert_called_once()
+
+    def test_larger_tls_recovery_needs_an_exact_current_binding(self):
+        old = dict(name="测试剧.S01E108.mkv", size=90, gid="b" * 16)
+        history = dict(old, confirmed=True)
+        managed = dict(self.receipt, partial=True)
+        bound = dict(managed, previous=old)
+        for changed in ({"size": 100}, {"size": 101}, {"size": 0}, {"size": None}, {"gid": "bad"},
+                        {"gid": bound["gid"]}, {"name": "测试剧.S01E107.mkv"}, {"name": "测试剧.S01E108.srt"}):
+            with self.subTest(changed=changed):
+                other = dict(old, **changed)
+                self.assertFalse(self.plugin._tls_history_allows(dict(other, confirmed=True),
+                                                                 dict(managed, previous=other)))
+        for previous in (None, {}, old, dict(history, cancelled=True), dict(history, size=85),
+                         dict(history, name=self.name), dict(history, gid="f" * 16)):
+            self.assertFalse(self.plugin._tls_history_allows(previous, bound))
+        for record in (managed, dict(bound, partial=False), dict(bound, cancelled=True), dict(bound, confirmed=True)):
+            self.assertFalse(self.plugin._tls_history_allows(history, record))
+        self.task["aria2_video_sizes"] = {self.key: history}
+        legacy = dict(managed, failed=True)
+        self.task["aria2_tls_failures"] = {self.key: legacy.copy()}
+        self.plugin.run(self.task, account=self.account, manual_latest=self.latest)
+        self.assertEqual(self.task["aria2_tls_failures"], {self.key: legacy})
+
+    def test_larger_tls_handoff_never_binds_around_existing_files(self):
+        old = dict(name="测试剧.S01E108.mkv", size=90, gid="b" * 16, confirmed=True)
+        self.task["aria2_video_sizes"] = {self.key: old}
+        self.failure["files"][0]["path"] += ".qas.part"
+        for filename in (old["name"], self.name + ".qas.part", self.name + ".qas.part.aria2"):
+            with self.subTest(filename=filename):
+                path = self.folder / filename
+                path.write_bytes(b"existing")
+                tracking = dict(self.tracking, partial=True, attempt=self.plugin._max_refreshes)
+                task = dict(self.task, aria2_tracking={"file108": tracking})
+                self.plugin.run(task, account=self.account)
+                self.assertNotIn("previous", task["aria2_tls_failures"][self.key])
+                self.assertEqual(path.read_bytes(), b"existing")
+                path.unlink()
+
     def test_managed_download_requires_consistent_sizes_and_no_control_file(self):
         part = self.folder / (self.name + ".qas.part")
         part.write_bytes(b"x" * 100)
@@ -184,6 +240,12 @@ class Aria2TlsRecoveryTests(unittest.TestCase):
         self.task["aria2_tls_failures"][self.key].update(failed=True, resumed=True)
         self.plugin.run(self.task, account=self.account, manual_latest=self.latest)
         self.assertEqual(self.task["aria2_tls_failures"][self.key], self.receipt)
+        self.assertEqual(part.read_bytes(), b"partial")
+        self.task["aria2_tls_failures"][self.key] = dict(
+            self.receipt, checkpoint=checkpoint, attempted_at=9900.0, attempt_timeout=7200,
+            failed=True, resumed=True, resume_ready=True, retry_count=2, retry_after=10100.0)
+        self.plugin.run(self.task, account=self.account, manual_latest=self.latest)
+        self.assertEqual(self.task["aria2_tls_failures"][self.key], dict(self.receipt, checkpoint=checkpoint))
         self.assertEqual(part.read_bytes(), b"partial")
         self.plugin.add_uri.assert_not_called()
         self.account.download.assert_not_called()

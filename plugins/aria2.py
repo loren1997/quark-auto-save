@@ -233,13 +233,37 @@ class Aria2:
         return (bool(size) and receipt.get("fid") == fid and receipt.get("name") == name
                 and self._entry_size(receipt) == size)
 
+    @staticmethod
+    def _tls_history_allows(history, record):
+        """只放行本次握手失败时明确绑定的较小旧版本，历史回执不自动补交。"""
+        if not isinstance(record, dict) or record.get("confirmed") or record.get("cancelled"):
+            return False
+        if history is None:
+            return "previous" not in record
+        if not isinstance(history, dict) or history.get("cancelled"):
+            return False
+        if not history.get("confirmed"):
+            return "previous" not in record
+        if (record.get("partial") is not True or history.get("confirmed") is not True
+                or record.get("previous") != {k: history.get(k) for k in ("gid", "name", "size")}):
+            return False
+        for item in (history, record):
+            name, gid = item.get("name"), item.get("gid")
+            if (not isinstance(name, str) or re.search(r"[/\\:\x00-\x1f]", name) or not _video_stem(name)
+                    or not isinstance(gid, str) or not re.fullmatch(r"[a-fA-F0-9]{16}", gid)):
+                return False
+        old_size = file_size_bytes(history.get("size"))
+        return (history["gid"].lower() != record["gid"].lower()
+                and video_stem(history["name"]) == video_stem(record["name"])
+                and old_size is not None and old_size < (file_size_bytes(record.get("size")) or 0))
+
     def _tls_ready(self, task, record, folder, remote_dir):
         """HTTPS 恢复只支持保存目录直属的普通文件，不能覆盖本地文件或接管分片。"""
         root = os.environ.get("QAS_ARIA2_LOCAL_DIR")
         fid, name = record.get("fid"), record["name"]
         cloud_dir = task["savepath"]
         previous = task.get("aria2_video_sizes", {}).get(posixpath.join(remote_dir, video_stem(name)))
-        if previous and (not isinstance(previous, dict) or previous.get("confirmed") or previous.get("cancelled")):
+        if not self._tls_history_allows(previous, record):
             return False
         if (folder is None or not root or not self._entry_size(record)
                 or not isinstance(fid, str) or not fid.strip()
@@ -391,17 +415,21 @@ class Aria2:
                 state = status.get("status")
                 key = posixpath.join(remote_dir, _video_stem(name))
                 if self._tls_interrupted(status):
-                    direct = (record["path"] == posixpath.join(task["savepath"], name)
+                    receipt = {k: record[k] for k in ("gid", "name", "size", "fid", "partial") if k in record}
+                    history = task.get("aria2_video_sizes", {}).get(key)
+                    if receipt.get("partial") is True and isinstance(history, dict) and history.get("confirmed"):
+                        receipt["previous"] = {k: history.get(k) for k in ("gid", "name", "size")}
+                    direct = (not record.get("stage") and record["path"] == posixpath.join(task["savepath"], name)
                               and status["files"][0]["path"] == posixpath.join(remote_dir, self._output_name(record))
                               and key not in task.get("aria2_pending_upgrades", {})
-                              and self._tls_ready(task, record, folder, remote_dir))
+                              and self._tls_ready(task, receipt, folder, remote_dir))
                     if not direct:
+                        receipt.pop("previous", None)
                         self._retry_download(record, pending)
                         if fid in pending:
                             pending[fid]["tls_retry"] = True
                     if direct or (self._entry_size(record) and record.get("attempt", 0) >= self._max_refreshes):
-                        task.setdefault("aria2_tls_failures", {}).setdefault(key, {
-                            k: record[k] for k in ("gid", "name", "size", "fid", "partial") if k in record})
+                        task.setdefault("aria2_tls_failures", {}).setdefault(key, receipt)
                         if direct:
                             print(f"Aria2下载: 已安排后台 HTTPS 下载恢复 {name}")
                         else:
@@ -553,12 +581,12 @@ class Aria2:
             receipt = task["aria2_tls_failures"][key]
             if (isinstance(receipt, dict) and self._same_tls_video(receipt, fid, name, size)
                     and self._tls_retryable(receipt) and self._tls_ready(task, receipt, folder, remote_dir)):
-                receipt.pop("attempted_at", None)
-                receipt.pop("attempt_timeout", None)
-                if receipt.pop("failed", None) is True:
-                    # 失败时临时文件可能已清理。手动重试从头下载，意外中断仍可按原断点续传。
+                if receipt.get("failed") is True and receipt.get("resume_ready") is not True:
+                    # 旧版失败时可能已清理临时文件，只复用明确保留的断点。
                     receipt.pop("checkpoint", None)
-                    receipt.pop("resumed", None)
+                for field in ("attempted_at", "attempt_timeout", "failed", "resume_ready", "retry_count",
+                              "retry_after", "resumed"):
+                    receipt.pop(field, None)
                 print(f"Aria2下载: 已重新安排 HTTPS 下载恢复 {name}")
             return
         old = task.get("aria2_video_sizes", {}).get(key)

@@ -156,6 +156,7 @@ class RecoveryTests(unittest.TestCase):
                            md5=hashlib.md5(self.content, usedforsecurity=False).hexdigest())
         self.account.download.return_value = ({"code": 0, "data": [self.direct]}, "new=private")
         self.get = self.enterContext(patch.object(tls.requests, "get"))
+        self.enterContext(patch.object(tls.requests.Session, "get", self.get))
         self.sleep = self.enterContext(patch.object(tls.time, "sleep"))
         self.response = self.get.return_value.__enter__.return_value
         self.response.status_code = 200
@@ -275,6 +276,60 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(self.get.call_args.kwargs["headers"]["Range"], "bytes=5-")
         self.assertEqual(self.path.read_bytes(), self.content)
         self.assertFalse(prefix.exists())
+
+    def test_delayed_retry_retains_longest_prefix_and_rechecks_all_bytes(self):
+        self.use_fid_record()
+        bindings = []
+        self.get.side_effect = [self.video_response(0, 3), tls.requests.Timeout(), tls.requests.Timeout()]
+        with self.assertRaises(tls.TransportError) as err:
+            tls.recover(self.config, self.gid, True, before_publish=lambda: None, remember=bindings.append)
+        self.assertTrue(err.exception.retained)
+        first = self.folder / bindings[0]["part"]
+        self.assertEqual(first.read_bytes(), self.content[:3])
+        self.get.side_effect = [self.video_response(3, 6), tls.requests.Timeout(), tls.requests.Timeout()]
+        with self.assertRaises(tls.TransportError):
+            tls.recover(self.config, self.gid, True, before_publish=lambda: None, remember=bindings.append,
+                        checkpoint=bindings[-1])
+        second = self.folder / bindings[-1]["part"]
+        self.assertNotEqual(first, second)
+        self.assertFalse(first.exists())
+        self.assertEqual(second.read_bytes(), self.content[:6])
+        self.get.side_effect = [self.video_response(6, len(self.content))]
+        tls.recover(self.config, self.gid, True, before_publish=lambda: None, remember=bindings.append,
+                    checkpoint=bindings[-1])
+        self.assertEqual(self.path.read_bytes(), self.content)
+        self.assertFalse(second.exists())
+
+    def test_network_failure_on_final_check_resumes_without_transferring_again(self):
+        self.use_fid_record()
+        bindings = []
+        self.account.download.side_effect = [self.account.download.return_value, tls.requests.Timeout("private")]
+        with self.assertRaises(tls.TransportError):
+            tls.recover(self.config, self.gid, True, before_publish=lambda: None, remember=bindings.append)
+        self.assertFalse(self.path.exists())
+        self.assertEqual((self.folder / bindings[0]["part"]).read_bytes(), self.content)
+        self.account.download.side_effect = None
+        tls.recover(self.config, self.gid, True, before_publish=lambda: None, checkpoint=bindings[0])
+        self.get.assert_called_once()
+        self.assertEqual(self.path.read_bytes(), self.content)
+
+    def test_only_exact_smaller_completed_history_can_be_ignored_by_worker(self):
+        self.use_fid_record()
+        previous = {"gid": "a" * 16, "name": self.path.stem + ".mp4", "size": 12}
+        self.record.update(partial=True, previous=previous)
+        self.task["aria2_video_sizes"] = {self.key: dict(previous, confirmed=True)}
+        self.status["files"][0]["path"] += ".qas.part"
+        old = {"gid": previous["gid"], "status": "complete", "completedLength": "12",
+               "files": [{"path": "/downloads/cartoon/" + previous["name"], "completedLength": "12"}]}
+        self.queue["aria2.tellStopped"].append(old)
+        with self.assertRaises(tls.RecoveryError):
+            tls.recover(self.config, self.gid, True)
+        for change in ({"status": "removed"}, {"completedLength": "11"}, {"gid": "b" * 16}):
+            with patch.dict(old, change), self.assertRaises(tls.RecoveryError):
+                tls.recover(self.config, self.gid, True, before_publish=lambda: None)
+        self.client.assert_not_called()
+        tls.recover(self.config, self.gid, True, before_publish=lambda: None)
+        self.assertEqual(self.path.read_bytes(), self.content)
 
     def test_checkpoint_on_disk_already_complete_is_checked_without_redownloading(self):
         prefix, binding = self.prepare_checkpoint(self.content)
@@ -636,13 +691,21 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(self.sleep.call_count, 2)
         self.assertEqual(list(self.folder.iterdir()), [])
 
-    def test_repeated_progress_still_stops_after_five_retries(self):
+    def test_tiny_progress_still_stops_after_five_retries(self):
         self.get.side_effect = [self.video_response(i, i + 1) for i in range(6)]
         self.assertEqual(self.run_cli("--download"), 1)
         self.assertEqual(self.get.call_count, 6)
         self.assertEqual(self.account.download.call_count, 6)
         self.assertEqual(self.sleep.call_count, 5)
         self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_sustained_progress_survives_more_than_five_network_interruptions(self):
+        self.get.side_effect = [self.video_response(i, i + 2) for i in range(0, 13, 2)]
+        with patch.object(tls, "RETRY_PROGRESS", 2):
+            self.assertEqual(self.run_cli("--download"), 0)
+        self.assertEqual(self.get.call_count, 7)
+        self.assertEqual(self.path.read_bytes(), self.content)
+        self.assertLessEqual(max(c.args[0] for c in self.sleep.call_args_list), 8)
 
     def test_retry_backoff_cannot_exceed_transfer_deadline(self):
         self.get.side_effect = [self.video_response(0, 5)]

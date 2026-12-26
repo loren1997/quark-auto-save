@@ -24,7 +24,8 @@ class RecoveryRangeTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(tls, "RANGE_SIZE", 4))
         self.enterContext(patch("sys.stderr", new_callable=io.StringIO))
-        self.get = self.enterContext(patch.object(tls.requests, "get"))
+        self.session = self.enterContext(patch.object(tls.requests, "Session"))
+        self.get = self.session.return_value.__enter__.return_value.get
         self.output = io.BytesIO()
         self.digest = hashlib.md5(usedforsecurity=False)
         self.expected = hashlib.md5(self.content, usedforsecurity=False).hexdigest()
@@ -44,6 +45,8 @@ class RecoveryRangeTests(unittest.TestCase):
             response("bytes 8-10/11", 3, [b"ijk"]),
         ]
         self.stream()
+        self.session.assert_called_once_with()
+        self.session.return_value.__exit__.assert_called_once()
         self.assertEqual(self.ranges(), ["bytes=0-3", "bytes=4-7", "bytes=8-10"])
         self.assertEqual(self.output.getvalue(), self.content)
         self.assertEqual(self.digest.hexdigest(), self.expected)

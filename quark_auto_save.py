@@ -3645,6 +3645,8 @@ def do_save(account, tasklist=[], latest=False, *, scheduled=False, original_onl
 
 
 def _can_recover_tls(task, key, record):
+    from plugins.aria2 import Aria2
+
     settings = task.get("addition", {}).get("aria2", {})
     if not settings.get("auto_download", True) or settings.get("pause"):
         return False
@@ -3655,7 +3657,7 @@ def _can_recover_tls(task, key, record):
             or not isinstance(record.get("gid"), str) or not re.fullmatch(r"[a-fA-F0-9]{16}", record["gid"])):
         return False
     previous = task.get("aria2_video_sizes", {}).get(key)
-    if previous and (not isinstance(previous, dict) or previous.get("cancelled") or previous.get("confirmed")):
+    if not Aria2._tls_history_allows(previous, record):
         return False
     return (key not in task.get("aria2_pending_upgrades", {})
             and record["fid"] not in task.get("aria2_pending", {})
@@ -3692,6 +3694,10 @@ def next_tls_recovery(config):
         return None
     for task in config.get("tasklist", []):
         for key, record in task.get("aria2_tls_failures", {}).items():
+            if isinstance(record, dict) and "retry_after" in record:
+                due = record["retry_after"]
+                if type(due) not in (int, float) or not 0 <= due <= time.time():
+                    continue
             # 旧版没有 attempt_timeout 时可重新领取。新版仅允许已绑定临时文件的
             # 记录在恢复进程意外退出后续传一次。运行管理器和子进程分别持有互斥锁。
             if (_can_recover_tls(task, key, record) and not record.get("failed")
@@ -3708,7 +3714,7 @@ def recover_tls_download(config_path):
 
 
 def _recover_tls_download(config_path):
-    from scripts.recover_aria2_tls import RecoveryError, recover, recovery_timeout
+    from scripts.recover_aria2_tls import RecoveryError, TransportError, recover, recovery_timeout
 
     with Config.locked(config_path):
         config = Config.read_json(config_path)
@@ -3716,6 +3722,7 @@ def _recover_tls_download(config_path):
         if not selected:
             return True
         task, key, record = selected
+        deferred = record.pop("retry_after", None)
         interrupted = "attempted_at" in record
         checkpoint = record.get("checkpoint")
         if checkpoint is not None:
@@ -3743,6 +3750,8 @@ def _recover_tls_download(config_path):
     report_progress("download", task=task.get("taskname", ""), source="HTTPS 下载恢复", query=name)
     if checkpoint is not None:
         print("上次恢复已中断，正在核对已绑定的临时文件和网盘摘要")
+    elif deferred is not None:
+        print("网络重试等待已结束，重新核对网盘文件和下载队列")
     elif interrupted:
         print("上版恢复任务已中断，重新核对，不复用旧版临时文件")
     print(f"HTTPS 下载恢复：正在核对 {name}，GID 尾号 {record['gid'][-5:]}")
@@ -3781,13 +3790,30 @@ def _recover_tls_download(config_path):
         return True
     except Exception as exc:
         reason = str(exc) if isinstance(exc, RecoveryError) else type(exc).__name__
-        print(f"HTTPS 下载恢复未完成：{reason}。已停止自动重试，保留已有文件")
+        retry = None
         with Config.locked(config_path):
             current = Config.read_json(config_path)
             other = claimed_task(current)
             if other:
-                other["aria2_tls_failures"][key]["failed"] = True
+                receipt = other["aria2_tls_failures"][key]
+                if isinstance(exc, TransportError):
+                    if exc.retained is False:
+                        receipt.pop("checkpoint", None)
+                    if receipt.get("checkpoint"):
+                        receipt["resume_ready"] = True
+                    count = receipt.get("retry_count", 0)
+                    if type(count) is int and 0 <= count < 2:
+                        retry = (120, 600)[count]
+                        receipt.update(retry_count=count + 1, retry_after=time.time() + retry)
+                        receipt.pop("attempt_timeout", None)
+                        receipt.pop("resumed", None)
+                if retry is None:
+                    receipt["failed"] = True
                 Config.write_json(config_path, current)
+        if retry is not None:
+            print(f"HTTPS 下载恢复未完成：{reason}。已安排 {retry // 60} 分钟后重新核验（第 {count + 1}/2 次）")
+        else:
+            print(f"HTTPS 下载恢复未完成：{reason}。已停止自动重试，保留已有文件")
         return False
 
 

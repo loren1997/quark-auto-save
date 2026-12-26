@@ -293,6 +293,27 @@ def main():
                 release_detail.set()
                 page.get_by_label("运行日志内容").filter(has_text="追加日志").wait_for()
                 assert "正在查询站内来源" in page.get_by_label("运行日志内容").inner_text()
+                # Expiry at either request must preserve the selected ID and unsaved edits.
+                def expired_session(route):
+                    route.fulfill(status=401, json={"success": False, "message": "未登录"})
+
+                page.locator("#run-retention-days").fill("31")
+                for endpoint in ("**/api/runs", f"**/api/runs/{records[1]['id']}?*"):
+                    page.route(endpoint, expired_session)
+                    page.evaluate("app.refreshRuns()")
+                    login = page.get_by_role("link", name="重新登录（新标签页）")
+                    login.wait_for()
+                    assert login.get_attribute("href") == "/login" and login.get_attribute("target") == "_blank"
+                    assert not page.get_by_label("运行日志内容").count()
+                    assert not page.get_by_text("暂无运行记录", exact=False).count()
+                    page.unroute(endpoint, expired_session)
+                    page.evaluate("window.dispatchEvent(new Event('focus'))")
+                    page.get_by_label("运行日志内容").filter(has_text="追加日志").wait_for()
+                    assert page.locator("#run-history").input_value() == records[1]["id"]
+                    assert page.locator("#run-retention-days").input_value() == "31"
+                page.locator("#run-retention-days").fill("30")
+                page.get_by_role("button", name="保存设置", exact=True).click()
+                page.wait_for_function("!app.configModified")
                 assert len(runs) == 2
                 page.get_by_role("link", name="热门追更").click()
                 page.get_by_role("button", name="周二", exact=True).click()

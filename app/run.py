@@ -498,6 +498,36 @@ def start_requested_run():
         return None, (jsonify(success=False, message="无法启动后台任务，请检查配置目录权限"), 500)
 
 
+def tls_recovery_counts(config):
+    """按保留的回执分类。成功恢复会移除回执，不能据此推断缺集或累计成功数。"""
+    counts = dict(tls_pending=0, tls_attempted=0, tls_failed=0, tls_closed=0, tls_inactive=0)
+    for task in config.get("tasklist", []):
+        for key, receipt in (task.get("aria2_tls_failures") or {}).items():
+            if not isinstance(receipt, dict):
+                counts["tls_inactive"] += 1
+                continue
+            # 单条套用实际调度条件，等待退避的续传按到期时判断，不改动原始回执。
+            candidate = dict(receipt, retry_after=0) if "retry_after" in receipt else receipt
+            single = {**task, "aria2_tls_failures": {key: candidate}}
+            eligible = next_tls_recovery({**config, "tasklist": [single]})
+            previous = (task.get("aria2_video_sizes") or {}).get(key)
+            if eligible:
+                claimed = "attempt_timeout" in receipt and "retry_after" not in receipt
+                counts["tls_attempted" if claimed else "tls_pending"] += 1
+            elif (receipt.get("confirmed") or receipt.get("cancelled")
+                  or (isinstance(previous, dict) and (previous.get("cancelled")
+                      or (previous.get("confirmed") and not receipt.get("previous"))))):
+                counts["tls_closed"] += 1
+            elif receipt.get("failed"):
+                counts["tls_failed"] += 1
+            elif "attempt_timeout" in receipt:
+                # 已领取的记录可能正在处理，也可能已中断并等待续传。
+                counts["tls_attempted"] += 1
+            else:
+                counts["tls_inactive"] += 1
+    return {"tls_failures": sum(counts.values()), **counts}
+
+
 def download_summary():
     """仅显示队列计数与当前容器的目录权限，不在日志接口返回路径或凭据。"""
     try:
@@ -513,7 +543,7 @@ def download_summary():
             return sum(len(t.get(field) or {}) for t in current.get("tasklist", []))
         return {"local": access, "pending": count("aria2_pending"),
                 "tracking": count("aria2_tracking") + count("aria2_pending_upgrades"),
-                "tls_failures": count("aria2_tls_failures")}
+                **tls_recovery_counts(current)}
     except (OSError, ValueError, TypeError, AttributeError):
         return None
 

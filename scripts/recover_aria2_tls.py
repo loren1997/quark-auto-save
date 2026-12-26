@@ -1,7 +1,7 @@
 """核对单条 Aria2 零进度 TLS 握手失败记录，加 --download 后通过 HTTPS 恢复视频。"""
 
 import argparse
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 from dataclasses import dataclass, replace
 import hashlib
 import io
@@ -29,6 +29,12 @@ from quark_auto_save import Config, Quark as _Quark
 
 class RecoveryError(Exception):
     """只包含可直接展示的固定错误说明。"""
+
+
+class TransportError(RecoveryError):
+    """临时网络故障，允许调度器退避后重新核对。"""
+
+    retained = None  # 尚未打开输出文件时保持原断点
 
 
 def remaining(deadline):
@@ -113,7 +119,8 @@ class Quark(_Quark):
                 return response
             delay = 0.5 * 2 ** attempt
             if not retry or attempt == 2 or seconds <= delay:
-                raise RecoveryError(f"{stage}失败（{reason}）")
+                error = TransportError if retry else RecoveryError
+                raise error(f"{stage}失败（{reason}）")
             print(f"{stage}（{reason}），重试 {attempt + 1}/2", file=sys.stderr, flush=True)
             time.sleep(delay)
 
@@ -129,6 +136,7 @@ class Target:
     remote_path: str
     from_tls_failure: bool = False
     partial: bool = False
+    previous: dict = None
 
 
 def select_target(config, suffix):
@@ -160,8 +168,12 @@ def select_target(config, suffix):
     remote_dir = posixpath.normpath(posixpath.join(root, relative))
     if not root.startswith("/") or key != posixpath.join(remote_dir, video_stem(name)):
         raise RecoveryError("任务下载路径与历史记录不符")
+    previous = record.get("previous") if from_tls_failure else None
+    if previous is not None and not _Aria2._tls_history_allows(task.get("aria2_video_sizes", {}).get(key), record):
+        raise RecoveryError("旧版下载记录已变化")
     return Target(gid, name, size, str(fid or ""), cloud_dir, relative, posixpath.join(remote_dir, name),
-                  from_tls_failure=from_tls_failure, partial=from_tls_failure and record.get("partial") is True)
+                  from_tls_failure=from_tls_failure, partial=from_tls_failure and record.get("partial") is True,
+                  previous=previous)
 
 
 def check_aria2(plugin, target, *, automatic=False):
@@ -178,6 +190,17 @@ def check_aria2(plugin, target, *, automatic=False):
         files = item.get("files") or []
         expected = target.remote_path + (".qas.part" if target.partial else "")
         return _Aria2._tls_interrupted(item) and files[0].get("path") == expected
+
+    def completed_previous(item):
+        old = target.previous
+        files = item.get("files") or []
+        if (not automatic or not old or item.get("gid") != old["gid"]
+                or item.get("status") != "complete" or len(files) != 1):
+            return False
+        path = posixpath.join(folder, old["name"])
+        return (files[0].get("path") in (path, path + ".qas.part")
+                and file_size_bytes(item.get("completedLength")) == file_size_bytes(files[0].get("completedLength"))
+                == file_size_bytes(old["size"]))
 
     reply = plugin._make_rpc_request("aria2.tellStatus", [target.gid, fields])
     if not isinstance(reply, dict):
@@ -202,7 +225,7 @@ def check_aria2(plugin, target, *, automatic=False):
             items = reply["result"]
             for item in items:
                 if item.get("gid") == target.gid or any(same_video(f["path"]) for f in item["files"]):
-                    if method != "aria2.tellStopped" or not failed(item):
+                    if method != "aria2.tellStopped" or not (failed(item) or completed_previous(item)):
                         raise RecoveryError("下载器中已有同目录同名视频任务")
             if method == "aria2.tellActive" or len(items) < 100:
                 break
@@ -280,6 +303,8 @@ def recovery_timeout(size):
 
 # 大文件逐段确认范围和长度，始终只开一条下载连接。
 RANGE_SIZE = 16 * 1024 * 1024
+RETRY_PROGRESS = 8 * 1024 * 1024
+MAX_RETRIES = 32
 
 
 def file_crc64(output, deadline):
@@ -341,6 +366,12 @@ def verify_multipart(output, account, target, expected_md5, deadline):
 
 
 def stream_video(output, account, target, link, deadline, digest, check_current=None):
+    # 同一个已验证直链的各段复用连接，换链即关闭，避免每 16 MiB 都重新握手。
+    with (requests.Session() if target.size > RANGE_SIZE else nullcontext(requests)) as transport:
+        _stream_video(output, account, target, link, deadline, digest, check_current, transport)
+
+
+def _stream_video(output, account, target, link, deadline, digest, check_current, transport):
     url, cookie, expected = link
     initial = last_size = output.tell()
     last_update = time.monotonic()
@@ -355,8 +386,10 @@ def stream_video(output, account, target, link, deadline, digest, check_current=
         elif offset:
             headers["Range"] = f"bytes={offset}-"
         seconds = remaining(deadline)
-        with requests.get(url, headers=headers, allow_redirects=False, verify=True, stream=True,
-                          timeout=(min(10, seconds), min(30, seconds))) as response:
+        with transport.get(url, headers=headers, allow_redirects=False, verify=True, stream=True,
+                           timeout=(min(10, seconds), min(30, seconds))) as response:
+            if response.status_code in (408, 500, 502, 503, 504) and "Retry-After" not in response.headers:
+                raise TransportError(f"下载服务暂不可用（HTTP {response.status_code}）")
             if response.headers.get("Content-Encoding", "identity").lower() != "identity":
                 raise RecoveryError("视频响应编码异常，停止写入")
             if (offset or segmented) and response.status_code == 206:
@@ -435,6 +468,19 @@ def copy_checkpoint(checkpoint, target, md5, folder, output, digest, deadline):
     return source, info
 
 
+def discard_previous(previous):
+    if previous is None:
+        return
+    source, info = previous
+    try:
+        latest = source.lstat()
+        if (os.path.samestat(info, latest) and info.st_size == latest.st_size
+                and info.st_mtime_ns == latest.st_mtime_ns):
+            source.unlink()
+    except OSError:
+        print("旧续传临时文件未清理", file=sys.stderr, flush=True)
+
+
 def recover(config, suffix, download, *, before_publish=None, deadline=None, checkpoint=None, remember=None,
             check_current=None):
     """成功返回已核对的 Target。deadline 使用 time.monotonic() 的绝对时间。"""
@@ -446,7 +492,7 @@ def recover(config, suffix, download, *, before_publish=None, deadline=None, che
     except RecoveryError:
         raise
     except requests.RequestException as exc:
-        raise RecoveryError(f"网络请求失败（{type(exc).__name__}）") from None
+        raise TransportError(f"网络请求失败（{type(exc).__name__}）") from None
     except OSError as exc:
         raise RecoveryError(f"共享目录读取或写入失败（{type(exc).__name__}）") from None
     except Exception as exc:
@@ -475,6 +521,7 @@ def _recover(config, suffix, download, before_publish, deadline, checkpoint, rem
     print(f"核对通过，开始下载 {target.size} 字节", file=sys.stderr, flush=True)
     # 独占创建并沿用容器 umask，避免发布后播放器无权读取 0600 的文件。
     temporary = destination.parent / f".qas-tls-{secrets.token_hex(16)}.part"
+    binding = {"part": temporary.name, "md5": link[2], "gid": target.gid, "fid": target.fid, "size": target.size}
     previous = None
     retain = False
     with temporary.open("x+b") as output:
@@ -486,26 +533,24 @@ def _recover(config, suffix, download, before_publish, deadline, checkpoint, rem
                     previous = copy_checkpoint(checkpoint, target, link[2], destination.parent, output,
                                                digest, deadline)
                 elif remember is not None:
-                    remember({"part": temporary.name, "md5": link[2], "gid": target.gid,
-                              "fid": target.fid, "size": target.size})
-            max_retries = 5
-            best_size = output.tell()
+                    remember(binding)
+            initial = best_size = output.tell()
             stalled = 0
-            for attempt in range(max_retries + 1):
+            for attempt in range(MAX_RETRIES + 1):
                 try:
                     stream_video(output, account, target, link, deadline, digest, check_current)
                     break
-                except requests.RequestException as exc:
+                except (requests.RequestException, TransportError) as exc:
                     seconds = remaining(deadline)
                     done = output.tell()
-                    if attempt == max_retries or done >= target.size:
-                        raise
                     # 服务器可能忽略 Range 从头返回，重复写入旧前缀不算进展。
                     stalled = 0 if done > best_size else stalled + 1
-                    if stalled >= 2:
-                        raise
                     best_size = max(best_size, done)
-                    delay = 0.5 * 2 ** attempt if best_size else 0
+                    # 有实质进展才追加机会，同时限制连续停滞、总请求次数和总时限。
+                    max_retries = min(MAX_RETRIES, 5 + (best_size - initial) // RETRY_PROGRESS)
+                    if stalled >= 2 or attempt >= max_retries or done >= target.size:
+                        raise
+                    delay = 0.5 * 2 ** min(attempt, 4) if best_size else 0
                     if seconds <= delay:
                         raise RecoveryError("剩余恢复时限不足以重试") from None
                     print(f"连接中断（{type(exc).__name__}），{delay:g} 秒后重新取链重试 {attempt + 1}/{max_retries}",
@@ -542,15 +587,29 @@ def _recover(config, suffix, download, before_publish, deadline, checkpoint, rem
             except OSError as exc:
                 retain = True
                 raise RecoveryError(f"共享目录无法安全生成正式文件（错误码 {exc.errno}），已保留校验通过的临时文件") from None
-            if previous:
-                source, info = previous
-                try:
-                    latest = source.lstat()
-                    if (os.path.samestat(info, latest) and info.st_size == latest.st_size
-                            and info.st_mtime_ns == latest.st_mtime_ns):
-                        source.unlink()
-                except OSError:
-                    print("视频已保存，旧续传临时文件未清理", file=sys.stderr, flush=True)
+            discard_previous(previous)
+        except (requests.RequestException, TransportError) as exc:
+            error = exc if isinstance(exc, TransportError) else TransportError(f"网络请求失败（{type(exc).__name__}）")
+            if automatic and target.from_tls_failure and remember is not None:
+                # 网络中断时始终保留最长的已绑定前缀。即使只差发布前的网络复核，
+                # 下一轮仍会重新计算完整摘要，不能仅凭文件长度确认完成。
+                if not output.closed:
+                    output.flush()
+                    os.fsync(output.fileno())
+                info = temporary.lstat()
+                if (not os.path.samestat(identity, info) or info.st_nlink != 1
+                        or not 0 <= info.st_size <= target.size):
+                    raise RecoveryError("续传临时文件已变化") from None
+                error.retained = previous is not None
+                if info.st_size > (previous[1].st_size if previous else 0):
+                    if check_current is not None:
+                        check_current()
+                    if previous:
+                        remember(binding)
+                    retain = error.retained = True
+                    discard_previous(previous)
+                    print(f"网络中断，已保留 {info.st_size} 字节供核验续传", file=sys.stderr, flush=True)
+            raise error from None
         finally:
             output.close()
             if not retain and temporary.exists() and os.path.samestat(identity, temporary.lstat()):
