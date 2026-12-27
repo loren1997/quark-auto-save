@@ -73,6 +73,7 @@ def main():
     release_detail = threading.Event()
     extra_lines = []
     recovery_lines = []
+    download_results = []
 
     def fake_runs():
         if request.method == "GET":
@@ -112,6 +113,7 @@ def main():
             detail_started.set()
             assert release_detail.wait(10), "test did not release delayed log response"
         return jsonify(success=True, data=dict(record, cursor=len(lines), first_cursor=1, truncated=False,
+                       download_results=list(download_results) if record["trigger"] == "discovery" else [],
                        logs=[dict(cursor=i+1, text=line) for i, line in enumerate(lines) if i+1 > after]))
 
     def finish_run():
@@ -256,6 +258,15 @@ def main():
                 finish_run()
                 page.wait_for_function("!app.backgroundRun && app.formData.tasklist.some(task => task.resource_id === 'bangumi:123')")
                 page.get_by_label("运行日志内容").filter(has_text="Aria2 已接收").wait_for()
+                download_results.append(dict(id="0123456789abcdef", name="示例.S01E115.mp4", direct=False,
+                                             state="recovered"))
+                page.wait_for_function("!app.runsLoading")
+                page.evaluate("app.refreshRuns()")
+                outcomes = page.locator("#run-download-results")
+                outcomes.get_by_text("HTTPS 恢复完成，校验通过", exact=True).wait_for()
+                assert "GID 尾号 bcdef" in outcomes.inner_text()
+                assert page.get_by_label("运行日志内容").inner_text().count("Aria2 已接收") == 1
+                download_results.clear()
                 saved = web.Config.read_json(web.CONFIG_PATH)
                 assert len(saved["tasklist"]) == 2 and "NEVER_SAVE" not in json.dumps(saved)
                 assert page.locator("#run-retention-days").input_value() == "7"
@@ -444,6 +455,15 @@ def main():
                 page.evaluate("app.refreshRuns()")
                 view.get_by_text("文件已保存", exact=False).wait_for()
                 assert "已下载 0%" in page.get_by_label("运行日志内容").inner_text()
+                direct = dict(recovery, id="e" * 32, source="HTTPS 直下", query="示例.mp4")
+                records.insert(0, direct)
+                recovery_lines[-1] = "HTTPS 直下：已通过大小和整文件校验，已保存到 /downloads/cartoon/示例.mp4"
+                page.wait_for_function("!app.runsLoading")
+                page.evaluate("app.refreshRuns()")
+                page.locator("#run-history").select_option(direct["id"])
+                assert "HTTPS 直下" in page.locator("#run-history option:checked").inner_text()
+                view.get_by_text("文件已保存", exact=False).wait_for()
+                page.get_by_text("本文件由主程序直接下载", exact=False).wait_for()
                 assert not errors, errors
                 browser.close()
             print("UI smoke passed: merged animation sources, separate TV dramas, weekday filtering and empty days, original subscription IDs, cached and refreshed calendars, subscription queue, task controls, mobile, run history and settings")

@@ -42,6 +42,166 @@ class Aria2TlsRecoveryTests(unittest.TestCase):
                         "files": [{"path": "/downloads" + self.path, "completedLength": "0"}]}
         self.plugin._make_rpc_request = Mock(return_value={"result": self.failure})
 
+    def prepare_direct(self):
+        self.host = "dl-pc-zb-j.drive.quark.cn"
+        self.enterContext(patch.dict(os.environ, QAS_ARIA2_STAGE_NEW="1",
+                                     QAS_HTTPS_DIRECT_HOSTS="other.pds.quark.cn, " + self.host))
+        self.item = dict(fid="file108", file_name=self.name, size=100, md5="AB" * 16,
+                         download_url=f"https://{self.host}:443/video?token=PRIVATE_URL")
+        self.account.download.side_effect = None
+        self.account.download.return_value = ({"code": 0, "data": [self.item]}, "PRIVATE_COOKIE")
+        self.tree = Tree()
+        self.tree.create_node("root", "root", data={"is_dir": True})
+        self.tree.create_node("108", "share-108", parent="root", data={
+            "is_dir": False, "fid": "file108", "path": self.path, "size": 100})
+
+    def test_direct_new_transfer_queues_once_without_aria_or_storing_credentials(self):
+        self.prepare_direct()
+        self.plugin.run(self.task, account=self.account, tree=self.tree)
+        record = self.task["aria2_tls_failures"][self.key]
+        self.assertRegex(record["gid"], r"^[a-f0-9]{16}$")
+        self.assertEqual(record, dict(self.latest, gid=record["gid"], partial=True, origin="direct",
+                                      host=self.host, md5="ab" * 16))
+        before = copy.deepcopy(record)
+        self.plugin.run(self.task, account=self.account, tree=self.tree)
+        self.assertEqual(self.task["aria2_tls_failures"], {self.key: before})
+        self.assertNotIn("aria2_pending", self.task)
+        self.assertNotIn("aria2_tracking", self.task)
+        self.assertNotIn("aria2_video_sizes", self.task)
+        self.account.download.assert_called_once_with(["file108"])
+        self.plugin.add_uri.assert_not_called()
+        log = self.output.getvalue()
+        self.assertEqual(log.count("HTTPS已排队"), 1)
+        self.assertNotIn("Aria2已提交", log)
+        self.assertNotIn("PRIVATE_", json.dumps(self.task) + log)
+
+    def test_direct_larger_video_binds_the_exact_confirmed_smaller_version(self):
+        self.prepare_direct()
+        old = dict(name="测试剧.S01E108.mkv", size=90, gid="b" * 16)
+        self.task["aria2_video_sizes"] = {self.key: dict(old, confirmed=True, fid="older")}
+        self.plugin.run(self.task, account=self.account, tree=self.tree)
+        record = self.task["aria2_tls_failures"][self.key]
+        self.assertEqual(record["origin"], "direct")
+        self.assertEqual(record["previous"], old)
+        self.assertTrue(self.plugin._tls_history_allows(self.task["aria2_video_sizes"][self.key], record))
+        self.plugin.add_uri.assert_not_called()
+
+    def test_direct_mixed_batch_leaves_other_quark_hosts_on_aria2(self):
+        self.prepare_direct()
+        other = dict(self.item, fid="file109", file_name="测试剧.S01E109.mp4",
+                     download_url=f"https://sub.{self.host}/video")
+        self.tree.create_node("109", "share-109", parent="root", data={
+            "is_dir": False, "fid": other["fid"], "size": other["size"],
+            "path": "/cartoon/" + other["file_name"]})
+        self.account.download.side_effect = lambda ids: (
+            {"code": 0, "data": [self.item if ids == ["file108"] else other]}, "")
+        self.plugin.run(self.task, account=self.account, tree=self.tree)
+        self.assertEqual(set(self.task["aria2_tls_failures"]), {self.key})
+        self.assertEqual(set(self.task["aria2_tracking"]), {"file109"})
+        self.plugin.add_uri.assert_called_once()
+        urls, options = self.plugin.add_uri.call_args.args[0]
+        self.assertEqual(urls, [other["download_url"]])
+        self.assertEqual(options["out"], other["file_name"] + ".qas.part")
+        self.assertEqual(options["check-certificate"], "true")
+
+    def test_direct_backfill_in_same_run_keeps_new_tree_file_eligible(self):
+        self.prepare_direct()
+        self.task["replace"] = "{TASKNAME}.S01E{EXX}.{EXT}"
+        self.task["addition"]["aria2"]["download_existing"] = True
+        self.account.savepath_fid = {"/cartoon": "folder"}
+        old = dict(self.item, fid="file107", file_name="测试剧.S01E107.mp4")
+        self.account.ls_dir.return_value = {"code": 0, "data": {"list": [
+            dict(old, dir=False), dict(self.item, dir=False)]}}
+        self.account.download.side_effect = lambda ids: (
+            {"code": 0, "data": [self.item if ids == ["file108"] else old]}, "")
+        self.plugin.run(self.task, account=self.account, tree=self.tree)
+        self.account.ls_dir.assert_called_once_with("folder")
+        self.assertEqual(set(self.task["aria2_tls_failures"]), {self.key})
+        self.assertEqual(set(self.task["aria2_tracking"]), {"file107"})
+        self.plugin.add_uri.assert_called_once()
+        self.assertEqual(self.plugin.add_uri.call_args.args[0][1]["out"], old["file_name"] + ".qas.part")
+
+    def test_direct_requires_exact_trusted_https_host_and_consistent_metadata(self):
+        self.prepare_direct()
+        rejected = [
+            f"http://{self.host}/video", f"https://{self.host}:444/video",
+            f"https://user@{self.host}/video", f"https://{self.host}@example.invalid/video",
+            f"https://{self.host}.invalid/video", f"https://{self.host}\\@example.invalid/video",
+            f"https://{self.host}/video\n", f"https://{self.host}/video private",
+            "https://example.invalid/video",
+        ]
+        changes = [{"download_url": url} for url in rejected]
+        changes += [{"fid": "other"}, {"file_name": "other.mp4"}, {"size": 99}, {"md5": "g" * 32},
+                    {"fid": None}, {"file_name": None}, {"size": None}, {"md5": None}]
+        with patch.dict(os.environ, QAS_HTTPS_DIRECT_HOSTS=self.host + ",example.invalid"):
+            for change in changes:
+                with self.subTest(change=change), patch.dict(self.item, change):
+                    for key, value in change.items():
+                        if value is None:
+                            del self.item[key]
+                    task = copy.deepcopy(self.task)
+                    self.plugin.run(task, account=self.account, tree=self.tree)
+                    self.assertIn("file108", task["aria2_pending"])
+                    # 后续运行仅看到旧待办，不能因此把不可信的地址和 Cookie 一并交给 Aria2。
+                    self.plugin.run(task, account=self.account)
+                    self.assertNotIn("aria2_tls_failures", task)
+                    self.assertNotIn("aria2_tracking", task)
+                    self.assertIn("file108", task["aria2_pending"])
+                    self.plugin.add_uri.assert_not_called()
+                    self.assertNotIn("PRIVATE_", json.dumps(task))
+        self.assertNotIn("HTTPS已排队", self.output.getvalue())
+        self.assertNotIn("PRIVATE_", self.output.getvalue())
+
+    def test_direct_does_not_take_over_paused_legacy_nested_or_retried_transfers(self):
+        self.prepare_direct()
+        for case in ("disabled", "without_mount", "without_staging", "paused", "legacy", "pending", "nested", "retry"):
+            with self.subTest(case=case), patch.dict(os.environ):
+                task = copy.deepcopy(self.task)
+                tree = copy.deepcopy(self.tree)
+                if case == "disabled":
+                    os.environ.pop("QAS_HTTPS_DIRECT_HOSTS")
+                elif case == "without_mount":
+                    os.environ.pop("QAS_ARIA2_LOCAL_DIR")
+                elif case == "without_staging":
+                    os.environ["QAS_ARIA2_STAGE_NEW"] = "0"
+                elif case == "paused":
+                    task["addition"]["aria2"]["pause"] = True
+                elif case == "nested":
+                    tree.get_node("share-108").data["path"] = "/cartoon/nested/" + self.name
+                else:
+                    entry = {"path": self.path, "size": 100}
+                    task["aria2_pending"] = {"file108": entry}
+                    if case == "legacy":
+                        tree = None
+                    elif case == "retry":
+                        entry.update(attempt=1, retry_stage=False, retry_after=1, retry_dir="/downloads/cartoon")
+                self.plugin.add_uri.reset_mock()
+                self.plugin.run(task, account=self.account, tree=tree)
+                self.assertNotIn("aria2_tls_failures", task)
+                self.plugin.add_uri.assert_called_once()
+                options = self.plugin.add_uri.call_args.args[0][1]
+                self.assertEqual(options["pause"], "true" if case == "paused" else "false")
+                self.assertEqual(options["check-certificate"], "true")
+
+    def test_direct_preserves_existing_files_and_active_downloads(self):
+        self.prepare_direct()
+        for filename in (self.name, self.name + ".qas.part", self.name + ".qas.part.aria2"):
+            with self.subTest(filename=filename):
+                path = self.folder / filename
+                path.write_bytes(b"x" * 100)
+                task = copy.deepcopy(self.task)
+                self.plugin.run(task, account=self.account, tree=self.tree)
+                self.assertNotIn("aria2_tls_failures", task)
+                self.assertEqual(path.read_bytes(), b"x" * 100)
+                path.unlink()
+        self.task["aria2_tracking"] = {"file108": self.tracking}
+        self.plugin._make_rpc_request.return_value = {"result": {"status": "active"}}
+        self.plugin.run(self.task, account=self.account, tree=self.tree)
+        self.assertNotIn("aria2_tls_failures", self.task)
+        self.assertEqual(self.task["aria2_tracking"], {"file108": self.tracking})
+        self.account.download.assert_not_called()
+        self.plugin.add_uri.assert_not_called()
+
     def test_first_failure_hands_off_to_https_without_aria2_retry(self):
         self.task["aria2_tracking"] = {"file108": self.tracking}
         self.plugin.run(self.task, account=self.account)

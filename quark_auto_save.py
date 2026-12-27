@@ -3645,7 +3645,7 @@ def do_save(account, tasklist=[], latest=False, *, scheduled=False, original_onl
 
 
 def _can_recover_tls(task, key, record):
-    from plugins.aria2 import Aria2
+    from plugins.aria2 import Aria2, valid_direct_record
 
     settings = task.get("addition", {}).get("aria2", {})
     if not settings.get("auto_download", True) or settings.get("pause"):
@@ -3655,6 +3655,8 @@ def _can_recover_tls(task, key, record):
             or not isinstance(record.get("name"), str) or not is_video_file({"file_name": record["name"]})
             or not file_size_bytes(record.get("size"))
             or not isinstance(record.get("gid"), str) or not re.fullmatch(r"[a-fA-F0-9]{16}", record["gid"])):
+        return False
+    if "origin" in record and not valid_direct_record(record):
         return False
     previous = task.get("aria2_video_sizes", {}).get(key)
     if not Aria2._tls_history_allows(previous, record):
@@ -3672,7 +3674,7 @@ def _tls_replacements(config, task, record):
         target = select_target(config, record["gid"])
     except (RecoveryError, KeyError, TypeError, AttributeError):
         return
-    if not target.from_tls_failure:
+    if not target.managed:
         return
     for fid, entry in task.get("aria2_pending", {}).items():
         if (not isinstance(entry, dict) or not isinstance(entry.get("path"), str)
@@ -3688,7 +3690,7 @@ def _tls_replacements(config, task, record):
 
 
 def next_tls_recovery(config):
-    """只处理本程序明确记录的零字节握手中断，不从旧下载历史或待提交队列推断。"""
+    """只处理本程序明确排队的直下视频和零字节握手中断，不从旧下载历史推断。"""
     if (not os.environ.get("QAS_ARIA2_LOCAL_DIR") or "-aria2" in os.environ.get("PLUGIN_FLAGS", "").split(",")
             or not config.get("cookie") or not config.get("plugins", {}).get("aria2")):
         return None
@@ -3747,14 +3749,16 @@ def _recover_tls_download(config_path):
             Config.write_json(config_path, current)
 
     name = record["name"]
-    report_progress("download", task=task.get("taskname", ""), source="HTTPS 下载恢复", query=name)
+    direct = record.get("origin") == "direct"
+    label = "HTTPS 直下" if direct else "HTTPS 下载恢复"
+    report_progress("download", task=task.get("taskname", ""), source=label, query=name)
     if checkpoint is not None:
         print("上次恢复已中断，正在核对已绑定的临时文件和网盘摘要")
     elif deferred is not None:
         print("网络重试等待已结束，重新核对网盘文件和下载队列")
     elif interrupted:
         print("上版恢复任务已中断，重新核对，不复用旧版临时文件")
-    print(f"HTTPS 下载恢复：正在核对 {name}，GID 尾号 {record['gid'][-5:]}")
+    print(f"{label}：正在核对 {name}，{'编号' if direct else 'GID'} 尾号 {record['gid'][-5:]}")
     try:
         # 网络传输不占配置锁。最后核对、发布本地文件和写入完成记录期间阻止并发配置修改。
         with ExitStack() as stack:
@@ -3784,9 +3788,10 @@ def _recover_tls_download(config_path):
             if not other["aria2_tls_failures"]:
                 del other["aria2_tls_failures"]
             other.setdefault("aria2_video_sizes", {})[key] = {
-                "name": target.name, "size": target.size, "gid": target.gid, "confirmed": True}
+                "name": target.name, "size": target.size, "gid": target.gid, "confirmed": True,
+                "transport": "direct" if direct else "https"}
             Config.write_json(config_path, current)
-        print(f"HTTPS 下载恢复：已通过大小和整文件校验，已保存到 {target.remote_path}")
+        print(f"{label}：已通过大小和整文件校验，已保存到 {target.remote_path}")
         return True
     except Exception as exc:
         reason = str(exc) if isinstance(exc, RecoveryError) else type(exc).__name__
@@ -3811,9 +3816,9 @@ def _recover_tls_download(config_path):
                     receipt["failed"] = True
                 Config.write_json(config_path, current)
         if retry is not None:
-            print(f"HTTPS 下载恢复未完成：{reason}。已安排 {retry // 60} 分钟后重新核验（第 {count + 1}/2 次）")
+            print(f"{label}未完成：{reason}。已安排 {retry // 60} 分钟后重新核验（第 {count + 1}/2 次）")
         else:
-            print(f"HTTPS 下载恢复未完成：{reason}。已停止自动重试，保留已有文件")
+            print(f"{label}未完成：{reason}。已停止自动重试，保留已有文件")
         return False
 
 

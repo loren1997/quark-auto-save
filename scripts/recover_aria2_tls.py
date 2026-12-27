@@ -22,7 +22,7 @@ if __name__ == "__main__" and __file__ != "<stdin>":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from media_files import file_size_bytes, is_video_file, video_stem
-from plugins.aria2 import Aria2 as _Aria2
+from plugins.aria2 import Aria2 as _Aria2, valid_direct_record
 from scripts.publish_download import publish_download
 from quark_auto_save import Config, Quark as _Quark
 
@@ -137,6 +137,11 @@ class Target:
     from_tls_failure: bool = False
     partial: bool = False
     previous: dict = None
+    direct_md5: str = ""
+
+    @property
+    def managed(self):
+        return self.from_tls_failure or bool(self.direct_md5)
 
 
 def select_target(config, suffix):
@@ -154,10 +159,13 @@ def select_target(config, suffix):
     task, field, key, record = matches[0]
     gid, name = record["gid"], record.get("name", "")
     size, fid = file_size_bytes(record.get("size")), record.get("fid")
-    from_tls_failure = field == "aria2_tls_failures"
+    managed = field == "aria2_tls_failures"
+    direct = "origin" in record
+    if direct and (not managed or not valid_direct_record(record)):
+        raise RecoveryError("HTTPS 直下记录或指定的下载主机无效")
     if (not re.fullmatch("[0-9a-fA-F]{16}", gid) or record.get("confirmed") or record.get("cancelled") or not size
             or not is_video_file({"file_name": name}) or re.search(r"[/\\:\x00-\x1f]", name)
-            or (from_tls_failure and (not isinstance(fid, str) or not fid.strip() or fid == "0"))):
+            or (managed and (not isinstance(fid, str) or not fid.strip() or fid == "0"))):
         raise RecoveryError("下载记录缺少可靠的文件信息、已取消或已确认完成")
     cloud_dir = "/" + task["savepath"].strip("/")
     relative = (task.get("addition", {}).get("aria2", {}).get("save_path") or cloud_dir).strip("/")
@@ -168,12 +176,12 @@ def select_target(config, suffix):
     remote_dir = posixpath.normpath(posixpath.join(root, relative))
     if not root.startswith("/") or key != posixpath.join(remote_dir, video_stem(name)):
         raise RecoveryError("任务下载路径与历史记录不符")
-    previous = record.get("previous") if from_tls_failure else None
-    if previous is not None and not _Aria2._tls_history_allows(task.get("aria2_video_sizes", {}).get(key), record):
+    previous = record.get("previous") if managed else None
+    if (previous is not None or direct) and not _Aria2._tls_history_allows(task.get("aria2_video_sizes", {}).get(key), record):
         raise RecoveryError("旧版下载记录已变化")
     return Target(gid, name, size, str(fid or ""), cloud_dir, relative, posixpath.join(remote_dir, name),
-                  from_tls_failure=from_tls_failure, partial=from_tls_failure and record.get("partial") is True,
-                  previous=previous)
+                  from_tls_failure=managed and not direct, partial=managed and record.get("partial") is True,
+                  previous=previous, direct_md5=record["md5"] if direct else "")
 
 
 def check_aria2(plugin, target, *, automatic=False):
@@ -202,19 +210,24 @@ def check_aria2(plugin, target, *, automatic=False):
                 and file_size_bytes(item.get("completedLength")) == file_size_bytes(files[0].get("completedLength"))
                 == file_size_bytes(old["size"]))
 
-    reply = plugin._make_rpc_request("aria2.tellStatus", [target.gid, fields])
-    if not isinstance(reply, dict):
-        raise RecoveryError("无法核对 Aria2 任务状态")
-    status, error = reply.get("result"), reply.get("error")
-    # 旧下载历史的 fid 在 fresh_link 后也可能存在，不能据此推断曾发生握手中断。
-    missing = (automatic and target.from_tls_failure and target.fid and "result" not in reply
-               and isinstance(error, dict) and type(error.get("code")) is int and error["code"] == 1
-               and error.get("message") == f"GID {target.gid} is not found")
-    if missing:
-        print("Aria2 已无该任务记录，依据已保存的零进度 TLS 握手中断回执继续核对队列和文件",
-              file=sys.stderr, flush=True)
-    elif ("error" in reply or not isinstance(status, dict) or status.get("gid") != target.gid or not failed(status)):
-        raise RecoveryError("指定 GID 并非可恢复的零进度 TLS 握手失败任务")
+    if target.direct_md5:
+        # 直下没有 Aria2 GID。仅允许后台执行，仍须在下载前及发布前分别核对三个队列。
+        if not automatic:
+            raise RecoveryError("HTTPS 直下只能由后台下载队列执行")
+    else:
+        reply = plugin._make_rpc_request("aria2.tellStatus", [target.gid, fields])
+        if not isinstance(reply, dict):
+            raise RecoveryError("无法核对 Aria2 任务状态")
+        status, error = reply.get("result"), reply.get("error")
+        # 旧下载历史的 fid 在 fresh_link 后也可能存在，不能据此推断曾发生握手中断。
+        missing = (automatic and target.from_tls_failure and target.fid and "result" not in reply
+                   and isinstance(error, dict) and type(error.get("code")) is int and error["code"] == 1
+                   and error.get("message") == f"GID {target.gid} is not found")
+        if missing:
+            print("Aria2 已无该任务记录，依据已保存的零进度 TLS 握手中断回执继续核对队列和文件",
+                  file=sys.stderr, flush=True)
+        elif ("error" in reply or not isinstance(status, dict) or status.get("gid") != target.gid or not failed(status)):
+            raise RecoveryError("指定 GID 并非可恢复的零进度 TLS 握手失败任务")
     for method in ("aria2.tellStopped", "aria2.tellWaiting", "aria2.tellActive"):
         offset = 0
         while True:
@@ -224,8 +237,9 @@ def check_aria2(plugin, target, *, automatic=False):
                 raise RecoveryError("无法核对 Aria2 队列")
             items = reply["result"]
             for item in items:
-                if item.get("gid") == target.gid or any(same_video(f["path"]) for f in item["files"]):
-                    if method != "aria2.tellStopped" or not (failed(item) or completed_previous(item)):
+                if ((not target.direct_md5 and item.get("gid") == target.gid)
+                        or any(same_video(f["path"]) for f in item["files"])):
+                    if method != "aria2.tellStopped" or not (completed_previous(item) or (not target.direct_md5 and failed(item))):
                         raise RecoveryError("下载器中已有同目录同名视频任务")
             if method == "aria2.tellActive" or len(items) < 100:
                 break
@@ -514,7 +528,7 @@ def _recover(config, suffix, download, before_publish, deadline, checkpoint, rem
     account.deadline = deadline
     if check_current is not None:
         check_current()
-    target, link = fresh_link(account, target)
+    target, link = fresh_link(account, target, target.direct_md5 or None)
     remaining(deadline)
     if not download:
         return target
@@ -528,7 +542,7 @@ def _recover(config, suffix, download, before_publish, deadline, checkpoint, rem
         identity = os.fstat(output.fileno())
         try:
             digest = hashlib.md5(usedforsecurity=False)
-            if automatic and target.from_tls_failure:
+            if automatic and target.managed:
                 if checkpoint is not None:
                     previous = copy_checkpoint(checkpoint, target, link[2], destination.parent, output,
                                                digest, deadline)
@@ -590,7 +604,7 @@ def _recover(config, suffix, download, before_publish, deadline, checkpoint, rem
             discard_previous(previous)
         except (requests.RequestException, TransportError) as exc:
             error = exc if isinstance(exc, TransportError) else TransportError(f"网络请求失败（{type(exc).__name__}）")
-            if automatic and target.from_tls_failure and remember is not None:
+            if automatic and target.managed and remember is not None:
                 # 网络中断时始终保留最长的已绑定前缀。即使只差发布前的网络复核，
                 # 下一轮仍会重新计算完整摘要，不能仅凭文件长度确认完成。
                 if not output.closed:

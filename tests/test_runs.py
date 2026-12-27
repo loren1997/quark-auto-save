@@ -561,6 +561,73 @@ class BackgroundRunApiTests(RunFixture):
         self.assertEqual(result["id"], run_id)
         self.assertEqual(len(self.client.get("/api/runs").json["data"]), 1)
 
+    def test_original_submission_tracks_recovery_without_delta_or_log_rewrite(self):
+        run_id, gid, direct = "c" * 32, "1234567890abcdef", "fedcba0987654321"
+        name, other = "示例 (2024).S01E115.mp4", "测试.S01E15.mkv"
+        lines = [{"cursor": 8, "text": f"📥 Aria2已提交: /cartoon/{name}（GID: {gid}）"},
+                 {"cursor": 9, "text": f"📥 HTTPS已排队: /cartoon/{other}（编号: {direct}）"}]
+        self.web_manager._persist({"id": run_id, "status": "succeeded", "created_at": now(),
+                                   "finished_at": now(), "logs": lines, "cursor": 9})
+        original = self.web_manager.get(run_id)
+        old = dict(name=name, gid=gid, size=20, fid="private-id")
+        new = dict(name=other, gid=direct, size=30, fid="private-fid", origin="direct",
+                   partial=True, host="sample.drive.quark.cn", md5="a" * 32)
+        task = dict(aria2_tracking={"old": old}, aria2_tls_failures={"new": new})
+        self.config["tasklist"] = [task]
+        route = "/api/runs/" + run_id
+        self.enterContext(patch.dict(os.environ, QAS_ARIA2_LOCAL_DIR=str(self.root), PLUGIN_FLAGS="",
+                                     QAS_HTTPS_DIRECT_HOSTS=new["host"]))
+        self.enterContext(patch("requests.sessions.Session.request", side_effect=AssertionError("unexpected RPC")))
+
+        def detail(after):
+            web.Config.write_json(self.config_path, self.config)
+            data = self.client.get(f"{route}?after={after}").json["data"]
+            self.assertNotIn("private", json.dumps(data))
+            self.assertEqual(data["logs"], [line for line in lines if line["cursor"] > after])
+            self.assertEqual(data["truncated"], after < 7)
+            self.assertEqual(data["cursor"], 9)
+            return data["download_results"]
+
+        self.assertEqual(detail(0), [dict(id=gid, name=name, direct=False, state="tracking"),
+                                      dict(id=direct, name=other, direct=True, state="pending")])
+        self.assertEqual(web.tls_recovery_counts(self.config)["tls_failures"], 0)
+        self.assertEqual(web.tls_recovery_counts(self.config)["direct"]["pending"], 1)
+        task["aria2_tls_failures"].update(task.pop("aria2_tracking"))
+        new["failed"] = True
+        self.assertEqual([r["state"] for r in detail(8)], ["pending", "failed"])
+        self.assertEqual(web.tls_recovery_counts(self.config)["tls_failures"], 1)
+        self.assertEqual(web.tls_recovery_counts(self.config)["direct"]["failed"], 1)
+        old.update(attempt_timeout=600, attempted_at=1)
+        self.assertEqual(detail(9)[0]["state"], "attempted")
+        task.pop("aria2_tls_failures")
+        task["aria2_video_sizes"] = {"old": dict(old, confirmed=True),
+                                      "new": dict(name=other, gid=direct, confirmed=True, transport="direct")}
+        self.assertEqual([r["state"] for r in detail(9)], ["confirmed", "confirmed"])
+        task["aria2_video_sizes"]["old"]["transport"] = "https"
+        self.assertEqual(detail(9)[0]["state"], "recovered")
+        self.assertEqual(original, self.web_manager.get(run_id))
+        self.assertNotIn("direct", web.tls_recovery_counts(self.config))
+
+    def test_results_reject_fuzzy_gid_cross_source_and_unrelated_config_data(self):
+        gid, name = "1234567890abcdef", "示例.mp4"
+        row = dict(name=name, gid=gid, cancelled=True)
+        task = {"aria2_video_sizes": {"old": row, "other": dict(row, gid="3" * 16, name="private.mp4")}}
+        self.config["tasklist"] = [task]
+        web.Config.write_json(self.config_path, self.config)
+        line = f"Aria2提交响应丢失，等待复核: /cartoon/{name}（GID: {gid}）"
+        invalid = ["查询内容 " + line, line + "1", line.replace(gid, gid[-5:]), line.replace(gid, "z" * 16),
+                   line.replace(name, "其他.mp4"), f"📥 HTTPS已排队: /cartoon/{name}（编号: {gid}）"]
+        self.assertEqual(web.run_download_results([{"text": text} for text in invalid]), [])
+        self.assertEqual(web.run_download_results([{"text": line}] * 2),
+                         [dict(id=gid, name=name, direct=False, state="cancelled")])
+        self.config["tasklist"].append(task)
+        web.Config.write_json(self.config_path, self.config)
+        self.assertEqual(web.run_download_results([{"text": line}]), [])
+        with patch.object(web.Config, "read_json", side_effect=OSError("private")) as read:
+            self.assertEqual(web.run_download_results([{"text": "普通日志"}]), [])
+            read.assert_not_called()
+            self.assertEqual(web.run_download_results([{"text": line}]), [])
+
     def test_original_link_run_passes_the_selected_task_and_records_its_mode(self):
         url = "https://pan.quark.cn/s/example#/list/share/folder"
         task = {"taskname": "指定作品", "shareurl": url}

@@ -256,6 +256,59 @@ class RecoveryTests(unittest.TestCase):
         self.record["fid"] = self.saved["fid"]
         self.direct["pdir_fid"] = "folder"
 
+    def prepare_direct(self):
+        self.use_fid_record()
+        self.enterContext(patch.dict(os.environ, QAS_HTTPS_DIRECT_HOSTS="cdn.drive.quark.cn"))
+        self.record.update(origin="direct", host="cdn.drive.quark.cn", partial=True, md5=self.direct["md5"])
+        self.queue["aria2.tellStopped"] = []
+
+    def test_direct_worker_checks_queues_twice_without_querying_a_local_id_as_gid(self):
+        self.prepare_direct()
+        publish = Mock()
+        remember = Mock()
+        result = tls.recover(self.config, self.gid, True, before_publish=publish, remember=remember)
+        self.assertTrue(result.managed)
+        self.assertFalse(result.from_tls_failure)
+        self.assertEqual(self.path.read_bytes(), self.content)
+        self.assertEqual(remember.call_args.args[0]["md5"], self.direct["md5"])
+        publish.assert_called_once()
+        methods = [c.args[0] for c in self.rpc.call_args_list]
+        self.assertEqual(methods, ["aria2.getVersion"] +
+                         ["aria2.tellStopped", "aria2.tellWaiting", "aria2.tellActive"] * 2)
+
+    def test_direct_queue_never_uses_unverified_requests_or_cli(self):
+        self.prepare_direct()
+        self.assertEqual(self.run_cli("--download"), 1)
+        for changes in (dict(origin="bad"), dict(partial=False), dict(host="example.invalid"),
+                        dict(host="other.drive.quark.cn"), dict(md5="invalid"), dict(md5="0" * 32)):
+            with self.subTest(changes=changes), patch.dict(self.record, changes), self.assertRaises(tls.RecoveryError):
+                tls.recover(self.config, self.gid, True, before_publish=lambda: None)
+        self.get.assert_not_called()
+        self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_direct_worker_respects_aria_cancellation_and_other_matching_tasks(self):
+        self.prepare_direct()
+        for method, state in (("aria2.tellStopped", "removed"), ("aria2.tellWaiting", "paused"),
+                              ("aria2.tellActive", "active"), ("aria2.tellStopped", "complete"),
+                              ("aria2.tellStopped", "error")):
+            record = dict(self.status, status=state, gid="f" * 16)
+            record["files"] = [dict(self.status["files"][0], path=self.status["files"][0]["path"] + ".qas.part")]
+            with patch.dict(self.queue, {method: [record]}), self.assertRaises(tls.RecoveryError):
+                tls.recover(self.config, self.gid, True, before_publish=lambda: None)
+        self.client.assert_not_called()
+        self.get.assert_not_called()
+
+    def test_direct_worker_rechecks_conflicts_before_publishing(self):
+        self.prepare_direct()
+        def content():
+            self.queue["aria2.tellActive"] = [dict(self.status, status="active", gid="a" * 16)]
+            yield self.content
+        self.response.iter_content.return_value = content()
+        with self.assertRaises(tls.RecoveryError):
+            tls.recover(self.config, self.gid, True, before_publish=lambda: None)
+        self.get.assert_called_once()
+        self.assertEqual(list(self.folder.iterdir()), [])
+
     def clear_stopped(self):
         self.queue["aria2.tellStopped"] = []
         self.status_reply = {"error": {"code": 1, "message": f"GID {self.gid} is not found"}}

@@ -144,10 +144,59 @@ class DownloadFollowupTests(unittest.TestCase):
         self.assertEqual(web.download_summary()["tls_failures"], 0)
         saved = qas.Config.read_json(self.path)["tasklist"][0]
         self.assertTrue(saved["aria2_video_sizes"][self.key]["confirmed"])
+        self.assertEqual(saved["aria2_video_sizes"][self.key]["transport"], "https")
         for field in ("aria2_pending", "aria2_pending_dirs", "savepath", "addition"):
             self.assertEqual(saved[field], self.task[field])
         self.manager.start.assert_not_called()
         self.add.assert_not_called()
+
+    def test_direct_transfer_receipt_reaches_worker_and_updates_original_run(self):
+        from treelib import Tree
+        self.prepare_tls()
+        self.task.pop("aria2_tls_failures")
+        self.task.pop("aria2_pending")
+        self.task.pop("aria2_pending_dirs")
+        self.task["addition"]["aria2"]["download_existing"] = False
+        os.environ.update(QAS_HTTPS_DIRECT_HOSTS="dl-pc-zb-j.drive.quark.cn", QAS_ARIA2_STAGE_NEW="1")
+        content = b"x" * 20
+        item = dict(fid="f", pdir_fid="parent", file_name="测试.mp4", size=20,
+                    download_url="https://dl-pc-zb-j.drive.quark.cn/video?token=private",
+                    md5=hashlib.md5(content, usedforsecurity=False).hexdigest())
+        self.download.return_value = ({"code": 0, "data": [item]}, "session=private")
+        tree = Tree()
+        tree.create_node("root", "root", data={"is_dir": True})
+        tree.create_node("file", "file", parent="root", data={
+            "is_dir": False, "fid": "f", "path": "/cartoon/测试.mp4", "size": 20})
+        plugin = Aria2(**self.config["plugins"]["aria2"])
+        with contextlib.redirect_stdout(io.StringIO()) as capture:
+            plugin.run(self.task, account=qas.Quark("fixture"), tree=tree)
+        logs = [{"text": s} for s in capture.getvalue().splitlines()]
+        self.assertNotIn("private", capture.getvalue() + str(self.task))
+        qas.Config.write_json(self.path, self.config)
+        self.assertEqual(web.run_download_results(logs)[0]["state"], "pending")
+        self.assertEqual(web.download_summary()["tls_failures"], 0)
+        self.assertEqual(web.download_summary()["direct"]["pending"], 1)
+        web.run_download_monitor()
+        self.manager.start.assert_called_once_with({}, trigger="https_recovery")
+        def reply(method, params=None):
+            return {"result": {"version": "1.36.0"} if method == "aria2.getVersion" else []}
+
+        with patch.object(tls.Aria2, "_make_rpc_request", side_effect=reply) as rpc, \
+                patch.object(tls.Quark, "get_fids", return_value=[{"file_path": "/cartoon", "fid": "parent"}]), \
+                patch.object(tls.requests, "get") as get:
+            stream = get.return_value.__enter__.return_value
+            stream.status_code = 200
+            stream.headers = {"Content-Length": str(len(content))}
+            stream.iter_content.return_value = [content]
+            self.assertTrue(qas.recover_tls_download(self.path), sys.stdout.getvalue())
+            self.assertEqual([c.args[0] for c in rpc.call_args_list],
+                             ["aria2.getVersion"] + ["aria2.tellStopped", "aria2.tellWaiting", "aria2.tellActive"] * 2)
+        self.add.assert_not_called()
+        self.assertEqual((self.folder / "测试.mp4").read_bytes(), content)
+        outcome, = web.run_download_results(logs)
+        self.assertEqual(outcome["state"], "confirmed")
+        self.assertTrue(outcome["direct"])
+        self.assertIsNone(qas.next_tls_recovery(qas.Config.read_json(self.path)))
 
     def test_first_handshake_failure_can_handoff_even_with_a_duplicate_pending_entry(self):
         self.prepare_tls()

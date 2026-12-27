@@ -498,34 +498,88 @@ def start_requested_run():
         return None, (jsonify(success=False, message="无法启动后台任务，请检查配置目录权限"), 500)
 
 
+def _https_state(config, task, key, receipt):
+    if not isinstance(receipt, dict):
+        return "inactive"
+    # 单条套用实际调度条件，等待退避的续传按到期时判断，不改动原始回执。
+    candidate = dict(receipt, retry_after=0) if "retry_after" in receipt else receipt
+    single = {**task, "aria2_tls_failures": {key: candidate}}
+    if next_tls_recovery({**config, "tasklist": [single]}):
+        claimed = "attempt_timeout" in receipt and "retry_after" not in receipt
+        return "attempted" if claimed else "pending"
+    previous = (task.get("aria2_video_sizes") or {}).get(key)
+    if (receipt.get("confirmed") or receipt.get("cancelled")
+            or (isinstance(previous, dict) and (previous.get("cancelled")
+                or (previous.get("confirmed") and not receipt.get("previous"))))):
+        return "closed"
+    if receipt.get("failed"):
+        return "failed"
+    # 已领取的记录可能正在处理，也可能已中断并等待续传。
+    return "attempted" if "attempt_timeout" in receipt else "inactive"
+
+
 def tls_recovery_counts(config):
-    """按保留的回执分类。成功恢复会移除回执，不能据此推断缺集或累计成功数。"""
-    counts = dict(tls_pending=0, tls_attempted=0, tls_failed=0, tls_closed=0, tls_inactive=0)
+    """直下与握手中断回执共用队列，分别统计，避免将直下误报为下载失败。"""
+    empty = dict(pending=0, attempted=0, failed=0, closed=0, inactive=0)
+    tls, direct = empty.copy(), empty.copy()
     for task in config.get("tasklist", []):
         for key, receipt in (task.get("aria2_tls_failures") or {}).items():
-            if not isinstance(receipt, dict):
-                counts["tls_inactive"] += 1
-                continue
-            # 单条套用实际调度条件，等待退避的续传按到期时判断，不改动原始回执。
-            candidate = dict(receipt, retry_after=0) if "retry_after" in receipt else receipt
-            single = {**task, "aria2_tls_failures": {key: candidate}}
-            eligible = next_tls_recovery({**config, "tasklist": [single]})
-            previous = (task.get("aria2_video_sizes") or {}).get(key)
-            if eligible:
-                claimed = "attempt_timeout" in receipt and "retry_after" not in receipt
-                counts["tls_attempted" if claimed else "tls_pending"] += 1
-            elif (receipt.get("confirmed") or receipt.get("cancelled")
-                  or (isinstance(previous, dict) and (previous.get("cancelled")
-                      or (previous.get("confirmed") and not receipt.get("previous"))))):
-                counts["tls_closed"] += 1
-            elif receipt.get("failed"):
-                counts["tls_failed"] += 1
-            elif "attempt_timeout" in receipt:
-                # 已领取的记录可能正在处理，也可能已中断并等待续传。
-                counts["tls_attempted"] += 1
-            else:
-                counts["tls_inactive"] += 1
-    return {"tls_failures": sum(counts.values()), **counts}
+            counts = direct if isinstance(receipt, dict) and receipt.get("origin") == "direct" else tls
+            counts[_https_state(config, task, key, receipt)] += 1
+    summary = {"tls_failures": sum(tls.values()), **{"tls_" + k: v for k, v in tls.items()}}
+    if any(direct.values()):
+        summary["direct"] = direct
+    return summary
+
+
+DOWNLOAD_LINE = re.compile(
+    r"(?:📥 )?(?:(?P<direct>HTTPS已排队)|Aria2已提交|Aria2提交响应丢失，等待复核): "
+    r"(?P<path>.+)（(?(direct)编号|GID): (?P<id>[a-fA-F0-9]{16})）"
+)
+
+
+def run_download_results(logs):
+    """仅补充本轮脱敏日志里出现过的下载结果，提交行、原始日志和游标保持不变。"""
+    requested = {}
+    for line in logs:
+        match = DOWNLOAD_LINE.fullmatch(line["text"])
+        if match:
+            name = match["path"].rsplit("/", 1)[-1]
+            requested[match["id"].lower()] = (name, bool(match["direct"]))
+    if not requested:
+        return []
+    matched = {}
+    try:
+        config = Config.read_json(CONFIG_PATH)
+        for task in config.get("tasklist", []):
+            for field in ("aria2_video_sizes", "aria2_tls_failures", "aria2_tracking", "aria2_pending_upgrades"):
+                for key, row in (task.get(field) or {}).items():
+                    if not isinstance(row, dict) or not isinstance(row.get("gid"), str):
+                        continue
+                    gid = row["gid"].lower()
+                    if gid not in requested:
+                        continue
+                    name, direct = requested[gid]
+                    if name != row.get("name") or direct != (row.get("origin") == "direct" or row.get("transport") == "direct"):
+                        continue
+                    if gid in matched:
+                        matched[gid] = None  # 多条同编号回执不能唯一确认
+                        continue
+                    if row.get("cancelled"):
+                        state = "cancelled"
+                    elif field == "aria2_video_sizes":
+                        if not row.get("confirmed"):
+                            continue
+                        state = "recovered" if row.get("transport") == "https" else "confirmed"
+                    elif field == "aria2_tls_failures":
+                        state = _https_state(config, task, key, row)
+                    else:
+                        state = "tracking"
+                    matched[gid] = dict(id=gid, name=name, direct=direct, state=state)
+    except (OSError, ValueError, TypeError, AttributeError):
+        # 配置短暂不可读时原始日志仍须可用。
+        return []
+    return [matched[gid] for gid in requested if matched.get(gid)]
 
 
 def download_summary():
@@ -565,9 +619,14 @@ def run_detail(run_id):
     after = request.args.get("after", "0")
     if not re.fullmatch(r"\d{1,12}", after):
         return jsonify(success=False, message="日志游标必须是非负整数"), 400
-    record = get_run_manager().get(run_id, int(after))
+    # 后续复核不再往已结束的原日志写入。以完整的保留窗口关联提交，再按游标仅发送新增行。
+    record = get_run_manager().get(run_id)
     if record is None:
         return jsonify(success=False, message="运行记录不存在"), 404
+    record["download_results"] = run_download_results(record["logs"])
+    cursor = int(after)
+    record["truncated"] = cursor < record["first_cursor"] - 1
+    record["logs"] = [line for line in record["logs"] if line["cursor"] > cursor]
     return jsonify(success=True, data=record)
 
 

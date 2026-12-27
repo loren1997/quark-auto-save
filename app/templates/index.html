@@ -95,7 +95,7 @@
               <div class="col"><h2 id="runs-heading"><i class="bi bi-terminal"></i> 运行日志</h2></div>
               <div class="col-auto"><button type="button" class="btn btn-outline-primary" :disabled="runsLoading" @click="refreshRuns()">刷新日志</button></div>
             </div>
-            <p class="text-muted">任务在后台执行，关闭页面不会中断。普通下载进度请在 Aria2 查看。遇到零字节 TLS 握手中断时，请在下方选择「HTTPS 下载恢复」查看进度和结果。</p>
+            <p class="text-muted">任务在后台执行，关闭页面不会中断。Aria2 下载进度请在 AriaNg 查看。主程序的 HTTPS 直下和断线恢复进度请在下方选择对应的运行记录查看。</p>
             <div v-if="runsLoginRequired" class="alert alert-warning" role="alert">
               登录已失效，日志刷新已暂停。
               <a href="/login" target="_blank" rel="noopener noreferrer" class="alert-link">重新登录（新标签页）</a>
@@ -104,6 +104,11 @@
             <p v-if="downloadSummary && !runsError" class="small" id="download-summary">
               主程序共享下载目录{{ downloadSummary.local }} · 全部任务待提交 {{ downloadSummary.pending }} 个 ·
               跟踪中 {{ downloadSummary.tracking }} 个
+              <span v-if="downloadSummary.direct" class="d-block">
+                HTTPS 直下 · 排队或待续传 {{ downloadSummary.direct.pending }} · 已启动，结果待确认 {{ downloadSummary.direct.attempted }}
+                · 已停止重试 {{ downloadSummary.direct.failed }} · 已确认或取消 {{ downloadSummary.direct.closed }}
+                · 其他未安排下载 {{ downloadSummary.direct.inactive }}
+              </span>
               <span v-if="downloadSummary.tls_failures" class="d-block text-muted">
                 TLS 握手中断历史记录 {{ downloadSummary.tls_failures }} 条，不代表缺集数。
                 <span v-if="downloadSummary.tls_pending != null">
@@ -111,9 +116,10 @@
                   恢复失败，已停止重试 {{ downloadSummary.tls_failed }} · 已确认或取消 {{ downloadSummary.tls_closed }} ·
                   其他未安排恢复 {{ downloadSummary.tls_inactive }}
                 </span>
-                <span class="d-block">请保留 AriaNg 原始记录，恢复结果以“HTTPS 下载恢复”日志为准。
-                  <span v-if="downloadSummary.local !== '可读写'" class="text-danger">自动恢复需要挂载可读写的共享下载目录。</span>
-                </span>
+                <span class="d-block">请保留 AriaNg 原始记录，恢复结果以“HTTPS 下载恢复”日志为准。</span>
+              </span>
+              <span v-if="(downloadSummary.direct || downloadSummary.tls_failures) && downloadSummary.local !== '可读写'" class="text-danger d-block">
+                HTTPS 直下和自动恢复需要挂载可读写的共享下载目录。
               </span>
             </p>
             <div class="form-inline mb-3">
@@ -155,7 +161,7 @@
             <div v-if="runDetail && !runsError" class="card mb-3">
               <div class="card-body">
                 <div class="d-flex flex-wrap justify-content-between align-items-center">
-                  <h5 class="mb-2">{{ runDetail.task || '全部任务' }}</h5>
+                  <h5 class="mb-2" style="overflow-wrap: anywhere;">{{ runDetail.trigger === 'https_recovery' ? runHistoryLabel(runDetail) : (runDetail.task || '全部任务') }}</h5>
                   <span class="badge mb-2" :class="isRunActive(runDetail) ? 'badge-primary' : runDetail.status === 'succeeded' && !runDetail.warning ? 'badge-success' : 'badge-warning'">{{ runDetail.status === 'succeeded' && runDetail.warning ? '已结束，有未完成项' : runStatusLabel(runDetail.status) }}</span>
                 </div>
                 <div role="status" aria-live="polite">
@@ -184,9 +190,22 @@
                     </div>
                     <div v-if="recoveryProgress.amount" class="small mt-1">{{ recoveryProgress.amount }}</div>
                   </div>
-                  <p class="small text-muted mb-0 mt-2">AriaNg 中的 0 B 错误记录来自原下载。主程序独立恢复文件，校验结果和保存位置见下方日志。</p>
+                  <p v-if="runDetail.source === 'HTTPS 直下'" class="small text-muted mb-0 mt-2">本文件由主程序直接下载，不进入 AriaNg。校验结果和保存位置见下方日志。</p>
+                  <p v-else class="small text-muted mb-0 mt-2">AriaNg 中的 0 B 错误记录来自原下载。主程序独立恢复文件，校验结果和保存位置见下方日志。</p>
                 </div>
                 <p v-else-if="runDetail.status === 'succeeded'" class="small text-muted mb-0 mt-2">本轮已结束，请查看下方的补集、转存和下载提交结果。</p>
+                <div v-if="runDetail.download_results && runDetail.download_results.length" class="border-top mt-3 pt-3" id="run-download-results">
+                  <h6>本次提交的下载结果</h6>
+                  <p class="small text-muted mb-2">“已提交”和“已排队”是提交时的状态。下方按下载编号显示后续结果。AriaNg 中最初的 0 B 记录在恢复成功后仍会保留。</p>
+                  <ul class="list-unstyled mb-0" style="max-height: 16rem; overflow-y: auto;">
+                    <li v-for="item in runDetail.download_results" :key="item.id" class="py-1" style="overflow-wrap: anywhere;">
+                      <span :class="{'text-success': ['confirmed','recovered'].includes(item.state), 'text-danger': item.state === 'failed'}">
+                        {{ downloadResultLabel(item) }}
+                      </span>
+                      · {{ item.name }} <small class="text-muted">{{ item.direct ? '编号' : 'GID' }} 尾号 {{ item.id.slice(-5) }}</small>
+                    </li>
+                  </ul>
+                </div>
               </div>
             </div>
             <div v-if="runDetail && (!runsError || runLog)" class="d-flex justify-content-between mb-2">
@@ -1059,7 +1078,7 @@
         },
         recoveryNotice() {
           if (this.runDetail?.trigger !== 'https_recovery' || this.runDetail.status !== 'failed') return '';
-          return this.runLog.split('\n').reverse().find(line => line.startsWith('HTTPS 下载恢复未完成：')) || '';
+          return this.runLog.split('\n').reverse().find(line => /^HTTPS (?:下载恢复|直下)未完成：/.test(line)) || '';
         },
         recoveryProgress() {
           if (this.runDetail?.trigger !== 'https_recovery') return null;
@@ -1070,7 +1089,7 @@
             const match = format.exec(lines[i]);
             if (!match || Number(match[1]) > 100) continue;
             const saved = this.runDetail.status === 'succeeded' && !this.runDetail.warning &&
-              lines.some(line => /^HTTPS 下载恢复：已通过大小和(?:整文件| MD5 )校验，已保存到 /.test(line));
+              lines.some(line => /^HTTPS (?:下载恢复|直下)：已通过大小和(?:整文件| MD5 )校验，已保存到 /.test(line));
             return {percent: Number(match[1]), amount: match[2], speed: match[3], saved};
           }
           return null;
@@ -1288,18 +1307,27 @@
         runStatusLabel(status) {
           return {queued: '排队中', running: '运行中', waiting: '等待自动查找', succeeded: '运行结束', failed: '运行失败', interrupted: '已中断'}[status] || status;
         },
+        downloadResultLabel(item) {
+          const mode = item.direct ? 'HTTPS 直下' : 'HTTPS 恢复';
+          return {
+            confirmed: item.direct ? 'HTTPS 直下完成，校验通过' : '已确认下载完成',
+            recovered: 'HTTPS 恢复完成，校验通过', cancelled: '已取消', tracking: 'Aria2 已提交，待确认',
+            pending: mode + '排队或待续传', attempted: mode + '已启动，待确认', failed: mode + '失败，已停止重试',
+            closed: '已确认或取消', inactive: mode + '暂未安排'
+          }[item.state] || '结果待确认';
+        },
         runTriggerLabel(trigger) {
           return {manual: '手动运行', manual_original: '运行原链接', scheduled: '定时运行', discovery: '热门订阅', downloads: '下载复核', https_recovery: 'HTTPS 下载恢复'}[trigger] || '运行';
         },
         runHistoryLabel(run) {
-          const trigger = this.runTriggerLabel(run.trigger);
+          const trigger = run.trigger === 'https_recovery' && run.source === 'HTTPS 直下' ? run.source : this.runTriggerLabel(run.trigger);
           const name = run.trigger === 'https_recovery' ? run.query : (run.task || '全部任务');
           return name && name !== trigger ? trigger + ' · ' + name : trigger;
         },
         runStageLabel(run) {
           if (run.status === 'queued') return '排队中，等待前一项完成';
           if (!this.isRunActive(run)) return this.runStatusLabel(run.status);
-          if (run.trigger === 'https_recovery' && run.stage === 'download') return '核对并恢复下载';
+          if (run.trigger === 'https_recovery' && run.stage === 'download') return run.source === 'HTTPS 直下' ? 'HTTPS 直下' : '核对并恢复下载';
           return {start: '准备任务', signin: '检查账号与签到', task: '处理任务', search: '搜索资源', verify: '验证分享与视频', gap: '检查缺失集数', transfer: '转存媒体文件', rename: '按规则更名', download: '提交下载任务', finish: '保存运行结果'}[run.stage] || '等待任务输出';
         },
         async startBackgroundRun(payload) {

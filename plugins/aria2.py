@@ -4,6 +4,7 @@ import re
 import time
 import uuid
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import requests
 
@@ -14,6 +15,23 @@ from scripts.publish_download import publish_download
 
 def _video_stem(name):
     return video_stem(name) if is_video_file({"file_name": name}) else None
+
+
+def quark_download_host(host):
+    return (isinstance(host, str) and len(host) <= 253
+            and bool(re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:drive|pds)\.quark\.cn", host)))
+
+
+def direct_host_enabled(host):
+    """仅对明确配置的夸克下载主机启用后台直下。"""
+    return quark_download_host(host) and host in {
+        s.strip().lower() for s in os.getenv("QAS_HTTPS_DIRECT_HOSTS", "").split(",")}
+
+
+def valid_direct_record(record):
+    return (record.get("origin") == "direct" and record.get("partial") is True
+            and direct_host_enabled(record.get("host")) and isinstance(record.get("md5"), str)
+            and bool(re.fullmatch("[a-f0-9]{32}", record["md5"])))
 
 
 class Aria2:
@@ -279,6 +297,42 @@ class Aria2:
                     and not self._local_versions(folder, name))
         except (OSError, ValueError):
             return False
+
+    def _queue_direct(self, task, folder, remote_dir, key, fid, entry, item, *, new_file):
+        """已知有握手故障的节点直接排入校验下载队列。只存身份信息，不持久化临时链接。"""
+        url = item["download_url"]
+        if not isinstance(url, str) or re.search(r"[\\\x00-\x20]", url):
+            raise ValueError("下载地址格式异常")
+        parsed = urlsplit(url)
+        host = parsed.hostname
+        if (not quark_download_host(host) or parsed.scheme != "https"
+                or parsed.netloc.lower() not in (host, host + ":443")):
+            raise ValueError("下载地址未通过核验")
+        if not direct_host_enabled(host):
+            return False
+        path = self._entry_path(entry)
+        name = posixpath.basename(path)
+        size = self._entry_size(entry)
+        md5 = str(item.get("md5", "")).lower()
+        if (not size or self._entry_size(item) != size or str(item.get("fid")) != fid
+                or item.get("file_name") != name or not re.fullmatch("[a-f0-9]{32}", md5)):
+            raise ValueError("下载信息与新转存的文件不符")
+        if not new_file or path != posixpath.join(task["savepath"], name) or key in task.get("aria2_tls_failures", {}):
+            return False
+        # 与握手中断共用互斥锁和续传状态。此编号仅供本地关联，不能用作 Aria2 RPC 参数。
+        receipt = {"origin": "direct", "host": host, "md5": md5, "gid": uuid.uuid4().hex[:16],
+                   "fid": fid, "name": name, "size": size, "partial": True}
+        history = task.get("aria2_video_sizes", {}).get(key)
+        if history:
+            if not history.get("confirmed"):
+                return False
+            receipt["previous"] = {k: history.get(k) for k in ("gid", "name", "size")}
+        if not self._tls_ready(task, receipt, folder, remote_dir):
+            return False
+        task.setdefault("aria2_tls_failures", {})[key] = receipt
+        print(f"📥 HTTPS已排队: {path}（编号: {receipt['gid']}）")
+        print("该下载节点已配置 HTTPS 直下，进度和校验结果见运行日志，不会在 AriaNG 创建任务")
+        return True
 
     def _retry_download(self, record, pending, temporary=None):
         attempt = record.get("attempt", 0) + 1
@@ -654,6 +708,8 @@ class Aria2:
             return
         pending = task.setdefault("aria2_pending", {})
         pending_dirs = task.setdefault("aria2_pending_dirs", {})
+        existing_pending = set(pending)
+        new_files = set()
         try:
             if task_config.get("download_existing"):
                 savepath = re.sub(r"/{2,}", "/", f"/{task['savepath']}")
@@ -676,6 +732,8 @@ class Aria2:
                     if not node.data.get("is_dir", True):
                         if (str(node.data["fid"]) not in rename_failed
                                 and allowed_file({"file_name": node.data["path"], "dir": False})):
+                            if str(node.data["fid"]) not in existing_pending:
+                                new_files.add(str(node.data["fid"]))
                             self._update_pending(pending, {str(node.data["fid"]): self._queue_entry(node.data["path"], node.data)})
                     elif not node.is_root() and task_config.get("download_subdir") and node.data.get("fid"):
                         pending_dirs[str(node.data["fid"])] = node.data["path"]
@@ -862,8 +920,17 @@ class Aria2:
                 if not recovered_gid:
                     verify_identity = fid == manual_fid or (
                         isinstance(entry, dict) and entry.get("tls_replacement_attempted") is True)
-                    gid, confirmed = self._submit_file(account, fid, entry, name, remote_dir, task_config, stage,
-                                                       verify_identity=verify_identity, partial=partial)
+                    item, cookie = self._download_info(account, fid, entry, name, verify_identity)
+                    if item:
+                        if (partial and os.getenv("QAS_HTTPS_DIRECT_HOSTS")
+                                and self._queue_direct(task, folder, remote_dir, key, fid, entry, item,
+                                                       new_file=fid in new_files and not attempt
+                                                       and fid != manual_fid and not task_config.get("pause"))):
+                            pending.pop(fid)
+                            continue
+                        gid, confirmed = self._submit_file(item["download_url"], cookie or account.cookie,
+                                                           account.USER_AGENT, entry, name, remote_dir,
+                                                           task_config, stage, partial=partial)
                 if gid:
                     if fid == manual_fid:
                         # 跟踪新 GID，禁止后续手动运行借旧回执反复重建已取消的下载。
@@ -893,32 +960,34 @@ class Aria2:
             print(f"Aria2下载: 仍有 {len(pending)} 个文件未提交，下次运行自动重试")
         return task
 
-    def _submit_file(self, account, fid, entry, name, remote_dir, task_config, stage, *,
-                     verify_identity=False, partial=False):
+    def _download_info(self, account, fid, entry, name, verify_identity):
         # 逐文件取临时直链，避免接口返回乱序/部分失败导致文件名与内容错配。
         file_path = self._entry_path(entry)
         download_return, cookie = account.download([fid])
         items = download_return.get("data")
         if download_return.get("code") != 0 or not isinstance(items, list) or len(items) != 1:
             print(f"Aria2下载: 获取直链失败 {file_path}")
-            return None, False
+            return None, None
         file_url = items[0].get("download_url")
         if verify_identity and (str(items[0].get("fid")) != fid or items[0].get("file_name") != name
                                 or self._entry_size(items[0]) != self._entry_size(entry)):
             print(f"Aria2下载: 补交未完成，网盘文件编号、名称或大小不匹配 {file_path}")
-            return None, False
+            return None, None
         if not file_url or str(items[0].get("fid", fid)) != fid:
             print(f"Aria2下载: 直链缺失或文件不匹配 {file_path}")
-            return None, False
+            return None, None
         if isinstance(entry, dict) and (entry.get("replaced_video_names") or entry.get("attempt")):
             current = items[0]
             if ((current.get("file_name") and current["file_name"] != name)
                     or (self._entry_size(entry) and current.get("size") is not None
                         and self._entry_size(current) != self._entry_size(entry))):
                 print(f"Aria2下载: 网盘文件名称或大小已变更，等待核对 {file_path}")
-                return None, False
+                return None, None
+        return items[0], cookie
+
+    def _submit_file(self, file_url, cookie, user_agent, entry, name, remote_dir, task_config, stage, *, partial):
         options = {
-            "header": [f"Cookie: {cookie or account.cookie}", f"User-Agent: {account.USER_AGENT}"],
+            "header": [f"Cookie: {cookie}", f"User-Agent: {user_agent}"],
             "out": stage or (name + ".qas.part" if partial else name),
             "dir": remote_dir, "pause": str(bool(task_config.get("pause", False))).lower(),
         }
