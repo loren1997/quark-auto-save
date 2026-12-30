@@ -3,6 +3,7 @@
 import atexit
 from copy import deepcopy
 from datetime import datetime, timezone
+import hashlib
 import json
 import logging
 import os
@@ -22,7 +23,7 @@ RUN_GATE, RECOVERY_GATE = ".active.lock", ".recovery.lock"
 RECOVERY_TIMEOUT = 24 * 3600 + 300
 ID_PATTERN = re.compile(r"[a-f0-9]{32}")
 MAX_QUEUED, MAX_LINES, MAX_BYTES = 20, 1000, 512 * 1024
-SUMMARY_FIELDS = {"id", "status", "trigger", "task", "stage", "source", "query", "discovery_id",
+SUMMARY_FIELDS = {"id", "status", "trigger", "task", "task_name", "task_index", "stage", "source", "query", "discovery_id",
                   "created_at", "started_at", "finished_at", "error", "exit_code", "warning", "cursor"}
 
 
@@ -34,6 +35,37 @@ def _gate_name(trigger):
     return RECOVERY_GATE if trigger == "https_recovery" else RUN_GATE
 
 
+def _queued(record):
+    return (record.get("status") == "queued" and _gate_name(record.get("trigger")) == RUN_GATE
+            and ("payload" in record or "manual_key" in record))
+
+
+class _TaskChanged(ValueError):
+    """可在运行记录中直接展示的任务选择错误。"""
+
+
+def _manual_key(task):
+    identity = [task.get(field) for field in ("taskname", "shareurl", "savepath", "resource_id")]
+    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+
+
+def _manual_task(task):
+    # 与页面手动运行一致。下载回执由主程序重新读取，可能远大于环境变量上限。
+    from quark_auto_save import TRANSFER_STATE
+    return {key: value for key, value in task.items() if key not in TRANSFER_STATE and key not in ("runweek", "enddate")}
+
+
+def _saved_task(config, key):
+    matches = [(index, task) for index, task in enumerate(config.get("tasklist", []))
+               if isinstance(task, dict) and _manual_key(task) == key]
+    if len(matches) > 1:
+        raise _TaskChanged("配置中存在重复任务，无法唯一定位，请检查后重新运行")
+    if not matches:
+        return None, None
+    index, task = matches[0]
+    return index, _manual_task(task)
+
+
 def history_retention_days(settings):
     if (not isinstance(settings, dict) or set(settings) - {"retention_days"}
             or type(settings.get("retention_days", 7)) is not int
@@ -43,7 +75,7 @@ def history_retention_days(settings):
 
 
 def validate_payload(payload):
-    allowed = {"tasklist", "quark_test", "cookie", "push_config", "discovery_id", "shareurl", "source_mode"}
+    allowed = {"tasklist", "quark_test", "cookie", "push_config", "discovery_id", "shareurl", "source_mode", "require_saved"}
     if not isinstance(payload, dict) or set(payload) - allowed:
         raise ValueError("运行参数必须是 JSON 对象，且只包含允许的任务参数")
     if len(json.dumps(payload, ensure_ascii=False).encode()) > 256 * 1024:
@@ -63,8 +95,12 @@ def validate_payload(payload):
             or any(not isinstance(task, dict) or not isinstance(task.get("taskname"), str)
                    or len(task["taskname"]) > 300 for task in tasks)):
         raise ValueError("任务列表格式不正确")
+    manual_fields = {"tasklist", "source_mode", "require_saved"}
+    if "require_saved" in payload and (payload["require_saved"] is not True
+            or set(payload) - manual_fields or len(tasks) != 1):
+        raise ValueError("已保存任务校验仅适用于手动运行单个任务")
     if "source_mode" in payload:
-        if (payload["source_mode"] != "original" or set(payload) != {"tasklist", "source_mode"}
+        if (payload["source_mode"] != "original" or set(payload) - manual_fields
                 or len(tasks) != 1 or not isinstance(tasks[0].get("shareurl"), str) or not tasks[0]["shareurl"].strip()):
             raise ValueError("运行原链接需要选择一个带分享链接的任务")
     if "cookie" in payload and (not isinstance(payload["cookie"], list)
@@ -120,6 +156,7 @@ class RunManager:
         self.directory.mkdir(parents=True, exist_ok=True)
         self.condition = threading.Condition(threading.RLock())
         self.records, self.processes, self.owned = {}, {}, set()
+        self.temporary_tasks = {}
         self.queue_thread = None
         self.closed = False
         gates = {}
@@ -138,9 +175,7 @@ class RunManager:
                             or record.get("status") not in ACTIVE | {"succeeded", "failed", "interrupted", "waiting"}):
                         continue
                     name = _gate_name(record.get("trigger"))
-                    resumable = (name == RUN_GATE and record.get("status") == "queued"
-                                 and "discovery_id" in validate_payload(record.get("payload", {})))
-                    if record.get("status") in ACTIVE and gates[name] is not None and not resumable:
+                    if record.get("status") in ACTIVE and gates[name] is not None and not _queued(record):
                         record.update(status="interrupted", finished_at=now(), error="服务已重启，上次运行已中断")
                         self._persist(record)
                     self.records[record["id"]] = record
@@ -247,6 +282,19 @@ class RunManager:
             self._prune()
             return [self._summary(record) for record in sorted(self.records.values(), key=lambda item: item["created_at"], reverse=True)]
 
+    def download_logs(self):
+        """一次读取最近的下载复核与恢复日志，避免逐条刷新整个运行目录。"""
+        with self.condition:
+            self._refresh_other_runs()
+            self._prune()
+            records = (item for item in self.records.values() if item.get("trigger") in ("downloads", "https_recovery"))
+            recent = sorted(records, key=lambda item: item["created_at"], reverse=True)[:150]
+            fields = ("id", "trigger", "task", "query", "source", "created_at", "finished_at", "status")
+            return [{**{key: item.get(key) for key in fields},
+                     "logs": [line["text"] for line in item["logs"]
+                              if isinstance(line, dict) and isinstance(line.get("text"), str)]}
+                    for item in recent]
+
     def get(self, run_id, after=0):
         if not ID_PATTERN.fullmatch(run_id):
             return None
@@ -264,20 +312,32 @@ class RunManager:
         payload = validate_payload(payload)
         if trigger == "https_recovery" and payload:
             raise ValueError("HTTPS 下载恢复不接受任务参数")
+        if "require_saved" in payload and trigger != "manual":
+            raise ValueError("已保存任务校验仅适用于手动运行单个任务")
         if payload.get("source_mode") == "original":
             if trigger != "manual":
                 raise ValueError("运行原链接仅适用于手动任务")
             trigger = "manual_original"
         with self.condition:
-            self._refresh_other_runs()
-            if "discovery_id" in payload:
-                return self._enqueue_subscription(payload, trigger)
+            if ("discovery_id" in payload or (trigger in ("manual", "manual_original")
+                    and len(payload.get("tasklist", [])) == 1 and not payload.get("quark_test"))):
+                self._refresh_other_runs()
+                return self._enqueue(payload, trigger)
             name = _gate_name(trigger)
-            active = next((record for record in self.records.values()
-                           if record["status"] in ACTIVE and _gate_name(record.get("trigger")) == name), None)
-            if active:
-                return False, self._summary(active)
-            gate = self._take_gate(name)
+            # 另一进程可能正在写入队首。定时任务和下载复核不能趁它尚未落盘先取得运行锁。
+            admission = self._take_gate(".queue.lock") if name == RUN_GATE else None
+            if name == RUN_GATE and admission is None:
+                return False, None
+            try:
+                self._refresh_other_runs()
+                active = min((item for item in self.records.values()
+                              if item["status"] in ACTIVE and _gate_name(item.get("trigger")) == name),
+                             key=lambda item: (item["status"] != "running", item["created_at"]), default=None)
+                if active:
+                    return False, self._summary(active)
+                gate = self._take_gate(name)
+            finally:
+                self._release_gate(admission)
             if gate is None:
                 return False, None
             try:
@@ -318,27 +378,60 @@ class RunManager:
                     self._release_gate(gate)
                 raise
 
-    def _enqueue_subscription(self, payload, trigger):
+    def _release_temporary(self, run_id):
+        temporary = self.temporary_tasks.pop(run_id, None)
+        if temporary is not None:
+            self._release_gate(temporary[1])
+            try:
+                (self.directory / f".manual-{run_id}.lock").unlink(missing_ok=True)
+            except OSError:
+                logging.warning("无法清理临时任务锁")
+
+    def _enqueue(self, payload, trigger):
         # 入队只锁短暂写入，不能等正在搜索或转存的长任务结束。
         gate = self._take_gate(".queue.lock", blocking=True)
         if gate is None:
-            raise ValueError("订阅队列暂忙，请稍后重试")
+            raise ValueError("任务队列暂忙，请稍后重试")
         record = None
         try:
             self._refresh_other_runs()
+            discovery = payload.get("discovery_id")
+            field, key = ("discovery_id", discovery) if discovery else ("manual_key", _manual_key(payload["tasklist"][0]))
+            if not discovery:
+                config = json.loads(Path(self.config_path).read_text(encoding="utf-8"))
+                index, saved = _saved_task(config, key)
+                # 在页面等待前一条提交时，任务可能已被其他页面删除或换源。
+                if payload.get("require_saved") and index is None:
+                    raise _TaskChanged("任务已被删除或名称、链接、保存目录等已变更，请刷新页面后重新运行")
             duplicate = next((item for item in self.records.values()
-                              if item["status"] in ACTIVE
-                              and item.get("discovery_id") == payload["discovery_id"]), None)
+                              if item["status"] in ACTIVE and item.get(field) == key), None)
             if duplicate:
                 return True, self._summary(duplicate)
             if sum(item["status"] in ACTIVE and _gate_name(item.get("trigger")) == RUN_GATE
                    for item in self.records.values()) >= MAX_QUEUED:
-                raise ValueError("订阅队列已满，请等待当前作品处理完成后再添加")
+                raise ValueError("任务队列已满，请等待当前任务处理完成后再添加")
+            if discovery:
+                title = discovery
+                metadata = {"payload": payload}
+            else:
+                task = _manual_task(payload["tasklist"][0])
+                title = redact(task["taskname"], secret_values([config, payload]))
+                metadata = {"manual_key": key, "task_name": title}
+                if index is not None:
+                    metadata["task_index"] = index
+                if saved != task:
+                    metadata["temporary"] = True
             record = {"id": uuid.uuid4().hex, "status": "queued", "trigger": trigger,
-                      "task": payload["discovery_id"], "stage": "start", "source": "", "query": "",
-                      "discovery_id": payload["discovery_id"], "created_at": now(),
+                      "task": title, "stage": "start", "source": "", "query": "",
+                      "discovery_id": discovery or "", "created_at": now(),
                       "started_at": None, "finished_at": None, "error": "", "exit_code": None,
-                      "warning": False, "cursor": 0, "logs": [], "payload": payload}
+                      "warning": False, "cursor": 0, "logs": [], **metadata}
+            if record.get("temporary"):
+                # 新增或尚未保存的编辑只在提交进程内保留。其他 Web 进程凭锁区分排队和中断。
+                owner = self._take_gate(f".manual-{record['id']}.lock")
+                if owner is None:
+                    raise ValueError("临时任务暂时无法排队，请稍后重试")
+                self.temporary_tasks[record["id"]] = (task, owner)
             self.records[record["id"]] = record
             self._persist(record)
             self._prune()
@@ -347,24 +440,49 @@ class RunManager:
             return True, self._summary(record)
         except Exception as exc:
             if record is not None:
-                record.update(status="failed", finished_at=now(), error=f"无法加入订阅队列（{type(exc).__name__}）")
+                self._release_temporary(record["id"])
+                record.update(status="failed", finished_at=now(), error=f"无法加入任务队列（{type(exc).__name__}）")
                 record.pop("payload", None)
+                record.pop("manual_key", None)
                 try:
                     self._persist(record)
                 except OSError:
                     self.records.pop(record["id"], None)
                     (self.directory / (record["id"] + ".json")).unlink(missing_ok=True)
-                    logging.error("无法保存订阅入队失败记录")
+                    logging.error("无法保存任务入队失败记录")
             raise
         finally:
             self._release_gate(gate)
 
     def _ensure_queue_worker(self):
         if (self.closed or (self.queue_thread and self.queue_thread.is_alive())
-                or not any(item["status"] == "queued" and "payload" in item for item in self.records.values())):
+                or not any(_queued(item) for item in self.records.values())):
             return
-        self.queue_thread = threading.Thread(target=self._drain_queue, daemon=True, name="qas-subscriptions")
+        self.queue_thread = threading.Thread(target=self._drain_queue, daemon=True, name="qas-queue")
         self.queue_thread.start()
+
+    def _queued_payload(self, record, config):
+        if "manual_key" not in record:
+            payload = validate_payload(record["payload"])
+            if "discovery_id" not in payload:
+                raise ValueError("缺少热门订阅编号")
+            return payload
+        if record.get("trigger") not in ("manual", "manual_original"):
+            raise ValueError("手动任务类型不正确")
+        # 下标仅供页面标记。配置可能已重排，不能拿旧下标直接执行。
+        task = None
+        if "task_index" in record:
+            _, task = _saved_task(config, record["manual_key"])
+            if task is None:
+                raise _TaskChanged("排队期间任务已删除或名称、链接、保存目录等已变更，请刷新后重新运行")
+        if record.get("temporary"):
+            task = self.temporary_tasks[record["id"]][0]
+        if task is None or _manual_key(task) != record["manual_key"]:
+            raise _TaskChanged("无法定位排队的任务，请刷新后重新运行")
+        payload = {"tasklist": [task]}
+        if record["trigger"] == "manual_original":
+            payload["source_mode"] = "original"
+        return validate_payload(payload)
 
     def _drain_queue(self):
         while True:
@@ -372,8 +490,8 @@ class RunManager:
                 if self.closed:
                     return
                 self._refresh_other_runs()
-                queued = sorted((item for item in self.records.values()
-                                 if item["status"] == "queued" and "payload" in item), key=lambda item: item["created_at"])
+                queued = sorted((item for item in self.records.values() if _queued(item)),
+                                key=lambda item: item["created_at"])
                 if not queued:
                     self.queue_thread = None
                     return
@@ -384,25 +502,40 @@ class RunManager:
                 # 其他 Web 进程可能刚完成同一队列项；持有运行锁后重新读取。
                 self._refresh_other_runs()
                 record = self.records.get(queued[0]["id"])
-                if not record or record["status"] != "queued":
+                if not record or not _queued(record):
                     self._release_gate(gate)
                     continue
+                failure_status = "failed"
                 try:
-                    payload = validate_payload(record["payload"])
-                    if "discovery_id" not in payload:
-                        raise ValueError("队列只接受热门订阅")
+                    if record.get("temporary") and record["id"] not in self.temporary_tasks:
+                        owner = self._take_gate(f".manual-{record['id']}.lock")
+                        if owner is None:
+                            # 仅提交进程能运行这个临时任务，让出运行锁且不越过队首。
+                            self._release_gate(gate)
+                            self.condition.wait(timeout=1)
+                            continue
+                        self.temporary_tasks[record["id"]] = (None, owner)
+                        failure_status = "interrupted"
+                        raise _TaskChanged("服务已重启，未保存的临时任务已中断，请重新运行")
                     config = json.loads(Path(self.config_path).read_text(encoding="utf-8"))
+                    payload = self._queued_payload(record, config)
                     secrets = secret_values([config, payload])
                     self.owned.add(record["id"])
-                except (OSError, ValueError, TypeError) as exc:
-                    record.update(status="failed", finished_at=now(), error=f"无法读取排队任务（{type(exc).__name__}）")
+                except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                    error = str(exc) if isinstance(exc, _TaskChanged) else f"无法读取排队任务（{type(exc).__name__}）"
+                    record.update(status=failure_status, finished_at=now(), error=error)
+                    record.pop("payload", None)
+                    record.pop("manual_key", None)
                     try:
                         self._persist(record)
                     except OSError:
                         logging.error("无法保存排队任务失败记录")
                     finally:
                         self._release_gate(gate)
+                        self.condition.notify_all()
                     continue
+                finally:
+                    self._release_temporary(record["id"])
             self._execute(record, payload, secrets, gate)
 
     def _line(self, record, line, secrets):
@@ -425,7 +558,8 @@ class RunManager:
                 record["logs"].append({"cursor": record["cursor"], "text": line})
                 while len(record["logs"]) > MAX_LINES or sum(len(item["text"].encode()) for item in record["logs"]) > MAX_BYTES:
                     record["logs"].pop(0)
-                if any(word in line for word in ("仍有中间缺集", "未完成", "失败", "❌", "本轮未提交", "个文件未提交")):
+                if any(word in line for word in ("仍有中间缺集", "未完成", "失败", "❌", "本轮未提交", "个文件未提交",
+                                                  "暂存文件未发布", "保留已有文件，停止跟踪")):
                     record["warning"] = True
                 logging.info("%s", line)
             self.condition.notify_all()
@@ -517,6 +651,7 @@ class RunManager:
             with self.condition:
                 record["finished_at"] = now()
                 record.pop("payload", None)
+                record.pop("manual_key", None)
                 self.processes.pop(record["id"], None)
                 self.owned.discard(record["id"])
                 try:
@@ -544,6 +679,16 @@ class RunManager:
     def close(self):
         with self.condition:
             self.closed = True
+            for run_id in list(self.temporary_tasks):
+                record = self.records.get(run_id)
+                if record and record["status"] == "queued":
+                    record.update(status="interrupted", finished_at=now(), error="服务关闭，未保存的临时任务已中断")
+                    record.pop("manual_key", None)
+                    try:
+                        self._persist(record)
+                    except OSError:
+                        logging.error("无法保存临时任务中断记录")
+                self._release_temporary(run_id)
             self.condition.notify_all()
             for process in self.processes.values():
                 if process.poll() is None:

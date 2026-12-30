@@ -1,9 +1,11 @@
 """Optional browser smoke test: python tests/ui_smoke.py (requires Playwright)."""
 import json
+import re
 import sys
 import tempfile
 import threading
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import urlsplit
 
 from flask import jsonify, request
@@ -48,6 +50,7 @@ def main():
 
     web.get_calendar = calendar_snapshot
     web.get_search_aliases = lambda entry: []
+    web.managed_cloudsaver = lambda settings: None
     web.search_resources = lambda *args, **kwargs: {
         "success": False, "data": [], "message": "PanSou: 搜索源暂时不可用", "errors": []}
     web.Quark.find_valid_resource = lambda self, task, config: (
@@ -92,7 +95,11 @@ def main():
                       finished_at=None, error="", exit_code=None, discovery_id=payload.get("discovery_id", ""))
         if payload.get("source_mode") == "original":
             record["trigger"] = "manual_original"
-        if "discovery_id" in payload and any(row["status"] == "running" for row in records):
+        if payload.get("tasklist"):
+            name = payload["tasklist"][0]["taskname"]
+            index = next(i for i, task in enumerate(web.config_data["tasklist"]) if task["taskname"] == name)
+            record.update(task=name, task_name=name, task_index=index)
+        if ("discovery_id" in payload or payload.get("tasklist")) and any(row["status"] == "running" for row in records):
             record.update(status="queued", started_at=None)
         records.insert(0, record)
         return jsonify(success=True, data=record), 202
@@ -129,13 +136,14 @@ def main():
 
     web.app.view_functions["runs"] = fake_runs
     web.app.view_functions["run_detail"] = fake_detail
-    with tempfile.TemporaryDirectory() as folder:
+    with tempfile.TemporaryDirectory() as folder, \
+            patch.dict("os.environ", {"QAS_OPENROUTER_API_KEY": ""}), \
+            patch("requests.sessions.Session.request", side_effect=AssertionError("Unexpected backend network")):
         web.CONFIG_PATH = str(Path(folder) / "config.json")
-        config = json.loads((ROOT / "quark_config.json").read_text(encoding="utf-8"))
-        config.update(webui={"username": "test", "password": "test-password"},
-                      cookie=["TEST_COOKIE"], crontab="0 8 * * *")
-        config.setdefault("plugins", {})["aria2"] = {"host_port": "", "secret": "", "dir": ""}
-        config["discovery"]["auto_download"] = False
+        config = dict(webui={"username": "test", "password": "test-password"},
+                      cookie=["TEST_COOKIE"], crontab="0 8 * * *", magic_regex={}, push_config={},
+                      discovery={"savepath": "/cartoon", "auto_download": False},
+                      plugins={"aria2": {"host_port": "", "secret": "", "dir": ""}})
         config["tasklist"] = [{"taskname": "已有任务", "shareurl": "", "savepath": "/测试",
                                "pattern": "", "replace": "", "runweek": list(range(1, 8))}]
         web.Config.write_json(web.CONFIG_PATH, config)
@@ -146,12 +154,17 @@ def main():
         try:
             with sync_playwright() as playwright:
                 browser = playwright.chromium.launch(headless=True)
-                page = browser.new_page(viewport={"width": 1440, "height": 1000})
+                page = browser.new_page(viewport={"width": 1440, "height": 1000}, service_workers="block")
                 page.on("pageerror", lambda error: errors.append(str(error)))
                 page.on("console", lambda message: print("Browser console:", message.text)
                         if message.type == "error" and "Vue warn" in message.text else None)
+                # Let loopback requests reach the worker while the test waits on its threading events.
+                base = f"http://127.0.0.1:{server.server_port}/"
+                page.route(re.compile(f"^(?!{re.escape(base)})"), lambda route: route.abort())
                 page.route("https://api.github.com/**", lambda route: route.fulfill(json=[{"name": "dev"}]))
-                page.goto(f"http://127.0.0.1:{server.server_port}/")
+                page.route("**/api/telegram/web/status", lambda route: route.fulfill(
+                    json={"success": True, "data": {"authorized": False}}))
+                page.goto(base)
                 page.locator('input[name="username"]').fill("test")
                 page.locator('input[name="password"]').fill("test-password")
                 page.locator('button[type="submit"]').click()
@@ -355,11 +368,11 @@ def main():
                         && task.addition.aria2.download_subdir && task.addition.aria2.download_existing;
                 }""")
                 page.locator("a.nav-link").filter(has_text="任务列表").click()
-                page.locator(".task").filter(has_text="测试动漫").get_by_title(
-                    "查找最新有效链接后运行；未找到则保留原链接", exact=True
+                page.locator(".task").filter(has_text="测试动漫").get_by_role(
+                    "button", name="换源运行", exact=True
                 ).click()
-                page.wait_for_function("app.backgroundRun && !app.runRequestPending")
-                assert len(runs) == 3
+                page.wait_for_function("app.backgroundRun && !app.submittingTasks.length")
+                assert len(runs) == 3 and runs[2]["require_saved"] is True
                 retry = runs[2]["tasklist"][0]
                 assert retry["resource_id"] == "bangumi:123"
                 assert "runweek" not in retry and "enddate" not in retry
@@ -377,8 +390,8 @@ def main():
                 row = page.locator(".task").filter(has_text="测试动漫")
                 assert page.locator(".task").filter(has_text="已有任务").get_by_role("button", name="运行原链接").is_disabled()
                 row.get_by_role("button", name="运行原链接", exact=True).click()
-                page.wait_for_function("app.backgroundRun && !app.runRequestPending")
-                assert runs[-1] == {"tasklist": [retry], "source_mode": "original"}
+                page.wait_for_function("app.backgroundRun && !app.submittingTasks.length")
+                assert runs[-1] == {"tasklist": [retry], "source_mode": "original", "require_saved": True}
                 assert retry["shareurl"]
                 assert row.get_by_role("button", name="运行原链接").is_disabled()
                 page.locator("a.nav-link").filter(has_text="运行日志").click()
@@ -416,10 +429,10 @@ def main():
                 page.get_by_role("button", name="排队中", exact=True).wait_for()
                 assert page.get_by_role("button", name="排队中", exact=True).is_disabled()
                 page.locator("a.nav-link").filter(has_text="运行日志").click()
-                page.get_by_role("heading", name="订阅队列（1）", exact=True).wait_for()
+                page.get_by_role("heading", name="运行队列（1）", exact=True).wait_for()
                 page.reload()
                 page.locator("a.nav-link").filter(has_text="运行日志").click()
-                page.get_by_role("heading", name="订阅队列（1）", exact=True).wait_for()
+                page.get_by_role("heading", name="运行队列（1）", exact=True).wait_for()
                 # Recovery progress is derived from complete log lines, including legacy runs.
                 recovery = dict(records[0], id="f" * 32, trigger="https_recovery", task="HTTPS 下载恢复",
                                 status="running", stage="download", discovery_id="", query="示例.mp4")

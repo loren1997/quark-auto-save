@@ -1,3 +1,5 @@
+**V3.13.37** 手动运行多个任务时，可按点击顺序排队。左侧新增“下载复核”，可直接查看每个文件的进度和速度。[手动排队](#手动任务排队) · [下载复核](#查看下载复核) · [更新与回退](#6-更新备份与回退)
+
 **V3.13.36** OpenRouter 返回单个模型的上游限流提示时，程序会自动尝试其他免费模型。也可在搜索建议中使用“网页 AI 排序”，无需 API 密钥。[排序步骤](#ai-辅助排序) · [更新命令](#6-更新备份与回退)
 
 **V3.13.35** 修复 CloudSaver 把剧情描述并入片名后漏掉候选的问题。免费 AI 排序可识别被截断的响应并保留原顺序。明确指定续季时，优先使用标有该季的有效资源。[更新命令](#6-更新备份与回退)
@@ -82,7 +84,7 @@ docker compose -p qas-maintained pull
 docker compose -p qas-maintained up -d
 ```
 
-V3.13.22 启动后，按[第 6 节](#6-更新备份与回退)更新到 V3.13.36。发布包默认端口 **5006**，项目名 `qas-maintained`，与原版使用不同目录和数据卷。已有维护版的安装请保留原来的 `.env` 和 `config/`。
+V3.13.22 启动后，按[第 6 节](#6-更新备份与回退)更新到 V3.13.37。发布包默认端口 **5006**，项目名 `qas-maintained`，与原版使用不同目录和数据卷。已有维护版的安装请保留原来的 `.env` 和 `config/`。
 
 ### 从源码构建
 
@@ -179,7 +181,7 @@ V3.8.1 在不同订阅和进程间共享来源冷却：超时默认 60 秒、HTT
 
 网页搜索使用独立请求，不使用账号 Cookie、`.netrc` 或操作系统保存的代理配置；NAS 必须能访问对应搜索引擎和网页。可在容器环境中显式设置 `HTTP_PROXY` / `HTTPS_PROXY` 使用自己信任的代理，代理负责最终域名解析和转发。网络受限时也可在系统配置关闭“网页搜索”，继续使用自托管 PanSou/CloudSaver。网页来源及真实标题会保留，自动订阅仍检查夸克分享中的实际文件。
 
-使用并行安装包时，可在 `.env` 增加 `QAS_PROXY=http://你的代理局域网地址:端口`。使用 V3.13.36 本地构建版时，请等当前转存和恢复下载结束，在安装目录执行 `docker compose -p qas-maintained up -d --no-deps pansou`，再执行 `python3 qas-update-v3.13.36/install.py`，让各服务采用新代理。V3.13.22 预构建安装可执行 `docker compose -p qas-maintained up -d`。默认不启用代理，容器内的 `127.0.0.1` 指向容器自身，请填写代理的局域网地址。
+使用并行安装包时，可在 `.env` 增加 `QAS_PROXY=http://你的代理局域网地址:端口`。使用 V3.13.37 本地构建版时，请等当前转存和恢复下载结束，在安装目录执行 `docker compose -p qas-maintained up -d --no-deps pansou`，再执行 `python3 qas-update-v3.13.37/install.py`，让各服务采用新代理。V3.13.22 预构建安装可执行 `docker compose -p qas-maintained up -d`。默认不启用代理，容器内的 `127.0.0.1` 指向容器自身，请填写代理的局域网地址。
 
 “每次定时运行时查找最新有效分享”默认启用。任务在选定星期运行时都会重新查找。只有字幕的分享会跳过。登录、提取码、网络、限流等错误或未完成的目录扫描会记录原因，保留原订阅供下次重试。
 
@@ -252,7 +254,7 @@ V3.7 已在新的公开分享中匿名读到《黑暗召唤师在地下恋爱中
 
 ### 共享 Aria2 下载目录
 
-V3.13.36 本地构建包默认自动挂载同一台 NAS 上 Aria2 容器的 `/downloads`。使用[更新命令](#6-更新备份与回退)并通过检查后，无需再手写以下配置。已有匹配的挂载会继续使用。
+V3.13.37 本地构建包默认自动挂载同一台 NAS 上 Aria2 容器的 `/downloads`。使用[更新命令](#6-更新备份与回退)并通过检查后，无需再手写以下配置。已有匹配的挂载会继续使用。
 
 同一批候选中的同名视频只提交最大版本。若 Aria2 运行在独立容器或另一台机器，仅有 RPC 连接时，插件无法删除已落盘的旧文件。较大的新版使用不同扩展名时，Aria2 可以下载新版，磁盘上的旧版会继续保留。遇到已知的同扩展名旧文件时，插件会等待下载目录可访问后再替换。
 
@@ -271,21 +273,43 @@ services:
       QAS_ARIA2_LOCAL_DIR: /aria2-downloads
 ```
 
-使用 V3.13.36 本地构建版时，请等当前转存和恢复下载结束，再执行以下命令应用挂载。使用 V3.13.22 预构建镜像时，将第二行换为 `docker compose -p qas-maintained up -d --no-deps quark-auto-save`。
+使用 V3.13.37 本地构建版时，请等当前转存和恢复下载结束，再执行以下命令应用挂载。使用 V3.13.22 预构建镜像时，将第二行换为 `docker compose -p qas-maintained up -d --no-deps quark-auto-save`。
 
 ```sh
 cd /root/quark-save-gpt
-python3 qas-update-v3.13.36/install.py
+python3 qas-update-v3.13.37/install.py
 docker compose -p qas-maintained exec -T quark-auto-save sh -ec 'test -d "$QAS_ARIA2_LOCAL_DIR" && test -w "$QAS_ARIA2_LOCAL_DIR" && echo "下载根目录可写"'
 ```
 
 Aria2 插件里的 `dir` 仍填写 Aria2 进程使用的路径，例如 `/downloads`。相应任务的 `/downloads/cartoon` 在主程序里应是 `/aria2-downloads/cartoon`。升级现有文件时，新视频先下载到同目录的临时文件。后续运行该任务时，插件核对 Aria2 完成状态与实际文件大小，再替换旧版。以后的版本升级可继续使用这个独立的 override 文件。
 
+### 手动任务排队
+
+在“任务列表”按希望执行的顺序点击不同任务的“换源运行”或“运行原链接”。两种方式可以混用。前一个任务还在运行时，可以继续添加后面的任务。已加入的任务会暂时禁用这两个按钮，任务名旁会显示“运行中”或“排队中”及当前位置。
+
+例如先点任务 A 的“换源运行”，再点任务 B 的“运行原链接”。A 先查找最新有效分享，B 等待 A 结束后再使用自己的当前分享。手动任务与热门追更订阅共用队列，可在“运行日志”查看等待顺序。任务结束后，对应按钮恢复可用。
+
+### 查看下载复核
+
+打开左侧“运行日志”下方的“下载复核”。输入文件名或任务名即可搜索，也可按状态筛选。每页最多显示 25 个文件。页面可见时每 10 秒刷新一次，点击“刷新”可立即检查。页面只读取状态，刷新不会提交、重试或取消下载。
+
+页面结合当前下载记录和最近 150 次复核、HTTPS 恢复日志显示状态。若 Aria2 清除了记录，旧日志里的速度会失去参考价值。请在“需关注”中查看是否仍有 `.qas.part` 临时文件。
+
+新提交的普通下载若已记录可信的网盘 MD5，后台复核在原下载记录丢失时会尝试校验暂存文件。分片文件可再核对首尾字节和整文件 CRC64。只有文件完整、队列无冲突且目标不存在时，才会生成正式文件。已取消的任务、无法核验的旧文件和同名冲突均不会自动覆盖或重下。
+
+| 状态 | 如何判断 |
+| --- | --- |
+| 暂时无速度 | 当前速度为零，继续观察已下载字节数。 |
+| 疑似卡住 | 连续 3 分钟速度为零，已下载字节数也没有增加。HTTPS 下载未提供速度时，页面不会据此判定停滞。 |
+| 状态未知 | 目前无法核实进度。检查该行的说明，例如下载记录已失效或服务暂时不可用。 |
+
+选择“需关注”可集中查看疑似卡住、暂停、失败和状态未知的文件。进度达到 100% 后，还要等复核结果。需要追查原因时，点击该行的“查看日志”打开关联记录。运行日志中的旧复核记录保留当时的结果，点击“查看最新下载状态”可回到本页。
+
 ### 静默运行与实时日志
 
 点击运行或一键订阅后，不再自动弹出日志窗口。左侧“运行日志”可查看当前作品、正在查询的来源/关键词，以及验证、补集、转存、更名和提交下载等步骤。页面每 2 秒增量更新，刷新或重新打开后可继续查看；手动和定时任务共用一个执行锁，避免同时重复转存。
 
-视频提交后，请回到这条任务的运行日志查看最终结果。“已提交”只表示下载请求已交给下载器。若启用了指定主机的 HTTPS 直下，主程序会在后台处理符合条件的文件。
+视频提交后，在[下载复核](#查看下载复核)查看进度，也可回到这条任务的运行日志查看最终结果。“已提交”只表示下载请求已交给下载器。若启用了指定主机的 HTTPS 直下，主程序会在后台处理符合条件的文件。
 
 **未登录或登录已失效时**，页面会提示重新登录并暂停刷新日志。点击“重新登录（新标签页）”，登录后回到原页面继续查看，也可点击“刷新日志”。重新登录不影响后台任务，无需重新提交下载。
 
@@ -299,7 +323,7 @@ Cookie、密钥及下载直链会脱敏。“运行结束”只表示本轮程�
 
 V3.3 会迁移工厂默认设置：热门任务原 `/追更/片名` 改为 `/cartoon`，空白或旧默认命名改为 `片名 S01E01.原后缀`；全局旧默认 `/Downloads` 改为 `/downloads`。自定义目录和命名规则保留。实际迁移旧目录的任务会清除旧下载待办，已开启下载的任务重新检查新目录。更新只调整配置与后续任务，不移动或删除 NAS 上已有文件。
 
-### V3.13.36 下载与暂存目录
+### V3.13.37 下载与暂存目录
 
 #### 为指定主机启用 HTTPS 直下
 
@@ -309,7 +333,7 @@ V3.3 会迁移工厂默认设置：热门任务原 `/追更/片名` 改为 `/car
 
 ```sh
 cd /root/quark-save-gpt
-QAS_HTTPS_DIRECT_HOSTS=dl-pc-zb-j.drive.quark.cn,dl-pc-sz.pds.quark.cn python3 qas-update-v3.13.36/install.py
+QAS_HTTPS_DIRECT_HOSTS=dl-pc-zb-j.drive.quark.cn,dl-pc-sz.pds.quark.cn python3 qas-update-v3.13.37/install.py
 ```
 
 - 只接受 `drive.quark.cn` 或 `pds.quark.cn` 下的完整子域名。多个主机用英文逗号隔开，逐个精确匹配。不要填根域名、通配符、端口、协议或路径。
@@ -389,7 +413,7 @@ V3.13.28 及更早版本留下的 `.qas-tls-*.part` 没有这种绑定，程序�
 
 **请等当前转存和 HTTPS 下载恢复全部结束再升级。** 在“运行日志 → HTTPS 下载恢复”确认结果。如果手动运行了单个视频恢复工具，也请等终端显示最终结果。安装器在构建镜像前和重建主程序前都会检查自动恢复进程，检测到仍在运行时会停止更新。请等恢复结束后再运行安装脚本。
 
-以下命令适用于正在运行 V3.13.22 至 V3.13.35 的 `qas-maintained` 部署。V3.13.36 通过本地镜像构建主程序和 Telegram Web，并沿用已有会话卷。需要 Python 3 和 Docker Compose v2。更新前请等当前任务及 HTTPS 恢复结束，保留正在运行的容器，备份 `config/`、`.env`、`compose.yaml`、已有覆盖文件和 `.qas-cloudsaver/`（如有）。若不需要托管服务，请在安装命令的 `python3` 前加 `QAS_SKIP_CLOUDSAVER=1`。首次安装托管服务需能拉取 GHCR 镜像并访问 Telegram 公开网页。
+以下命令适用于正在运行 V3.13.22 至 V3.13.36 的 `qas-maintained` 部署。V3.13.37 通过本地镜像构建主程序和 Telegram Web，并沿用已有会话卷。需要 Python 3 和 Docker Compose v2。更新前请等当前任务及 HTTPS 恢复结束，保留正在运行的容器，备份 `config/`、`.env`、`compose.yaml`、已有覆盖文件和 `.qas-cloudsaver/`（如有）。若不需要托管服务，请在安装命令的 `python3` 前加 `QAS_SKIP_CLOUDSAVER=1`。首次安装托管服务需能拉取 GHCR 镜像并访问 Telegram 公开网页。
 
 默认检查同一台 NAS 上正在运行的 Aria2 容器。插件的 `dir` 应为 `/downloads`，容器应将完整的下载目录以可写方式挂在此处。未用 Aria2 或下载器部署在另一台机器、且主程序未依赖临时挂载时，可在以下命令的 `python3` 前加 `QAS_SKIP_ARIA2_MOUNT=1 `，只使用原有 Compose 配置更新主程序。主程序无法读写实际下载目录时，自动 HTTPS 恢复不可用，同名视频的安全替换仍可能等待。
 
@@ -399,29 +423,33 @@ V3.13.28 及更早版本留下的 `.qas-tls-*.part` 没有这种绑定，程序�
 (
 set -e
 cd /root/quark-save-gpt
-pkg=quark-auto-save-nas-local-build-v3.13.36.zip
-base=https://github.com/loren1997/quark-auto-save/releases/download/maintenance-v3.13.36
+pkg=quark-auto-save-nas-local-build-v3.13.37.zip
+base=https://github.com/loren1997/quark-auto-save/releases/download/maintenance-v3.13.37
 curl -fL --retry 2 "$base/$pkg" -o "$pkg"
 curl -fL --retry 2 "$base/$pkg.sha256" -o "$pkg.sha256"
 sha256sum -c "$pkg.sha256"
 unzip -o "$pkg"
-python3 qas-update-v3.13.36/install.py
+python3 qas-update-v3.13.37/install.py
 )
 ```
 
-脚本核对 RPC 地址、Aria2 进程及实际挂载，在临时容器检查下载目录读写权限后再更新。若提示无法唯一确认容器，例如使用 host 网络，请用 `docker ps` 核对名称，再执行 `QAS_ARIA2_CONTAINER=实际容器名 python3 qas-update-v3.13.36/install.py`。若挂载不匹配、只读或有嵌套挂载，请先核对 [Aria2 下载目录](#共享-aria2-下载目录)。
+脚本核对 RPC 地址、Aria2 进程及实际挂载，在临时容器检查下载目录读写权限后再更新。若提示无法唯一确认容器，例如使用 host 网络，请用 `docker ps` 核对名称，再执行 `QAS_ARIA2_CONTAINER=实际容器名 python3 qas-update-v3.13.37/install.py`。若挂载不匹配、只读或有嵌套挂载，请先核对 [Aria2 下载目录](#共享-aria2-下载目录)。
 
-脚本加载现有 `compose.yaml`、`.env` 和已有的 `compose.override.yaml` 或 `compose.override.yml`，不改写这些文件，会核对并复用 Telegram 会话卷。容器正常重启保留本地镜像和挂载。需要用 Compose 重新创建主程序时，请再次运行 `python3 qas-update-v3.13.36/install.py`，沿用首次更新时的环境变量。单独执行原 Compose 的 `up` 可能恢复旧版和旧挂载。
+脚本加载现有 `compose.yaml`、`.env` 和已有的 `compose.override.yaml` 或 `compose.override.yml`，不改写这些文件，会核对并复用 Telegram 会话卷。容器正常重启保留本地镜像和挂载。需要用 Compose 重新创建主程序时，请再次运行 `python3 qas-update-v3.13.37/install.py`，沿用首次更新时的环境变量。单独执行原 Compose 的 `up` 可能恢复旧版和旧挂载。
 
-如需回退到 V3.13.35，请保留上一版安装包和更新前的本地镜像。在任务空闲时恢复更新前的配置，再按上次的环境变量执行 `python3 qas-update-v3.13.35/install.py`。独立的 CloudSaver 服务与数据会保留。
+更新后刷新管理页，确认左侧“运行日志”下方出现“下载复核”。打开该页检查“上次检查”时间是否更新，无需为验收提交下载。
+
+**从 V3.13.37 回退到 V3.13.36** 时，请保留 V3.13.36 安装包、更新前的本地镜像和配置备份。等运行队列清空、下载及 HTTPS 恢复结束后，在安装目录恢复更新前的配置，沿用上次的环境变量执行 `python3 qas-update-v3.13.36/install.py`。若原目录已移除，请先校验并解压保留的 V3.13.36 安装包。
+
+从 V3.13.36 回退到 V3.13.35 时，同样保留上一版安装包和更新前的本地镜像。在任务空闲时恢复更新前的配置，再按上次的环境变量执行 `python3 qas-update-v3.13.35/install.py`。独立的 CloudSaver 服务与数据会保留。
 
 ### 单个视频恢复
 
-**请先将主程序升级到 V3.13.36，再使用本版更新包内的工具。** 工具依赖新版容器内的文件保存模块。请保留 AriaNg 原失败记录，将下面的“尾号”替换为原任务 GID 的末 5 位或完整 16 位。默认只检查，确认要下载时在 `--gid-suffix 尾号` 后加 `--download`。
+**请先将主程序升级到 V3.13.37，再使用本版更新包内的工具。** 工具依赖新版容器内的文件保存模块。请保留 AriaNg 原失败记录，将下面的“尾号”替换为原任务 GID 的末 5 位或完整 16 位。默认只检查，确认要下载时在 `--gid-suffix 尾号` 后加 `--download`。
 
 ```sh
 cd /root/quark-save-gpt
-docker compose -p qas-maintained exec -T quark-auto-save python - --gid-suffix 尾号 < qas-update-v3.13.36/recover_aria2_tls.py
+docker compose -p qas-maintained exec -T quark-auto-save python - --gid-suffix 尾号 < qas-update-v3.13.37/recover_aria2_tls.py
 ```
 
 工具只接受可唯一匹配的零进度 TLS 握手中断记录。若下载编号已失效，请先在任务列表中点击“运行原链接”核对最新一集。同路径已有取消、暂停、进行中或完成的任务，目录内有同名视频或下载控制文件时，工具会停止。主程序必须挂载可写的实际下载目录，该目录须支持硬链接或 Linux 的 `renameat2(RENAME_NOREPLACE)`。

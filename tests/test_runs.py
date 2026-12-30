@@ -206,6 +206,111 @@ class BackgroundRunTests(RunFixture):
             self.assertGreaterEqual(last["started_at"], middle["finished_at"])
             self.assertEqual(last["logs"][0]["text"], "anime:2")
 
+    def test_saved_manual_queue_resumes_by_identity_and_skips_changed_or_deleted_tasks(self):
+        tasks = [dict(taskname="同名作品", shareurl=f"https://pan.quark.cn/s/private-{n}", savepath=f"/{n}")
+                 for n in range(4)]
+        self.config["tasklist"] = [dict(task, runweek=[], enddate="2000-01-01",
+                                        aria2_tracking={"hidden": "private-receipt"}) for task in tasks]
+        self.config_path.write_text(json.dumps(self.config), encoding="utf-8")
+        self.script.write_text(
+            "import os,json\n"
+            "task, = json.loads(os.environ['TASKLIST'])\n"
+            "assert not set(task).intersection({'runweek', 'enddate', 'aria2_tracking'})\n"
+            "print(task['savepath'], os.environ['QAS_MANUAL_RUN'])\n", encoding="utf-8")
+        manager = self.manager()
+        with patch.object(manager, "_ensure_queue_worker"):
+            queue = [manager.start({"tasklist": [task], **({"source_mode": "original"} if n == 3 else {})})[1]
+                     for n, task in enumerate(tasks)]
+        manager.close()
+        for n, row in enumerate(queue):
+            self.assertEqual(row["task_index"], n)
+            self.assertNotIn("manual_key", row)
+            text = (manager.directory / (row["id"] + ".json")).read_text(encoding="utf-8")
+            self.assertNotIn("private-", text)
+            self.assertNotIn("shareurl", text)
+        first, changed, removed, last = self.config["tasklist"]
+        self.config["tasklist"] = [last, dict(changed, shareurl="replacement"), first]
+        self.config_path.write_text(json.dumps(self.config), encoding="utf-8")
+        restarted = self.manager()
+        rows = [self.finish(restarted, run["id"]) for run in queue]
+        self.assertEqual([row["status"] for row in rows], ["succeeded", "failed", "failed", "succeeded"])
+        self.assertEqual(rows[0]["logs"][0]["text"], "/0 1")
+        self.assertEqual(rows[3]["logs"][0]["text"], "/3 original")
+        for row in rows[1:3]:
+            self.assertIsNone(row["started_at"])
+            self.assertIn("已删除", row["error"])
+        self.assertGreaterEqual(rows[3]["started_at"], rows[2]["finished_at"])
+
+    def test_two_managers_share_fifo_with_subscriptions_and_in_memory_tasks(self):
+        self.script.write_text(
+            "import os,json\n"
+            "task = json.loads(os.environ.get('TASKLIST', '[{}]'))[0]\n"
+            "print(task.get('pattern', 'subscription'))\n", encoding="utf-8")
+        task = dict(taskname="临时任务", shareurl="https://pan.quark.cn/s/private-link", pattern="unsaved")
+        first, second = self.manager(), self.manager()
+        with self.subscription_worker():
+            gate = first._take_gate()
+            try:
+                one = first.start({"tasklist": [task]})[1]
+                duplicate = second.start({"tasklist": [task], "source_mode": "original"})[1]
+                self.assertEqual(duplicate["id"], one["id"])
+                self.assertNotIn("task_index", one)
+                self.assertNotIn("unsaved", (first.directory / (one["id"] + ".json")).read_text(encoding="utf-8"))
+                two = second.start({"discovery_id": "anime:middle"}, trigger="discovery")[1]
+                task.update(taskname="另一个任务", pattern="another")
+                three = second.start({"tasklist": [task], "source_mode": "original"})[1]
+            finally:
+                first._release_gate(gate)
+            runs = [self.finish(first, run["id"]) for run in (one, two, three)]
+        self.assertEqual([run["logs"][0]["text"] for run in runs], ["unsaved", "subscription", "another"])
+        for before, after in zip(runs, runs[1:]):
+            self.assertGreaterEqual(after["started_at"], before["finished_at"])
+        self.assertEqual(list(first.directory.glob(".manual-*.lock")), [])
+
+    def test_unsaved_task_shutdown_never_runs_another_task_in_its_place(self):
+        manager = self.manager()
+        with patch.object(manager, "_ensure_queue_worker"):
+            _, queued = manager.start({"tasklist": [{"taskname": "临时任务", "pattern": "private-edit"}]})
+        manager.close()
+        restarted = self.manager()
+        self.assertEqual(restarted.get(queued["id"])["status"], "interrupted")
+        self.assertNotIn("private-edit", (manager.directory / (queued["id"] + ".json")).read_text(encoding="utf-8"))
+        self.assertEqual(list(manager.directory.glob(".manual-*.lock")), [])
+        started, scheduled = restarted.start({}, trigger="scheduled")
+        self.assertTrue(started)
+        self.finish(restarted, scheduled["id"])
+
+    def test_schedule_and_downloads_cannot_jump_an_incoming_manual_task(self):
+        manager = self.manager()
+        with manager._take_gate(".queue.lock"):
+            for trigger in ("scheduled", "downloads", "manual"):
+                self.assertEqual(manager.start({}, trigger=trigger), (False, None))
+            started, recovery = manager.start({}, trigger="https_recovery")
+            self.assertTrue(started)
+            self.assertEqual(self.finish(manager, recovery["id"])["status"], "succeeded")
+
+    def test_download_logs_refreshes_once_and_keeps_only_recent_review_and_recovery_text(self):
+        from datetime import datetime, timedelta, timezone
+        manager = self.manager()
+        start = datetime.now(timezone.utc)
+        for n in range(153):
+            stamp = (start - timedelta(seconds=n)).isoformat()
+            manager._persist({"id": f"{n:032x}", "status": "succeeded", "task": "下载",
+                              "trigger": "manual" if n == 0 else "https_recovery" if n % 2 else "downloads",
+                              "query": f"文件{n}.mp4", "source": "HTTPS 直下",
+                              "created_at": stamp, "finished_at": stamp, "cursor": 2,
+                              "logs": [{"cursor": 1, "text": str(n)}, {"cursor": 2, "text": "结束"}]})
+        with patch.object(manager, "_refresh_other_runs", wraps=manager._refresh_other_runs) as refresh:
+            rows = manager.download_logs()
+        refresh.assert_called_once()
+        self.assertEqual(len(rows), 150)
+        self.assertEqual(set(rows[0]), {"id", "task", "trigger", "query", "source", "created_at", "finished_at", "status", "logs"})
+        self.assertEqual((rows[0]["query"], rows[0]["source"]), ("文件1.mp4", "HTTPS 直下"))
+        self.assertEqual(rows[0]["trigger"], "https_recovery")
+        self.assertEqual(rows[0]["logs"], ["1", "结束"])
+        self.assertEqual(rows[-1]["trigger"], "downloads")
+        self.assertEqual(rows[-1]["logs"], ["150", "结束"])
+
     def test_pending_search_does_not_block_next_subscription(self):
         self.script.write_text("import os,json\np=json.loads(os.environ['QAS_RUN_PAYLOAD'])\n"
                                "raise SystemExit(75 if p['discovery_id']=='anime:1' else 0)\n", encoding="utf-8")
@@ -642,6 +747,96 @@ class BackgroundRunApiTests(RunFixture):
         finished = self.finish(self.web_manager, record["id"])
         self.assertEqual([line["text"] for line in finished["logs"]], ["original", "True"])
         self.assertEqual(self.client.get(f"/api/runs/{record['id']}").json["data"]["trigger"], "manual_original")
+
+    def test_manual_api_queues_other_tasks_deduplicates_both_modes_and_advances_on_failure(self):
+        tasks = [dict(taskname=f"任务{n}", shareurl=f"https://pan.quark.cn/s/test-{n}") for n in range(3)]
+        self.config["tasklist"] = tasks
+        self.config_path.write_text(json.dumps(self.config), encoding="utf-8")
+        self.script.write_text(
+            "import json,os,sys,time\nfrom pathlib import Path\n"
+            "task, = json.loads(os.environ['TASKLIST'])\n"
+            "print('QAS_PROGRESS: '+json.dumps({'stage':'signin','task':'检查账号'}), flush=True)\n"
+            "print(task['taskname'], os.environ['QAS_MANUAL_RUN'])\n"
+            "if task['taskname'] == '任务0':\n"
+            "    until = time.monotonic() + 4\n"
+            "    while not Path(sys.argv[1]).with_name('release').exists() and time.monotonic() < until: time.sleep(.01)\n"
+            "    raise SystemExit(3)\n", encoding="utf-8")
+
+        def submit(index, original=False):
+            payload = {"tasklist": [tasks[index]], "require_saved": True}
+            if original:
+                payload["source_mode"] = "original"
+            response = self.client.post("/api/runs", json=payload)
+            self.assertEqual(response.status_code, 202)
+            return response.json["data"]
+
+        manager = self.web_manager
+        first = submit(0)
+        try:
+            with manager.condition:
+                self.assertTrue(manager.condition.wait_for(lambda: manager.get(first["id"])["stage"] == "signin", 3))
+            second = submit(1, original=True)
+            self.assertEqual((second["task_index"], second["status"]), (1, "queued"))
+            with patch("run_manager.MAX_QUEUED", 2):
+                duplicate = submit(0, original=True)
+                self.assertEqual((duplicate["id"], duplicate["trigger"], duplicate["task_name"], duplicate["status"]),
+                                 (first["id"], "manual", "任务0", "running"))
+                self.assertEqual(submit(1)["id"], second["id"])
+                self.assertEqual(self.client.post("/api/runs", json={"tasklist": [tasks[2]]}).status_code, 400)
+            for body in ({}, {"quark_test": True}, {"tasklist": tasks}):
+                self.assertEqual(self.client.post("/api/runs", json=body).status_code, 409)
+            for trigger in ("downloads", "scheduled"):
+                self.assertFalse(manager.start({}, trigger=trigger)[0])
+            self.assertEqual(len(manager.list()), 2)
+        finally:
+            (self.root / "release").touch()
+        failed = self.finish(manager, first["id"])
+        completed = self.finish(manager, second["id"])
+        self.assertEqual(failed["status"], "failed")
+        self.assertEqual(completed["status"], "succeeded")
+        self.assertGreaterEqual(completed["started_at"], failed["finished_at"])
+        self.assertEqual(completed["logs"][0]["text"], "任务1 original")
+        again = submit(1)
+        self.assertNotEqual(again["id"], second["id"])
+        self.assertEqual(self.finish(manager, again["id"])["logs"][0]["text"], "任务1 1")
+
+    def test_require_saved_rejects_stale_click_but_allows_manual_edits_on_the_same_task(self):
+        task = {"taskname": "作品", "shareurl": "https://pan.quark.cn/s/first", "savepath": "/first"}
+        request = {"tasklist": [dict(task, pattern="edited")], "require_saved": True}
+        for saved in ([], [dict(task, shareurl="replacement")], [dict(task, savepath="/moved")]):
+            self.config["tasklist"] = saved
+            self.config_path.write_text(json.dumps(self.config), encoding="utf-8")
+            for mode in ({}, {"source_mode": "original"}):
+                result = self.client.post("/api/runs", json={**request, **mode})
+                self.assertEqual(result.status_code, 400)
+                self.assertIn("刷新页面", result.json["message"])
+        manager = self.web_manager
+        self.assertEqual(manager.list(), [])
+        self.config["tasklist"] = [task]
+        self.config_path.write_text(json.dumps(self.config), encoding="utf-8")
+        with patch.object(manager, "_execute", wraps=manager._execute) as execute:
+            response = self.client.post("/api/runs", json=request)
+            self.assertEqual(response.status_code, 202)
+            run = response.json["data"]
+            self.assertEqual(self.finish(manager, run["id"])["status"], "succeeded")
+            self.assertEqual(execute.call_args.args[1], {"tasklist": request["tasklist"]})
+
+    def test_require_saved_only_accepts_true_for_an_individual_manual_task(self):
+        task = {"taskname": "作品", "shareurl": "https://pan.quark.cn/s/first"}
+        request = {"tasklist": [task], "require_saved": True}
+        self.config["tasklist"] = [task]
+        self.config_path.write_text(json.dumps(self.config), encoding="utf-8")
+        for changes in ({"tasklist": []}, {"tasklist": [task, task]}, {"quark_test": True},
+                        {"cookie": []}, {"push_config": {}}, {"require_saved": False},
+                        {"require_saved": 1}, {"require_saved": "true"}, {"require_saved": None}):
+            with self.subTest(changes=changes):
+                self.assertEqual(self.client.post("/api/runs", json={**request, **changes}).status_code, 400)
+        discovery = {"discovery_id": "anime:1", "require_saved": True}
+        self.assertEqual(self.client.post("/api/runs", json=discovery).status_code, 400)
+        for trigger in ("scheduled", "downloads", "discovery", "https_recovery"):
+            with self.assertRaises(ValueError):
+                self.web_manager.start(request, trigger=trigger)
+        self.assertEqual(self.web_manager.list(), [])
 
     def test_original_link_rejects_ambiguous_runs_before_starting_a_process(self):
         task = {"taskname": "指定作品", "shareurl": "https://pan.quark.cn/s/example"}

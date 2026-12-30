@@ -41,6 +41,7 @@ from resource_search import search_resources, pansou_server, managed_cloudsaver
 from app.sdk.search_ai import api_key, web_ranking_prompt
 from app.sdk.source_monitor import maintain_sources
 from app.sdk.channel_registry import ChannelRegistry
+from app.download_review import download_review
 from app.sdk.source_health import SourceHealth
 from app.sdk.telegram_web import TelegramWeb
 
@@ -623,6 +624,18 @@ def download_summary():
                 **tls_recovery_counts(current)}
     except (OSError, ValueError, TypeError, AttributeError):
         return None
+
+
+@app.route("/api/download-review")
+def review_downloads():
+    if not is_login():
+        return jsonify(success=False, message="未登录"), 401
+    try:
+        config = Config.read_json(CONFIG_PATH)
+        review = download_review(config, get_run_manager().download_logs(), _https_state)
+    except (OSError, ValueError, TypeError, AttributeError, KeyError):
+        return jsonify(success=False, message="下载复核暂不可用，请稍后刷新"), 503
+    return jsonify(success=True, data=review), 200, {"Cache-Control": "no-store"}
 
 
 @app.route("/api/runs", methods=["GET", "POST"])

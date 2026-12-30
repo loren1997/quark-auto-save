@@ -1,3 +1,7 @@
+> **V3.13.37** 在任务列表中连续点击不同任务的“换源运行”或“运行原链接”，即可按点击顺序排队。任务名旁会显示运行状态和排队位置。
+>
+> 左侧“运行日志”下方新增“下载复核”。按文件查看进度、速度和最近更新时间，点击“需关注”即可集中查看疑似卡住、失败、暂停或状态未知的文件。[手动排队](docs/NAS安装.md#手动任务排队) · [下载复核](docs/NAS安装.md#查看下载复核) · [NAS 更新与回退](docs/NAS安装.md#6-更新备份与回退)
+
 > **V3.13.36** 在任务名称旁搜索后，可点击“网页 AI 排序”，手动把提示词交给 ChatGPT 或 Gemini，再粘贴排序结果。网页方式无需 API 密钥，只调整本次搜索建议，仍需手动选择资源。启用 OpenRouter 自动排序后，若明确提示单个模型受到上游限流，程序会自动尝试其他免费模型。[AI 辅助排序](docs/NAS安装.md#ai-辅助排序) · [NAS 更新与回退](docs/NAS安装.md#6-更新备份与回退)
 
 > **V3.13.35** [NAS 更新包](docs/NAS安装.md#6-更新备份与回退)修复 CloudSaver 名称与剧情描述连在一起时漏掉同名资源的问题，改进续季和集号识别。免费模型排序增加输出预算，遇到截断、空回复或限流时会明确提示并保留原排序。
@@ -100,6 +104,8 @@
 > **安装本维护版请使用 [NAS 安装说明](docs/NAS安装.md)。** 与原版并行运行请选发布页的 NAS 安装包，默认端口 `5006`。下文 `cp0204/quark-auto-save` 镜像及原作者更新链接属于上游版本，不包含这些改动。
 >
 > 开发者验证：`python -m unittest discover -s tests -v`；可选无头浏览器检查：`python tests/ui_smoke.py`（需安装 Playwright 和 Chromium）。
+>
+> 安装 Playwright 和 Chromium 后，可运行 `python tests/ui_download_review_smoke.py` 和 `python tests/ui_manual_queue_smoke.py` 离线验证下载复核与手动队列。两个测试使用模拟数据，无需连接 NAS。
 
 <div align="center">
 

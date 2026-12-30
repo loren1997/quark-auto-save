@@ -1,6 +1,8 @@
+import hashlib
 import os
 import posixpath
 import re
+import stat
 import time
 import uuid
 from pathlib import Path
@@ -215,9 +217,15 @@ class Aria2:
                                      for path, size in versions.items()))
 
     @staticmethod
-    def _missing_gid(response):
+    def _missing_gid(response, gid=None):
+        if not isinstance(response, dict) or "result" in response:
+            return False
         error = response.get("error") or {}
-        return error.get("code") == 1 and re.search(r"\bgid\b.*not found", str(error.get("message", "")), re.I)
+        if not isinstance(error, dict) or type(error.get("code")) is not int or error["code"] != 1:
+            return False
+        if gid is not None:
+            return error.get("message") == f"GID {gid} is not found"
+        return re.search(r"\bgid\b.*not found", str(error.get("message", "")), re.I)
 
     @staticmethod
     def _error_code(value):
@@ -399,7 +407,8 @@ class Aria2:
         state = status.get("status")
         name = record["name"]
         if self._missing_gid(response):
-            print(f"Aria2下载: 下载记录已失效，保留已有文件，停止跟踪 {name}")
+            if not record.get("partial") or temporary is not None:
+                print(f"Aria2下载: 下载记录已失效，保留已有文件，停止跟踪 {name}")
             return {"status": "missing"}
         if not state:
             print(f"Aria2下载: 下载状态暂不可查询，下次复核 {name}")
@@ -434,6 +443,111 @@ class Aria2:
             print(f"Aria2下载: 下载中，已接收 {done} 字节，当前 {speed} B/s {name}")
         return status
 
+    @staticmethod
+    def _managed_partial(task, record):
+        name, fid = record["name"], record["fid"]
+        cloud_dir = task.get("savepath")
+        return (record.get("partial") is True and "stage" not in record and not record.get("cancelled")
+                and not task.get("addition", {}).get("aria2", {}).get("pause")
+                and isinstance(fid, str) and fid.strip() and fid != "0"
+                and isinstance(cloud_dir, str) and cloud_dir.startswith("/")
+                and record["path"] == posixpath.join(cloud_dir, name)
+                and not re.search(r"[\\:\x00-\x1f]", record["path"])
+                and not any(part in (".", "..") for part in cloud_dir.split("/")))
+
+    def _tracking_md5(self, task, record, item, account):
+        """只绑定本次网盘下载信息，不能从文件名或历史记录补猜摘要。"""
+        md5, parent = item.get("md5"), item.get("pdir_fid")
+        folders = getattr(account, "savepath_fid", None)
+        if parent not in (None, "") and (not isinstance(folders, dict)
+                                          or str(parent) != str(folders.get(task.get("savepath"), ""))):
+            return None
+        if (self._managed_partial(task, record) and self._entry_size(item) == record["size"]
+                and item.get("file_name") == record["name"] and item.get("fid") == record["fid"]
+                and all(item.get(field, record["path"]) == record["path"] for field in ("path", "file_path"))
+                and isinstance(md5, str) and re.fullmatch(r"[a-fA-F0-9]{32}", md5) and md5 != "0" * 32):
+            return md5.lower()
+
+    @staticmethod
+    def _partial_identity(info, size):
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != size:
+            raise ValueError("暂存文件类型或大小不符")
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    @staticmethod
+    def _verify_multipart(source, task, record, account):
+        # 仅复用只读目录/文件核验与两个单字节探测，不启动 HTTPS 下载或续传。
+        cookie = getattr(account, "cookie", None)
+        if not isinstance(cookie, str) or not cookie.strip():
+            raise ValueError("与网盘 MD5 不符，缺少核对分片所需的账号")
+        try:
+            from scripts.recover_aria2_tls import Quark, Target, verify_multipart
+
+            relative = (task.get("addition", {}).get("aria2", {}).get("save_path") or task["savepath"]).strip("/")
+            target = Target(record["gid"], record["name"], record["size"], record["fid"], task["savepath"],
+                            relative, posixpath.join(record["dir"], record["name"]), partial=True)
+            verifier = Quark(cookie)
+            verifier.deadline = time.monotonic() + 55
+            verify_multipart(source, verifier, target, record["md5"], verifier.deadline)
+        except Exception:
+            # 请求异常可能包含带签名的临时链接。只能向外传递固定说明。
+            raise ValueError("与网盘 MD5 不符，分片 CRC64 未通过或无法核对") from None
+
+    def _publish_missing(self, task, record, response, folder, key, account):
+        """仅在本次 GID 已回收时，以网盘 MD5 和稳定的本地文件补证下载完成。"""
+        gid, name, size = record["gid"], record["name"], self._entry_size(record)
+        md5, stem = record.get("md5"), _video_stem(name)
+        if (not self._managed_partial(task, record) or not size or not re.fullmatch(r"[a-fA-F0-9]{16}", gid)
+                or not self._missing_gid(response, gid) or not isinstance(md5, str)
+                or not re.fullmatch(r"[a-f0-9]{32}", md5) or md5 == "0" * 32):
+            raise ValueError("缺少可信的下载记录或网盘 MD5")
+        if (any(key in task.get(field, {}) for field in ("aria2_pending_upgrades", "aria2_tls_failures", "aria2_video_sizes"))
+                or any(other is not record and _video_stem(other["name"]) == stem
+                       for other in task["aria2_tracking"].values())):
+            raise ValueError("已有其他同集记录")
+        if folder is None or not folder.is_dir():
+            raise ValueError("共享下载目录不可用")
+        temp = folder / (name + ".qas.part")
+
+        def check_file():
+            if folder.resolve(strict=True) != folder or self._local_versions(folder, name, publishing=True):
+                raise ValueError("下载目录已变化或已有同名视频")
+            return self._partial_identity(temp.lstat(), size)
+
+        identity = check_file()
+        if self._queue_conflict(record["dir"], stem, gid):
+            raise ValueError("下载器队列存在冲突或无法核对")
+        print(f"Aria2下载: 下载记录已失效，正在校验暂存文件 MD5 {name}", flush=True)
+        flags = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with open(temp, "rb", opener=lambda path, mode: os.open(path, mode | flags)) as source:
+            if self._partial_identity(os.fstat(source.fileno()), size) != identity:
+                raise ValueError("暂存文件已变化")
+            digest = hashlib.md5(usedforsecurity=False)
+            remaining = size
+            while remaining:
+                chunk = source.read(min(remaining, 1024 * 1024))
+                if not chunk:
+                    raise ValueError("暂存文件读取不完整")
+                digest.update(chunk)
+                remaining -= len(chunk)
+            if source.read(1) or self._partial_identity(os.fstat(source.fileno()), size) != identity:
+                raise ValueError("校验期间暂存文件已变化")
+            algorithm = "MD5"
+            if digest.hexdigest() != md5:
+                self._verify_multipart(source, task, record, account)
+                algorithm = "CRC64"
+                if self._partial_identity(os.fstat(source.fileno()), size) != identity:
+                    raise ValueError("校验期间暂存文件已变化")
+        # 大文件计算摘要期间，可能又有人提交、取消或改写了同集文件。
+        reply = self._make_rpc_request("aria2.tellStatus", [gid, ["status"]])
+        if not self._missing_gid(reply, gid) or self._queue_conflict(record["dir"], stem, gid):
+            raise ValueError("校验后无法确认下载器状态")
+        if check_file() != identity:
+            raise ValueError("校验后暂存文件已变化")
+        self._publish_partial(temp, folder / name)
+        print(f"Aria2下载: 暂存文件 {algorithm} 校验通过，已安全发布 {name}")
+        return size
+
     def _publish_new(self, record, status, folder, size):
         """只发布本程序跟踪、Aria2 已完成且大小一致的本地临时文件。"""
         name = record["name"]
@@ -448,11 +562,15 @@ class Aria2:
             raise ValueError("完成记录或文件大小不符")
         if self._local_versions(folder, name, publishing=True):
             raise ValueError("目录已有同名视频")
+        self._publish_partial(temp, target)
+
+    @staticmethod
+    def _publish_partial(temp, target):
         publish_download(temp, target)
         if temp.exists() and not temp.is_symlink() and target.is_file() and temp.samefile(target):
             temp.unlink()
 
-    def _finish_downloads(self, task, folder, remote_dir, pending, statuses):
+    def _finish_downloads(self, task, folder, remote_dir, pending, statuses, account=None):
         tracking = task.get("aria2_tracking", {})
         for fid, record in list(tracking.items()):
             try:
@@ -488,14 +606,22 @@ class Aria2:
                             print(f"Aria2下载: 已安排后台 HTTPS 下载恢复 {name}")
                         else:
                             print(f"Aria2下载: TLS 换链已达上限，可按 GID 尾号 {record['gid'][-5:]} 单独核验恢复 {name}")
-                if state == "complete":
-                    size = file_size_bytes(status.get("totalLength"))
+                if state == "complete" or (state == "missing" and record.get("partial")):
                     try:
-                        if not size or (record["size"] and size != record["size"]):
-                            raise ValueError("完成记录大小与网盘不符")
-                        if record.get("partial"):
-                            self._publish_new(record, status, folder, size)
+                        if state == "missing":
+                            size = self._publish_missing(task, record, statuses.get(record["gid"]), folder, key, account)
+                        else:
+                            size = file_size_bytes(status.get("totalLength"))
+                            if not size or (record["size"] and size != record["size"]):
+                                raise ValueError("完成记录大小与网盘不符")
+                            if record.get("partial"):
+                                self._publish_new(record, status, folder, size)
                     except (ValueError, OSError) as exc:
+                        if state == "missing":
+                            reason = exc.strerror if isinstance(exc, OSError) else str(exc)
+                            print(f"Aria2下载: 下载记录已失效，暂存文件未发布（{reason}），保留已有文件 {name}")
+                            tracking.pop(fid)
+                            continue
                         print(f"Aria2下载: 下载复核未完成（{exc}），保留已有文件 {name}")
                         if record.get("partial") and not record.get("publish_rechecked"):
                             # 下载器刚完成时控制文件可能还在，挂载也可能短时不可读。
@@ -596,20 +722,23 @@ class Aria2:
                     and (not suffixes or (not is_video_file({"file_name": path})
                          and all(re.fullmatch(r"[\w-]+", suffix) for suffix in suffixes))))
 
-    def _queue_conflict(self, remote_dir, stem):
+    def _queue_conflict(self, remote_dir, stem, gid=None):
         """旧 GID 丢失时还要排除同一集在其他 GID 下已提交、已完成或已取消的情况。"""
-        fields = ["status", "files"]
+        fields = ["status", "files", "gid"]
         for method in ("aria2.tellStopped", "aria2.tellWaiting", "aria2.tellActive"):
             for offset in range(0, 5000, 100):
                 params = [fields] if method == "aria2.tellActive" else [offset, 100, fields]
-                rows = self._make_rpc_request(method, params).get("result")
-                if not isinstance(rows, list):
+                reply = self._make_rpc_request(method, params)
+                if not isinstance(reply, dict) or "error" in reply or not isinstance(reply.get("result"), list):
                     return "unknown"
+                rows = reply["result"]
                 for row in rows:
                     if not isinstance(row, dict) or not isinstance(row.get("files"), list):
                         return "unknown"
+                    if gid and (row.get("gid") == gid or not row["files"]):
+                        return row.get("status") or "unknown"
                     for item in row["files"]:
-                        if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+                        if not isinstance(item, dict) or not isinstance(item.get("path"), str) or not item["path"]:
                             return "unknown"
                         path = posixpath.normpath(item["path"])
                         if (posixpath.dirname(path) == remote_dir
@@ -784,7 +913,7 @@ class Aria2:
                     manual_fid = self._manual_missing(task, latest, folder, remote_dir, pending, statuses)
                 except (KeyError, OSError, TypeError, ValueError) as exc:
                     print(f"Aria2下载: 最新一集下载核对未完成，跳过补交（{type(exc).__name__}）")
-            self._finish_downloads(task, folder, remote_dir, pending, statuses)
+            self._finish_downloads(task, folder, remote_dir, pending, statuses, account)
             self._finish_upgrades(task, folder, remote_dir, pending, shared, statuses)
         for fid in rename_failed:
             pending.pop(fid, None)
@@ -946,6 +1075,9 @@ class Aria2:
                     elif key:
                         if partial:
                             record["partial"] = True
+                            md5 = self._tracking_md5(task, record, item, account)
+                            if md5:
+                                record["md5"] = md5
                         task.setdefault("aria2_tracking", {})[fid] = record
                     pending.pop(fid, None)
                     label = "📥 Aria2已提交" if confirmed else "Aria2提交响应丢失，等待复核"

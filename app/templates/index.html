@@ -53,6 +53,11 @@
                 <span v-if="backgroundRun" class="badge badge-primary ml-1">运行中</span>
               </a>
             </li>
+            <li class="nav-item">
+              <a class="nav-link" href="#" :class="{active: activeTab === 'review'}" @click.prevent="changeTab('review')">
+                <i class="bi bi-cloud-arrow-down"></i> 下载复核
+              </a>
+            </li>
             <h6 class="sidebar-heading px-3 mt-4 mb-1 text-muted">dashboard</h6>
             <li class="nav-item">
               <a class="nav-link" href="/logout">
@@ -77,11 +82,97 @@
       </nav>
 
       <main class="col-md-9 col-lg-10 ml-sm-auto">
-        <form @submit.prevent="saveConfig" @keydown.enter.prevent>
+        <section v-if="activeTab === 'review'" id="download-review" aria-labelledby="review-heading">
+          <div class="row title align-items-center">
+            <div class="col">
+              <h2 id="review-heading" class="mb-0"><i class="bi bi-cloud-arrow-down"></i> 下载复核</h2>
+            </div>
+            <div class="col-auto">
+              <button type="button" class="btn btn-outline-primary" :disabled="review.loading" @click="refreshReview">
+                <i class="bi bi-arrow-clockwise"></i> 刷新
+              </button>
+            </div>
+          </div>
+          <div v-if="review.loginRequired" class="alert alert-warning" role="alert">
+            登录已失效，自动刷新已暂停。请
+            <a href="/login" target="_blank" rel="noopener noreferrer" class="alert-link">重新登录</a>
+            后返回本页刷新。
+          </div>
+          <template v-else>
+            <p class="small text-muted">
+              <span v-if="review.checkedAt">上次检查 {{ reviewTime(review.checkedAt) }} · </span>每 10 秒自动刷新
+              <span class="d-block d-lg-inline ml-lg-3">连续 3 分钟速度为零且下载量未增加时，标为“疑似卡住”。</span>
+            </p>
+            <div v-if="review.error" class="alert alert-warning" role="alert">
+              {{ review.error }}<span v-if="review.checkedAt">下方保留上次检查结果。</span>
+            </div>
+            <div v-if="review.warning" class="alert alert-warning" role="status">{{ review.warning }}</div>
+            <div class="row align-items-center mb-2">
+              <div class="col-lg mb-2 d-flex flex-wrap" role="group" aria-label="按下载状态筛选">
+                <button v-for="(label, group) in reviewFilters" :key="group" type="button"
+                        class="btn btn-sm mr-1 my-1" :aria-pressed="review.filter === group ? 'true' : 'false'"
+                        :class="review.filter === group ? 'btn-primary' : 'btn-light'"
+                        @click="review.filter = group; review.page = 1">
+                  {{ label }}
+                  <span class="badge" :class="group === 'attention' && reviewGroups[group].length ? 'badge-danger' : 'badge-light'">{{ reviewGroups[group].length }}</span>
+                </button>
+              </div>
+              <div class="col-lg-4 mb-2">
+                <input type="search" class="form-control" v-model="review.keyword" @input="review.page = 1"
+                       placeholder="搜索文件名或任务名" aria-label="搜索文件名或任务名">
+              </div>
+            </div>
+            <p v-if="!review.checkedAt && review.loading" class="text-muted" role="status">正在读取下载状态…</p>
+            <p v-else-if="review.checkedAt && !reviewRows.length" class="text-muted" role="status">
+              {{ review.items.length ? '没有符合筛选条件的文件。' : '暂无下载记录。' }}
+            </p>
+            <template v-if="reviewRows.length">
+              <div class="row no-gutters d-none d-lg-flex bg-light border-top py-2 px-2 small text-muted">
+                <div class="col-4">文件 / 任务</div>
+                <div class="col-3">状态</div>
+                <div class="col-3">进度 / 速度</div>
+                <div class="col-2 text-right">最近更新</div>
+              </div>
+              <ul class="list-unstyled border-bottom" aria-label="文件下载状态" style="overflow-wrap: anywhere;">
+                <li v-for="(item, index) in reviewRows" :key="index" class="row no-gutters border-top align-items-center py-3 px-2">
+                  <div class="col-12 col-lg-4 pr-lg-3">
+                    <strong>{{ item.name || '未命名文件' }}</strong>
+                    <div class="small text-muted">{{ item.task || '未关联任务' }} · {{ item.mode }}</div>
+                  </div>
+                  <div class="col-12 col-lg-3 pr-lg-3 mt-1 mt-lg-0">
+                    <span class="badge p-1" :class="'badge-' + item.status.color">{{ item.status.label }}</span>
+                    <span v-if="item.note && item.note !== item.status.label" class="small d-lg-block">{{ item.note }}</span>
+                  </div>
+                  <div class="col-7 col-lg-3 mt-2 mt-lg-0">
+                    <div class="d-flex flex-wrap justify-content-between small">
+                      <strong>{{ item.percent == null ? '进度未知' : item.percent + '%' }}</strong>
+                      <span v-if="item.speed != null">{{ reviewSize(item.speed) }}/s</span>
+                    </div>
+                    <div v-if="item.percent != null" class="progress my-1" style="height: 6px;" role="progressbar"
+                         :aria-label="item.name" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="item.percent">
+                      <div class="progress-bar" :class="'bg-' + item.status.color" :style="{width: item.percent + '%'}"></div>
+                    </div>
+                    <div v-if="item.done != null || item.total != null" class="small text-muted">{{ reviewSize(item.done) }} / {{ reviewSize(item.total) }}</div>
+                  </div>
+                  <div class="col-5 col-lg-2 mt-2 mt-lg-0 text-right">
+                    <span class="small text-muted d-block">{{ reviewTime(item.updated) }}</span>
+                    <button v-if="item.run_id" type="button" class="btn btn-sm btn-link p-0" @click="openRun(item.run_id)">查看日志</button>
+                  </div>
+                </li>
+              </ul>
+              <nav v-if="reviewPages > 1" class="d-flex align-items-center justify-content-center" aria-label="下载复核分页">
+                <button type="button" class="btn btn-sm btn-outline-secondary" :disabled="review.page === 1" @click="turnReviewPage(-1)">上一页</button>
+                <span class="mx-3 small" role="status">第 {{ review.page }} / {{ reviewPages }} 页</span>
+                <button type="button" class="btn btn-sm btn-outline-secondary" :disabled="review.page >= reviewPages" @click="turnReviewPage(1)">下一页</button>
+              </nav>
+            </template>
+          </template>
+        </section>
+        <form v-else @submit.prevent="saveConfig" @keydown.enter.prevent>
 
           <div v-if="backgroundRun && activeTab !== 'runs'" class="alert alert-info mt-3" role="status">
             后台运行：{{ backgroundRun.task || '准备任务' }} · {{ runStageLabel(backgroundRun) }}
-            <span v-if="queuedRuns.length"> · {{ queuedRuns.length }} 部排队中</span>
+            <span v-if="queuedRuns.length"> · {{ queuedRuns.length }} 项排队中</span>
             <button type="button" class="btn btn-sm btn-outline-primary ml-2" @click="openRun(backgroundRun.id)">查看日志</button>
           </div>
           <div v-if="runNotice && activeTab !== 'runs'" class="alert alert-secondary mt-3" role="status">
@@ -95,7 +186,10 @@
               <div class="col"><h2 id="runs-heading"><i class="bi bi-terminal"></i> 运行日志</h2></div>
               <div class="col-auto"><button type="button" class="btn btn-outline-primary" :disabled="runsLoading" @click="refreshRuns()">刷新日志</button></div>
             </div>
-            <p class="text-muted">任务在后台执行，关闭页面不会中断。Aria2 下载进度请在 AriaNg 查看。主程序的 HTTPS 直下和断线恢复进度请在下方选择对应的运行记录查看。</p>
+            <p class="text-muted">
+              任务在后台执行，关闭页面不会中断。各文件的最新进度和异常请查看
+              <button type="button" class="btn btn-link p-0 align-baseline" @click="changeTab('review')">下载复核</button>。
+            </p>
             <div v-if="runsLoginRequired" class="alert alert-warning" role="alert">
               登录已失效，日志刷新已暂停。
               <a href="/login" target="_blank" rel="noopener noreferrer" class="alert-link">重新登录（新标签页）</a>
@@ -131,8 +225,8 @@
             </div>
             <div v-if="queuedRuns.length" class="card mb-3">
               <div class="card-body">
-                <h5>订阅队列（{{ queuedRuns.length }}）</h5>
-                <ol class="mb-0 pl-3"><li v-for="run in queuedRuns" :key="run.id"><button type="button" class="btn btn-link text-left" @click="selectRun(run.id)">{{ run.task }} · 等待前一部完成</button></li></ol>
+                <h5>运行队列（{{ queuedRuns.length }}）</h5>
+                <ol class="mb-0 pl-3"><li v-for="run in queuedRuns" :key="run.id"><button type="button" class="btn btn-link text-left" @click="selectRun(run.id)">{{ runHistoryLabel(run) }}</button></li></ol>
               </div>
             </div>
             <div v-if="pendingSubscriptions.length" class="card mb-3">
@@ -193,6 +287,10 @@
                   <p v-if="runDetail.source === 'HTTPS 直下'" class="small text-muted mb-0 mt-2">本文件由主程序直接下载，不进入 AriaNg。校验结果和保存位置见下方日志。</p>
                   <p v-else class="small text-muted mb-0 mt-2">AriaNg 中的 0 B 错误记录来自原下载。主程序独立恢复文件，校验结果和保存位置见下方日志。</p>
                 </div>
+                <p v-else-if="runDetail.trigger === 'downloads'" class="small text-muted mb-0 mt-2">
+                  下方是本轮检查时的记录。
+                  <button type="button" class="btn btn-sm btn-link p-0" @click="changeTab('review')">查看最新下载状态</button>
+                </p>
                 <p v-else-if="runDetail.status === 'succeeded'" class="small text-muted mb-0 mt-2">本轮已结束，请查看下方的补集、转存和下载提交结果。</p>
                 <div v-if="runDetail.download_results && runDetail.download_results.length" class="border-top mt-3 pt-3" id="run-download-results">
                   <h6>本次提交的下载结果</h6>
@@ -628,6 +726,7 @@
             <div class="row title">
               <div class="col">
                 <h2>任务列表</h2>
+                <p class="small text-muted mb-0">可依次点击多个任务，按加入顺序逐个运行。运行原链接会使用当前分享，换源运行会先查找最新有效链接。</p>
               </div>
             </div>
             <hr>
@@ -664,13 +763,14 @@
                   <div class="col pl-0" data-toggle="collapse" :data-target="'#collapse_'+index" aria-expanded="true" :aria-controls="'collapse_'+index">
                     <div class="btn btn-block text-left">
                       <i class="bi bi-caret-right-fill"></i> #<span>{{ index+1 }}: {{ task.taskname }}</span>
+                      <span v-if="manualRuns[index]" class="badge ml-1" :class="manualRuns[index].running ? 'badge-success' : 'badge-info'">{{ manualRuns[index].label }}</span>
                     </div>
                   </div>
                   <div class="col-auto">
                     <button type="button" class="btn btn-outline-primary btn-sm" @click="copyTaskToClipboard(index)" title="复制任务参数到粘贴板"><i class=" bi bi-clipboard-check-fill"></i></button>
                     <button class="btn btn-warning btn-sm" v-if="task.shareurl_ban" :title="task.shareurl_ban" disabled><i class="bi bi-exclamation-triangle-fill"></i></button>
-                    <button type="button" class="btn btn-outline-primary btn-sm" :disabled="runRequestPending || !!transferRun || !task.shareurl" @click="runScriptNow(index, 'original')" title="直接使用此任务当前的分享链接运行"><i class="bi bi-play-fill" aria-hidden="true"></i>运行原链接</button>
-                    <button type="button" class="btn btn-outline-primary btn-sm" :disabled="runRequestPending || !!transferRun" @click="runScriptNow(index)" title="查找最新有效链接后运行；未找到则保留原链接">换源运行</button>
+                    <button type="button" class="btn btn-outline-primary btn-sm" :disabled="!!manualRuns[index] || !task.shareurl" @click="runScriptNow(index, 'original')" title="直接使用此任务当前的分享链接运行"><i class="bi bi-play-fill" aria-hidden="true"></i>运行原链接</button>
+                    <button type="button" class="btn btn-outline-primary btn-sm" :disabled="!!manualRuns[index]" @click="runScriptNow(index)" title="查找最新有效链接后运行，未找到则保留原链接">换源运行</button>
                     <button type="button" class="btn btn-outline-danger btn-sm" @click="removeTask(index)" title="删除此任务"><i class="bi bi-trash3-fill"></i></button>
                   </div>
                 </div>
@@ -838,7 +938,7 @@
 
           <div class="bottom-buttons" v-if="activeTab !== 'runs'">
             <button class="btn btn-success" data-toggle="tooltip" data-placement="top" title="保存 CTRL+S"><i class="bi bi-floppy2-fill"></i></button>
-            <button type="button" class="btn btn-primary" data-toggle="tooltip" data-placement="top" title="后台运行：先查最新有效链接，未找到则保留原链接 CTRL+R" :disabled="runRequestPending || !!transferRun" @click="runScriptNow()"><i class="bi bi-play-fill"></i></button>
+            <button type="button" class="btn btn-primary" data-toggle="tooltip" data-placement="top" title="后台运行：先查最新有效链接，未找到则保留原链接 CTRL+R" :disabled="runRequestPending || submittingTasks.length > 0 || !!transferRun" @click="runScriptNow()"><i class="bi bi-play-fill"></i></button>
             <button type="button" class="btn btn-info" data-toggle="tooltip" data-placement="top" title="单击回顶，双击到底" @click="scrollToX(0)" @dblclick="scrollToX()"><i class="bi bi-chevron-bar-up"></i></button>
           </div>
         </form>
@@ -975,6 +1075,24 @@
 
 
   <script>
+    const reviewStates = {
+      stalled:   {label: '疑似卡住', group: 'attention', color: 'danger'},
+      failed:    {label: '下载失败', group: 'attention', color: 'danger'},
+      unknown:   {label: '状态未知', group: 'attention', color: 'warning'},
+      paused:    {label: '已暂停', group: 'attention', color: 'warning'},
+      idle:      {label: '暂时无速度', group: 'processing', color: 'warning'},
+      active:    {label: '下载中', group: 'processing', color: 'primary'},
+      recovering: {label: '恢复中', group: 'processing', color: 'primary'},
+      waiting:   {label: '排队中', group: 'processing', color: 'secondary'},
+      pending:   {label: '待处理', group: 'processing', color: 'secondary'},
+      verifying: {label: '待确认', group: 'processing', color: 'info'},
+      confirmed: {label: '已完成', group: 'completed', color: 'success'},
+      recovered: {label: '已恢复完成', group: 'completed', color: 'success'},
+      cancelled: {label: '已取消', group: 'cancelled', color: 'secondary'}
+    };
+    const reviewModes = {aria2: 'Aria2', https: 'HTTPS 恢复', direct: 'HTTPS 直下'};
+    const reviewPageSize = 25;
+
     var app = new Vue({
       el: '#app',
       data: {
@@ -1060,8 +1178,14 @@
         runsLoginRequired: false,
         runsLoading: false,
         runRequestPending: false,
+        submittingTasks: [],
         runsRevision: 0,
         runsTimer: null,
+        reviewFilters: {all: '全部', attention: '需关注', processing: '处理中', completed: '已完成', cancelled: '已取消'},
+        review: {
+          items: [], checkedAt: null, warning: '', error: '', loading: false, loginRequired: false,
+          keyword: '', filter: 'all', page: 1, nextRefresh: 0
+        },
         taskDirs: [""],
         taskDirSelected: "",
         taskNameFilter: "",
@@ -1096,6 +1220,23 @@
         },
       },
       computed: {
+        reviewGroups() {
+          const keyword = this.review.keyword.trim().toLowerCase();
+          const groups = {all: [], attention: [], processing: [], completed: [], cancelled: []};
+          for (const item of this.review.items) {
+            if (keyword && ![item.name, item.task].some(value => (value || '').toLowerCase().includes(keyword))) continue;
+            groups.all.push(item);
+            groups[item.status.group].push(item);
+          }
+          return groups;
+        },
+        reviewPages() {
+          return Math.max(1, Math.ceil(this.reviewGroups[this.review.filter].length / reviewPageSize));
+        },
+        reviewRows() {
+          const start = (this.review.page - 1) * reviewPageSize;
+          return this.reviewGroups[this.review.filter].slice(start, start + reviewPageSize);
+        },
         selectedDiscoveryDay() {
           return this.calendar.days.find(day => day.weekday === this.discoveryDay);
         },
@@ -1143,6 +1284,25 @@
         queuedRuns() {
           return this.runs.filter(run => run.status === 'queued' && run.trigger !== 'https_recovery').slice().sort((a, b) => a.created_at.localeCompare(b.created_at));
         },
+        manualRuns() {
+          const rows = {};
+          const tasks = this.formData.tasklist || [];
+          for (const index of this.submittingTasks) rows[index] = {label: '正在加入…'};
+          for (const run of this.runs) {
+            if (!this.isRunActive(run) || !['manual', 'manual_original'].includes(run.trigger) || !run.task_name) continue;
+            const key = this.savedTaskKeys?.[run.task_index];
+            let index = key ? tasks.findIndex(task => this.taskKey(task) === key) : -1;
+            if (key && index < 0) continue;
+            if (index < 0 || tasks[index].taskname !== run.task_name) {
+              index = tasks.findIndex(task => task.taskname === run.task_name);
+              if (index < 0 || tasks.some((task, i) => i !== index && task.taskname === run.task_name)) continue;
+            }
+            const running = run.status === 'running';
+            const status = running ? '运行中' : '排队中 · 第 ' + (this.queuedRuns.indexOf(run) + 1) + ' 位';
+            rows[index] = {running, label: (run.trigger === 'manual_original' ? '原链接' : '换源') + ' · ' + status};
+          }
+          return rows;
+        },
       },
       filters: {
         ts2date: function (value) {
@@ -1173,6 +1333,7 @@
         this.runsTimer = setInterval(() => {
           if (!document.hidden) {
             if (!this.runsLoginRequired) this.refreshRuns();
+            if (this.activeTab === 'review' && !this.review.loginRequired && Date.now() >= this.review.nextRefresh) this.refreshReview();
             if (this.activeTab === 'discovery' && this.calendar.refreshing) this.loadDiscovery();
             if (this.activeTab === 'config' && this.telegramAttemptId && ['starting', 'waiting_qr', 'waiting_password'].includes(this.telegramStatus?.state) && Date.now() >= this.telegramQrNextPoll) this.pollTelegramQr();
           }
@@ -1280,11 +1441,13 @@
           return { pending: '已接入，等待查询', active: '已返回夸克候选', empty: '查询返回空结果', cooldown: '暂时停用，等待复查', removed: '服务已移除' }[state] || state;
         },
         changeTab(tab) {
+          if (tab === 'review' || this.activeTab === 'review') window.scrollTo(0, 0);
           this.activeTab = tab;
           if (tab === 'discovery') this.loadDiscovery();
           if (tab === 'runs') this.refreshRuns();
+          if (tab === 'review') this.refreshReview();
           if (window.innerWidth <= 768) {
-            $('#sidebarMenu').collapse('toggle')
+            $('#sidebarMenu').collapse('hide');
           }
         },
         async loadDiscovery(refresh = false) {
@@ -1353,6 +1516,53 @@
         runStatusLabel(status) {
           return {queued: '排队中', running: '运行中', waiting: '等待自动查找', succeeded: '运行结束', failed: '运行失败', interrupted: '已中断'}[status] || status;
         },
+        turnReviewPage(step) {
+          this.review.page += step;
+          window.scrollTo(0, 0);
+        },
+        reviewTime(seconds) {
+          return seconds == null ? '—' : new Date(seconds * 1000).toLocaleString('zh-CN', {hour12: false});
+        },
+        reviewSize(bytes) {
+          if (bytes == null) return '—';
+          const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+          let i = 0;
+          while (bytes >= 1024 && i < units.length - 1) {
+            bytes /= 1024;
+            i++;
+          }
+          return Number(bytes.toFixed(1)) + ' ' + units[i];
+        },
+        expireReview() {
+          Object.assign(this.review, {items: [], checkedAt: null, warning: '', error: '', loginRequired: true});
+        },
+        async refreshReview() {
+          const review = this.review;
+          if (this.activeTab !== 'review' || document.hidden || review.loading) return;
+          review.loading = true;
+          review.nextRefresh = Date.now() + 10000;
+          try {
+            const {data} = await this.readRunData('/api/download-review');
+            review.items = data.items.map(item => {
+              const status = reviewStates[item.state] || reviewStates.unknown;
+              const mode = reviewModes[item.transport] || '下载方式未知';
+              const percent = item.done != null && item.total > 0
+                ? Math.min(100, Math.floor(1000 * item.done / item.total) / 10)
+                : status.group === 'completed' ? 100 : null;
+              return {...item, status, mode, percent};
+            });
+            review.checkedAt = data.checked_at;
+            review.warning = data.warning;
+            review.error = '';
+            review.loginRequired = false;
+            review.page = Math.min(review.page, this.reviewPages);
+          } catch (error) {
+            if (this.runLoginExpired(error)) this.expireReview();
+            else review.error = '无法更新下载状态，请检查服务连接后刷新。';
+          } finally {
+            review.loading = false;
+          }
+        },
         downloadResultLabel(item) {
           const mode = item.direct ? 'HTTPS 直下' : 'HTTPS 恢复';
           return {
@@ -1367,7 +1577,7 @@
         },
         runHistoryLabel(run) {
           const trigger = run.trigger === 'https_recovery' && run.source === 'HTTPS 直下' ? run.source : this.runTriggerLabel(run.trigger);
-          const name = run.trigger === 'https_recovery' ? run.query : (run.task || '全部任务');
+          const name = run.trigger === 'https_recovery' ? run.query : (run.task_name || run.task || '全部任务');
           return name && name !== trigger ? trigger + ' · ' + name : trigger;
         },
         runStageLabel(run) {
@@ -1383,7 +1593,7 @@
             const response = await axios.post('/api/runs', payload);
             if (!response.data.success) throw new Error(response.data.message || '启动失败');
             const run = response.data.data;
-            this.runs = [run, ...this.runs.filter(item => item.id !== run.id)].slice(0, 20);
+            this.runs = [run, ...this.runs.filter(item => item.id !== run.id)];
             await this.selectRun(run.id);
           } catch (error) {
             this.runNotice = error.response?.data?.message || error.message || '后台任务启动失败';
@@ -1411,6 +1621,7 @@
         },
         resumeRunLogs() {
           if (this.runsLoginRequired) this.refreshRuns();
+          if (this.review.loginRequired) this.refreshReview();
         },
         runLoginExpired(error) {
           return error.response?.status === 401 || error.message === '未登录';
@@ -1473,6 +1684,7 @@
             if (this.runLoginExpired(error)) {
               // 只保留所选 ID。重新登录后从头读取，不重放启动任务的请求。
               this.runsLoginRequired = true;
+              this.expireReview();
               this.runs = [];
               this.downloadSummary = null;
               this.pendingSubscriptions = [];
@@ -1586,6 +1798,7 @@
                 };
               }
               config_data.run_history = { retention_days: 7, ...(config_data.run_history || {}) };
+              this.savedTaskKeys = config_data.tasklist.map(this.taskKey);
               this.formData = config_data;
               setTimeout(() => {
                 this.configModified = false;
@@ -1597,6 +1810,13 @@
         },
         handleKeyDown(event) {
           if (event.ctrlKey || event.metaKey) {
+            if (this.activeTab === 'review') {
+              if (event.key.toLowerCase() === 'r') {
+                event.preventDefault();
+                this.refreshReview();
+              }
+              return;
+            }
             if (event.keyCode === 83 || event.key === 's') {
               event.preventDefault();
               this.saveConfig();
@@ -1749,16 +1969,40 @@
         clearData(target) {
           this[target] = "";
         },
+        taskKey(task) {
+          return JSON.stringify([task.taskname, task.shareurl, task.savepath, task.resource_id]);
+        },
         async runScriptNow(task_index = null, mode = 'latest') {
           let body = {};
           if (mode === 'test') {
             body = {quark_test: true, cookie: this.formData.cookie, push_config: this.formData.push_config};
           } else if (task_index != null) {
+            if (this.manualRuns[task_index]) return;
             const task = {...this.formData.tasklist[task_index]};
             delete task.runweek;
             delete task.enddate;
             body = {tasklist: [task]};
+            if (this.savedTaskKeys?.includes(this.taskKey(task))) body.require_saved = true;
             if (mode === 'original') body.source_mode = 'original';
+            // 只等待上一项提交成功或失败，不等待它运行结束。快速连点也按点击顺序入队。
+            this.submittingTasks.push(task_index);
+            this.manualSubmission = (this.manualSubmission || Promise.resolve()).then(async () => {
+              try {
+                const {data} = await axios.post('/api/runs', body, {timeout: 15000});
+                if (!data.success) throw new Error(data.message || '加入队列失败');
+                const run = data.data;
+                this.runs = [run, ...this.runs.filter(item => item.id !== run.id)];
+                if (this.activeTab === 'tasklist') this.selectRun(run.id);
+                else this.runsRevision++;
+              } catch (error) {
+                this.runNotice = task.taskname + ' · ' + (error.response?.data?.message || error.message || '加入队列失败');
+                this.showToast(this.runNotice, 'error', 8000);
+                this.refreshRuns();
+              } finally {
+                this.submittingTasks = this.submittingTasks.filter(i => i !== task_index);
+              }
+            });
+            return this.manualSubmission;
           } else if (this.configModified && !confirm('配置已修改但未保存，是否继续运行？')) {
             return;
           }

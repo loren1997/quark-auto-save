@@ -1,5 +1,6 @@
 import contextlib
 import copy
+import hashlib
 import io
 import json
 import os
@@ -14,6 +15,258 @@ from treelib import Tree
 
 import quark_auto_save as qas
 from plugins.aria2 import Aria2
+
+
+class Aria2MissingPartialTests(unittest.TestCase):
+    def setUp(self):
+        self.output = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.folder = root / "cartoon"
+        self.folder.mkdir()
+        self.enterContext(patch.dict(os.environ, QAS_ARIA2_LOCAL_DIR=str(root), QAS_ARIA2_STAGE_NEW="1",
+                                     QAS_HTTPS_DIRECT_HOSTS=""))
+        self.name = "测试剧.S01E04.mkv"
+        self.key = "/downloads/cartoon/测试剧.s01e04"
+        self.target = self.folder / self.name
+        self.part = self.folder / (self.name + ".qas.part")
+        self.content = b"data" * 262145
+        self.md5 = hashlib.md5(self.content, usedforsecurity=False).hexdigest()
+        self.gid = "f" * 16
+        self.missing = {"error": {"code": 1, "message": f"GID {self.gid} is not found"}}
+        self.plugin = Aria2()
+        self.plugin.is_active = True
+        self.plugin.add_uri = Mock(return_value=self.gid)
+        self.plugin._make_rpc_request = Mock(side_effect=self.rpc)
+        self.task = {"taskname": "测试剧", "savepath": "/cartoon", "addition": {"aria2": {}},
+                     "aria2_pending": {"file04": {"path": "/cartoon/" + self.name, "size": len(self.content)}}}
+        self.account = Mock(cookie="PRIVATE_COOKIE", USER_AGENT="test", savepath_fid={"/cartoon": "folder"})
+        self.item = dict(fid="file04", file_name=self.name, size=str(len(self.content)), pdir_fid="folder",
+                         md5=self.md5.upper(), download_url="https://example.invalid/PRIVATE_URL")
+        self.account.download.return_value = ({"code": 0, "data": [self.item]}, "")
+        self.stderr = self.enterContext(contextlib.redirect_stderr(io.StringIO()))
+        self.client = self.enterContext(patch("scripts.recover_aria2_tls.Quark"))
+        self.probe = self.enterContext(patch("scripts.recover_aria2_tls.requests.get"))
+
+    def rpc(self, method, params):
+        return self.missing if method == "aria2.tellStatus" else {"result": []}
+
+    def submit(self):
+        self.plugin.run(self.task, account=self.account)
+        self.part.write_bytes(self.content)
+        return self.task["aria2_tracking"]["file04"]
+
+    def test_missing_gid_publishes_only_after_full_digest_without_redownloading(self):
+        record = self.submit()
+        self.assertEqual(record["md5"], self.md5)
+        self.assertNotIn("PRIVATE_", json.dumps(self.task))
+        self.plugin.run(self.task, account=self.account)
+        self.assertEqual(self.target.read_bytes(), self.content)
+        self.assertFalse(self.part.exists())
+        self.assertNotIn("aria2_tracking", self.task)
+        self.assertEqual(self.task["aria2_video_sizes"][self.key],
+                         dict(size=len(self.content), name=self.name, gid=self.gid, confirmed=True))
+        self.assertIn("MD5 校验通过，已安全发布", self.output.getvalue())
+        self.assertIn("已确认下载完成", self.output.getvalue())
+        self.plugin.add_uri.assert_called_once()
+        self.account.download.assert_called_once()
+        self.client.assert_not_called()
+
+    def prepare_multipart(self):
+        self.item.update(md5="a"*32, download_url="https://dl.drive.quark.cn/PRIVATE_URL")
+        self.submit()
+        self.client.return_value.get_fids.return_value = [{"fid": "folder", "file_path": "/cartoon"}]
+        self.client.return_value.download.return_value = self.account.download.return_value
+        probes = []
+        for pos in (0, len(self.content) - 1):
+            probe = Mock(status_code=206, headers={
+                "Content-Length": "1", "Content-Range": f"bytes {pos}-{pos}/{len(self.content)}",
+                "x-oss-object-type": "Multipart", "ETag": '"' + "f"*32 + '-2"', "x-oss-hash-crc64ecma": "9876"})
+            probe.iter_content.return_value = iter([self.content[pos:pos + 1]])
+            probes.append(contextlib.nullcontext(probe))
+        self.probe.side_effect = probes
+
+    def test_multipart_binds_account_path_fid_and_two_probes_to_read_only_file(self):
+        self.prepare_multipart()
+        checked = []
+
+        def crc(source, deadline):
+            self.assertEqual(source.mode, "rb")
+            self.assertTrue(os.path.samestat(self.part.lstat(), os.fstat(source.fileno())))
+            self.assertEqual(deadline, self.client.return_value.deadline)
+            source.seek(0)
+            checked.append(source.read())
+            return 9876
+
+        with patch("scripts.recover_aria2_tls.file_crc64", side_effect=crc):
+            self.plugin.run(self.task, account=self.account)
+        self.assertEqual(checked, [self.content])
+        self.client.assert_called_once_with(self.account.cookie)
+        self.client.return_value.get_fids.assert_called_once_with(["/cartoon"])
+        self.client.return_value.download.assert_called_once_with(["file04"])
+        last = len(self.content) - 1
+        self.assertEqual([call.kwargs["headers"]["Range"] for call in self.probe.call_args_list],
+                         ["bytes=0-0", f"bytes={last}-{last}"])
+        self.assertTrue(self.task["aria2_video_sizes"][self.key]["confirmed"])
+        self.assertEqual(self.target.read_bytes(), self.content)
+        self.assertFalse(self.part.exists())
+        self.assertIn("CRC64 校验通过，已安全发布", self.output.getvalue())
+        self.assertNotIn("PRIVATE_", self.output.getvalue() + self.stderr.getvalue() + json.dumps(self.task))
+        self.plugin.add_uri.assert_called_once()
+
+    def test_multipart_refuses_changed_metadata_and_hides_signed_url_on_probe_errors(self):
+        self.prepare_multipart()
+        for updates in ({"pdir_fid": "other"}, {"file_name": "other.mp4"}, {"fid": "other"},
+                        {"md5": "b"*32}, {"size": 1}):
+            with self.subTest(updates=updates), patch.dict(self.item, updates):
+                self.plugin.run(copy.deepcopy(self.task), account=self.account)
+                self.probe.assert_not_called()
+        self.probe.side_effect = OSError("PRIVATE_URL PRIVATE_COOKIE")
+        self.plugin.run(self.task, account=self.account)
+        self.probe.assert_called_once()
+        self.assertFalse(self.target.exists())
+        self.assertEqual(self.part.read_bytes(), self.content)
+        self.assertIn("分片 CRC64 未通过或无法核对", self.output.getvalue())
+        self.assertNotIn("PRIVATE_", self.output.getvalue() + self.stderr.getvalue() + json.dumps(self.task))
+
+    def test_multipart_crc_mismatch_leaves_original_file_untouched(self):
+        self.prepare_multipart()
+        with patch("scripts.recover_aria2_tls.file_crc64", return_value=1234) as crc:
+            self.plugin.run(self.task, account=self.account)
+        crc.assert_called_once()
+        self.assertNotIn("aria2_video_sizes", self.task)
+        self.assertEqual(self.part.read_bytes(), self.content)
+        self.assertFalse(self.target.exists())
+
+    def test_missing_folder_identity_or_account_never_authorizes_multipart_probes(self):
+        self.account.savepath_fid = {}
+        task = copy.deepcopy(self.task)
+        self.plugin.run(task, account=self.account)
+        self.assertNotIn("md5", task["aria2_tracking"]["file04"])
+        self.account.savepath_fid = {"/cartoon": "folder"}
+        self.prepare_multipart()
+        self.account.cookie = ""
+        self.plugin.run(self.task, account=self.account)
+        self.client.assert_not_called()
+        self.probe.assert_not_called()
+        self.assertTrue(self.part.exists())
+        self.assertFalse(self.target.exists())
+
+    def test_hardlinked_file_is_not_eligible_for_recovery(self):
+        self.submit()
+        alias = self.folder / "other.part"
+        alias.hardlink_to(self.part)
+        self.plugin.run(self.task, account=self.account)
+        self.assertFalse(self.target.exists())
+        self.assertTrue(self.part.samefile(alias))
+        self.assertNotIn("正在校验", self.output.getvalue())
+
+    def test_unverified_download_metadata_never_supplies_a_digest(self):
+        for updates in ({"md5": "0"*32}, {"md5": "g"*32}, {"md5": None}, {"size": 1},
+                        {"file_name": "other.mkv"}, {"path": "/other/" + self.name},
+                        {"pdir_fid": "other"}, {"omit_fid": True}):
+            with self.subTest(updates=updates), patch.dict(self.item, updates):
+                if self.item.get("omit_fid"):
+                    self.item.pop("fid")
+                task = copy.deepcopy(self.task)
+                self.plugin.run(task, account=self.account)
+                self.assertNotIn("md5", task["aria2_tracking"]["file04"])
+        self.task["aria2_pending"]["file04"]["path"] = "/cartoon/nested/" + self.name
+        self.assertNotIn("md5", self.submit())
+
+    def test_unknown_removed_or_inexact_gid_never_publishes(self):
+        self.submit()
+        error = self.missing["error"]
+        for reply in ({}, {"result": {"status": "removed"}}, {"result": {"status": "missing"}},
+                      {"result": {"status": "removed"}, "error": error}, {"error": dict(error, code=True)},
+                      {"error": dict(error, message="GID 123 is not found PRIVATE_RPC")}):
+            with self.subTest(reply=reply):
+                self.plugin._make_rpc_request = Mock(return_value=reply)
+                task = copy.deepcopy(self.task)
+                self.plugin.run(task, account=self.account)
+                self.assertNotIn("aria2_video_sizes", task)
+                self.assertFalse(self.target.exists())
+                self.assertEqual(self.part.read_bytes(), self.content)
+                self.plugin._make_rpc_request.assert_called_once()
+        self.assertNotIn("PRIVATE_", self.output.getvalue())
+
+    def test_untrusted_or_cancelled_receipt_and_secondary_downloads_are_not_recovered(self):
+        self.submit()
+        for change in ({"partial": False}, {"stage": ".qas-" + "0"*32 + ".part"}, {"md5": None},
+                       {"cancelled": True}, {"path": "/other/" + self.name}, {"size": 1}):
+            with self.subTest(change=change):
+                task = copy.deepcopy(self.task)
+                task["aria2_tracking"]["file04"].update(change)
+                self.plugin.run(task, account=self.account)
+                self.assertNotIn("aria2_video_sizes", task)
+                self.assertFalse(self.target.exists())
+        for field in ("aria2_tls_failures", "aria2_video_sizes"):
+            task = copy.deepcopy(self.task)
+            task[field] = {self.key: {"cancelled": True, "name": self.name}}
+            self.plugin.run(task, account=self.account)
+            self.assertFalse(self.target.exists())
+        self.assertEqual(self.part.read_bytes(), self.content)
+        self.assertNotIn("正在校验", self.output.getvalue())
+
+    def test_local_conflicts_and_same_size_corruption_are_preserved(self):
+        self.submit()
+        for filename in (self.name, self.name + ".aria2", self.part.name + ".aria2", "测试剧.S01E4.mp4"):
+            with self.subTest(filename=filename):
+                existing = self.folder / filename
+                existing.write_bytes(b"existing")
+                task = copy.deepcopy(self.task)
+                self.plugin.run(task, account=self.account)
+                self.assertNotIn("aria2_video_sizes", task)
+                self.assertEqual(self.part.read_bytes(), self.content)
+                self.assertEqual(existing.read_bytes(), b"existing")
+                existing.unlink()
+        corrupted = self.content[:-1] + b"!"
+        self.part.write_bytes(corrupted)
+        self.plugin.run(self.task, account=self.account)
+        self.assertIn("与网盘 MD5 不符", self.output.getvalue())
+        self.assertFalse(self.target.exists())
+        self.assertEqual(self.part.read_bytes(), corrupted)
+
+    def test_incomplete_or_conflicting_queue_prevents_recovery(self):
+        self.submit()
+        for queue, reply in (("aria2.tellActive", {}),
+                             ("aria2.tellWaiting", {"result": [{"status": "paused", "files": [
+                                 {"path": "/downloads/cartoon/测试剧.S01E4.mp4"}]}]}),
+                             ("aria2.tellActive", {"result": [{"status": "active", "files": [
+                                 {"path": "/downloads/cartoon/" + self.part.name}]}]}),
+                             ("aria2.tellStopped", {"result": [{"status": "removed", "gid": self.gid, "files": []}]})):
+            with self.subTest(queue=queue, reply=reply):
+                self.plugin._make_rpc_request.side_effect = lambda method, params: (
+                    reply if method == queue else self.rpc(method, params))
+                self.plugin.run(copy.deepcopy(self.task), account=self.account)
+                self.assertEqual(self.part.read_bytes(), self.content)
+                self.assertFalse(self.target.exists())
+
+    def test_rechecks_cancellation_file_identity_and_control_file_after_hashing(self):
+        self.submit()
+        for change in ("removed", "mtime", "control", "target"):
+            def rpc(method, params):
+                if method == "aria2.tellStatus" and params[1] == ["status"]:
+                    if change == "removed":
+                        return {"result": {"status": "removed"}}
+                    if change == "mtime":
+                        os.utime(self.part, (10, self.part.stat().st_mtime - 10))
+                    if change == "control":
+                        (self.folder / (self.part.name + ".aria2")).touch()
+                    if change == "target":
+                        self.target.write_bytes(b"original")
+                return self.rpc(method, params)
+            with self.subTest(change=change):
+                self.plugin._make_rpc_request.side_effect = rpc
+                task = copy.deepcopy(self.task)
+                self.plugin.run(task, account=self.account)
+                self.assertNotIn("aria2_video_sizes", task)
+                self.assertEqual(self.part.read_bytes(), self.content)
+                if change == "control":
+                    (self.folder / (self.part.name + ".aria2")).unlink()
+                if change == "target":
+                    self.assertEqual(self.target.read_bytes(), b"original")
+                else:
+                    self.assertFalse(self.target.exists())
 
 
 class Aria2TlsRecoveryTests(unittest.TestCase):
