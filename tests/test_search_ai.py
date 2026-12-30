@@ -18,10 +18,17 @@ def reply(order, status=200):
     return response
 
 
+def limit(message, **metadata):
+    response = reply([], 429)
+    response._content = json.dumps({"error": {"message": message, "metadata": metadata}}).encode()
+    return response
+
+
 class SearchAiTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict(os.environ, QAS_OPENROUTER_API_KEY=""))
         self.enterContext(patch.object(search_ai, "_cooldown_until", 0))
+        self.enterContext(patch.object(search_ai, "_primary_retry_at", 0))
         self.enterContext(patch("requests.sessions.Session.send", side_effect=AssertionError("unexpected network")))
         self.post = self.enterContext(patch.object(search_ai.requests, "post", return_value=reply([1, 0])))
         self.settings = {"enable": True, "api_key": "test-dummy-key"}
@@ -73,15 +80,14 @@ class SearchAiTests(unittest.TestCase):
         args, kwargs = self.post.call_args
         self.assertEqual(args, ("https://openrouter.ai/api/v1/chat/completions",))
         self.assertEqual(kwargs["headers"], {"Authorization": "Bearer test-dummy-key"})
-        self.assertEqual(kwargs["json"]["model"], "openrouter/free")
-        self.assertEqual(kwargs["json"]["reasoning"], {"enabled": False})
+        self.assertTrue(kwargs["json"]["model"].endswith(":free"))
         self.assertGreaterEqual(kwargs["json"]["max_tokens"], 512)
         self.assertNotIn("private", str(kwargs))
         self.assertNotIn("test-dummy-key", str(kwargs["json"]))
         self.assertTrue(kwargs["stream"])
         self.assertTrue(kwargs["verify"])
         self.assertFalse(kwargs["allow_redirects"])
-        self.assertLessEqual(sum(kwargs["timeout"]), 10)
+        self.assertLessEqual(sum(kwargs["timeout"]), search_ai._TIME_BUDGET)
 
     def test_strip_sensitive_suffixes_and_never_serialize_untyped_season(self):
         for suffix in ("t.me/private", "＠private", "private@example.org", "提取码: private", "简介：private",
@@ -160,6 +166,89 @@ class SearchAiTests(unittest.TestCase):
             now.return_value = 602
             self.assertEqual(self.rank()[0], self.rows[::-1])
 
+    def test_upstream_rate_limit_switches_only_to_other_free_models(self):
+        limited = search_ai._FREE_MODELS[0]
+        first = limit("Provider returned error", provider_name="example", limit_source="upstream_provider_shared_pool",
+                      raw=f"{limited} is temporarily rate-limited upstream. private")
+        self.post.side_effect = [first, reply([1, 0])]
+        ranked, note = self.rank()
+        self.assertEqual(ranked, self.rows[::-1])
+        self.assertIn("已切换免费模型", note)
+        self.assertNotIn("private", note)
+        self.assertEqual(search_ai._cooldown_until, 0)
+        initial, retry = [call.kwargs["json"] for call in self.post.call_args_list]
+        self.assertEqual(initial["model"], limited)
+        self.assertEqual(json.loads(retry["messages"][1]["content"])["titles"],
+                         {"0": "诛仙 第三季", "1": "诛仙 第四季"})
+        self.assertNotIn("model", retry)
+        self.assertNotIn(limited, retry["models"])
+        self.assertTrue(1 <= len(retry["models"]) <= 3)
+        self.assertTrue(all(model.endswith(":free") for model in retry["models"]))
+        for request in (initial, retry):
+            self.assertEqual(request["provider"], {"data_collection": "deny",
+                                                   "max_price": {"prompt": 0, "completion": 0, "request": 0}})
+
+    def test_unknown_or_account_scope_rate_limit_never_switches(self):
+        response = limit("rate limited upstream")
+        response.headers["X-RateLimit-Remaining"] = "0"
+        for failure in (response, limit("Rate limit exceeded"), limit("daily quota rate-limited upstream"),
+                        limit("rate-limited upstream", limit_source="key"), limit("free-models-per-day")):
+            with patch.object(search_ai, "_cooldown_until", 0):
+                self.post.reset_mock()
+                self.post.return_value = failure
+                self.assertIn("限流", self.rank()[1])
+                self.assertIn("限流", self.rank()[1])
+                self.post.assert_called_once()
+
+    def test_explicit_pool_limit_does_not_depend_on_english_error_text(self):
+        response = limit("暂不可用", limit_source="upstream_provider_shared_pool")
+        self.post.side_effect = [response, reply([1, 0])]
+        self.assertIn("已切换免费模型", self.rank()[1])
+
+    def test_primary_cooldown_does_not_block_the_other_free_models(self):
+        self.post.side_effect = [limit("rate-limited upstream"), reply([1, 0]), reply([1, 0]), reply([1, 0])]
+        with patch.object(search_ai.time, "monotonic", return_value=100) as now:
+            self.assertIn("上游限流", self.rank()[1])
+            now.return_value = 150
+            self.assertIn("冷却中", self.rank()[1])
+            now.return_value = 221
+            self.assertIn("已按标题", self.rank()[1])
+        self.assertEqual(["models" in call.kwargs["json"] for call in self.post.call_args_list],
+                         [False, True, True, False])
+
+    def test_failed_fallback_is_bounded_and_keeps_all_candidates(self):
+        self.post.side_effect = [limit("rate-limited upstream"), limit("rate-limited upstream")]
+        self.assertIs(self.rank()[0], self.rows)
+        self.assertIn("限流", self.rank()[1])
+        self.assertEqual(self.post.call_count, 2)
+
+    def test_compact_fallback_ranks_distinct_titles_and_keeps_remaining_rows(self):
+        self.rows.extend([dict(self.rows[1], channel="older"), {"taskname": "诛仙 第二季"}, {"taskname": "其他"}])
+        self.post.side_effect = [reply([], 404), reply([2, 1, 0])]
+        ranked, note = self.rank(season=4)
+        self.assertEqual(self.prompt()["season"], 4)
+        self.assertEqual(len(self.prompt()["titles"]), 3)
+        self.assertIn("3 项", note)
+        self.assertEqual(ranked, [self.rows[i] for i in [3, 1, 2, 0, 4]])
+        self.assertEqual(len(set(map(id, ranked))), len(self.rows))
+
+    def test_compact_fallback_preserves_the_distinction_between_long_titles(self):
+        prefix = "这是一个非常长的标题" * 2
+        self.rows = [{"taskname": prefix + " 第三季"}, {"taskname": prefix + " 第四季"}]
+        self.rows.append({"taskname": "其他"})
+        self.post.side_effect = [reply([], 503), reply([1, 0, 2])]
+        self.assertEqual(self.rank()[0], [self.rows[1], self.rows[0], self.rows[2]])
+        self.assertEqual(len(set(self.prompt()["titles"].values())), 3)
+
+    def test_manual_prompt_is_local_even_without_an_api_key(self):
+        self.rows.insert(1, {"taskname": "https://example.test/secret"})
+        data = search_ai.web_ranking_prompt("诛仙", self.rows, {})
+        self.assertEqual(data["web_ai_positions"], [0, 2])
+        self.assertEqual(data["web_ai_titles"], ["诛仙 第三季", "诛仙 第四季"])
+        self.assertNotIn("secret", data["web_ai_prompt"])
+        self.assertEqual(search_ai.web_ranking_prompt("诛仙", self.rows[:2], {}), {})
+        self.post.assert_not_called()
+
     def test_fixed_failures_and_size_limit_do_not_expose_provider_response(self):
         oversized = reply([])
         oversized._content = b"private" * 10000
@@ -175,7 +264,7 @@ class SearchAiTests(unittest.TestCase):
             self.assertIn("原排序", message)
 
     def test_slow_body_and_concurrent_call_fall_back_without_retry(self):
-        with patch.object(search_ai.time, "monotonic", side_effect=[100, 100, 111]):
+        with patch.object(search_ai.time, "monotonic", side_effect=[100, 100, 100 + search_ai._TIME_BUDGET + 1]):
             self.assertIn("超时", self.rank()[1])
         with search_ai._lock:
             self.assertIn("繁忙", self.rank()[1])

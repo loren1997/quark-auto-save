@@ -38,7 +38,7 @@ from quark_auto_save import (Quark, Config, MagicRename, TRANSFER_STATE, resourc
 from media_files import (MEDIA_PATTERN, file_size_bytes, is_media_file, is_video_file, largest_video_versions,
                          video_name_matches_task, video_stem)
 from resource_search import search_resources, pansou_server, managed_cloudsaver
-from app.sdk.search_ai import api_key
+from app.sdk.search_ai import api_key, web_ranking_prompt
 from app.sdk.source_monitor import maintain_sources
 from app.sdk.channel_registry import ChannelRegistry
 from app.sdk.source_health import SourceHealth
@@ -672,8 +672,9 @@ def get_task_suggestions():
     from urllib.parse import urlsplit
 
     query = request.args.get("q", "")
+    config = Config.read_json(CONFIG_PATH)
     result = search_resources(
-        query, Config.read_json(CONFIG_PATH),
+        query, config,
         refresh=request.args.get("d") == "1",
         health_path=Config.search_health_path(CONFIG_PATH),
     )
@@ -686,7 +687,7 @@ def get_task_suggestions():
                 history.append({"taskname": title, "shareurl": link, "source": "历史资源（待验证）",
                                 "content": "本机保存的分享线索，使用前仍需验证有效性", "datetime": ""})
     if not history:
-        return jsonify(result)
+        return jsonify({**result, **web_ranking_prompt(query, result.get("data") or [], config)})
     unique = {}
     for item in result.get("data", []) + history:
         parts = urlsplit(item["shareurl"])
@@ -694,7 +695,8 @@ def get_task_suggestions():
         previous = unique.get(key)
         if previous is None or (not urlsplit(previous["shareurl"]).query and parts.query):
             unique[key] = item
-    return jsonify({**result, "success": True, "data": list(unique.values())})
+    rows = list(unique.values())
+    return jsonify({**result, "success": True, "data": rows, **web_ranking_prompt(query, rows, config)})
 
 
 @app.route("/api/discovery")

@@ -168,6 +168,25 @@ class AppIntegrationTests(unittest.TestCase):
         search.assert_called_once_with("测试动漫", self.config, refresh=True,
                                       health_path=web.Config.search_health_path(web.CONFIG_PATH))
 
+    def test_manual_web_ranking_uses_final_suggestions_and_only_sanitized_titles(self):
+        self.config["source"] = {"search_ai": {"enable": False, "api_key": "test-key-not-for-web"}}
+        self.write_config()
+        web.Config.remember_resources(web.Config.resource_history_path(self.config_path), [
+            {"taskname": "测试动漫 第二季", "shareurl": "https://pan.quark.cn/s/old?pwd=AB12"}])
+        rows = [
+            {"taskname": "测试动漫 第三季\n私密正文", "shareurl": "https://pan.quark.cn/s/new"},
+            {"taskname": "test-key-not-for-web", "shareurl": "https://pan.quark.cn/s/unsafe"},
+        ]
+        with patch.object(web, "search_resources", return_value={"success": True, "data": rows}), \
+                patch("app.sdk.search_ai.requests.post") as post:
+            result = self.client.get("/task_suggestions", query_string={"q": "测试动漫 第二季"}).json
+        post.assert_not_called()
+        self.assertEqual(len(result["data"]), 3)
+        self.assertEqual(result["web_ai_positions"], [0, 2])
+        self.assertEqual(result["web_ai_titles"], ["测试动漫 第三季", "测试动漫 第二季"])
+        for value in ("pan.quark", "AB12", "私密正文", "test-key-not-for-web"):
+            self.assertNotIn(value, result["web_ai_prompt"])
+
     def test_manual_search_recovers_deleted_task_hints_when_sources_fail(self):
         title = "测试动漫 第二季 (2024)"
         self.config["tasklist"] = [{"taskname": title, "shareurl": "https://pan.quark.cn/s/old",

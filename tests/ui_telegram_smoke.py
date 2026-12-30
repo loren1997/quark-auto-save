@@ -30,6 +30,66 @@ def png(color):
     return "data:image/png;base64," + base64.b64encode(data).decode()
 
 
+def check_web_ai_order(page):
+    rows = [{"taskname": title, "shareurl": f"https://pan.quark.cn/s/test-{i}", "verify": True}
+            for i, title in enumerate(("作品甲（新）", "保留原位", "作品乙", "作品甲（旧）"))]
+    response = {"success": True, "data": rows, "web_ai_positions": [0, 2, 3],
+                "web_ai_titles": ["作品甲", "作品乙", "作品甲"], "web_ai_prompt": "脱敏提示词\n仅返回排序 JSON"}
+    page.route("**/task_suggestions?*", lambda route: route.fulfill(json=response))
+    page.locator("a.nav-link").filter(has_text="任务列表").click()
+    page.evaluate("$('#collapse_0, #collapse_1').collapse('show')")
+    task = page.locator('#collapse_0 input[name="taskname[]"]')
+    task.fill("测试作品")
+    search = page.locator('#collapse_0 [title="深度搜索"] button')
+    search.click()
+    toggle = page.get_by_role("button", name="网页 AI 排序")
+    toggle.click()
+    prompt = page.locator("#web-ai-prompt")
+    assert prompt.input_value() == response["web_ai_prompt"] and not prompt.is_editable()
+    for label, url in (("ChatGPT", "https://chatgpt.com/"), ("Gemini", "https://gemini.google.com/app")):
+        link = page.locator("#web-ai-panel").get_by_role("link", name=label)
+        assert link.get_attribute("href") == url and link.get_attribute("target") == "_blank"
+        assert set(link.get_attribute("rel").split()) == {"noopener", "noreferrer"}
+
+    before = page.evaluate("app.formData.tasklist")
+    reply = page.locator("#web-ai-reply")
+    apply = page.get_by_role("button", name="应用排序")
+    for invalid in ('[1,2,0]', '{"order":[0,1]}', '{"order":[1,1,0]}', '{"order":[3,1,0]}',
+                    '{"order":[true,1,2]}', '{"order":["0",1,2]}', '{"order":[0,1.0,2]}',
+                    '{"order":[],"order":[1,2,0]}', '{"order":[1,2,0],"shareurl":"private-web-ai"}',
+                    'text ```json\n{"order":[1,2,0]}\n```'):
+        reply.fill(invalid)
+        apply.click()
+        assert page.locator('#web-ai-panel [role="alert"]').is_visible()
+        assert page.evaluate("app.smart_param.taskSuggestions.data") == rows
+    reply.fill('```json\n{"order":[1,2,0]}\n```')
+    apply.click()
+    assert page.get_by_text("已按网页 AI 回复排序", exact=False).is_visible()
+    page.evaluate("app.applyWebAIOrder()")
+    assert page.evaluate("app.smart_param.taskSuggestions.data") == [rows[2], rows[1], rows[0], rows[3]]
+    assert page.evaluate("app.formData.tasklist") == before and not page.evaluate("app.fileSelect.share.shareurl")
+
+    search.click()
+    toggle.click()
+    assert reply.input_value() == ""
+    reply.fill('{"order":[1,0,2]}')
+    apply.click()
+    assert page.evaluate("app.smart_param.taskSuggestions.data[0]") == rows[2]
+    search.click()
+    toggle.click()
+    reply.fill("private-web-ai")
+    task.fill("新作品")
+    assert page.evaluate("app.webAI === null")
+    search.click()
+    toggle.click()
+    assert reply.input_value() == ""
+    reply.fill("private-web-ai")
+    page.locator('#collapse_1 input[name="taskname[]"]').focus()
+    assert page.evaluate("app.webAI === null && !app.smart_param.taskSuggestions.data")
+    page.unroute("**/task_suggestions?*")
+    page.locator("a.nav-link").filter(has_text="系统配置").click()
+
+
 def main():
     output = ROOT / "test-results"
     output.mkdir(exist_ok=True)
@@ -143,6 +203,7 @@ def main():
                 page.evaluate("app.formData.tasklist[0].addition.aria2.auto_download=false; app.addTask()")
                 assert page.evaluate("app.formData.tasklist[1].addition.aria2.auto_download") is True
                 assert page.evaluate("app.newTask.addition.aria2.auto_download") is True
+                check_web_ai_order(page)
                 page.evaluate("app.formData.tasklist=[]")
                 for old in ("telegram-api-id", "telegram-api-hash", "telegram-phone", "telegram-mode-code", "telegram-auto-join"):
                     assert page.locator("#" + old).count() == 0
@@ -234,7 +295,7 @@ def main():
                 page.screenshot(path=str(output / "telegram-web-mobile.png"), full_page=True)
                 config_posts = [body for path, _, body in writes if path == "/update"]
                 output_text = json.dumps(config_posts, ensure_ascii=False) + "\n".join(console)
-                for private in (secret, "wrong-password", "private-profile", "private-cookie", "private-legacy-session", *pictures):
+                for private in (secret, "wrong-password", "private-profile", "private-cookie", "private-legacy-session", "private-web-ai", *pictures):
                     assert private not in output_text, "private account material escaped a dedicated route"
                 assert not errors, errors
                 browser.close()
@@ -242,6 +303,7 @@ def main():
                   "2FA error survives polling, delayed success and cleared password; archive-only toggle; logout; revision conflict "
                   "preserves worker task and edits; legacy session untouched; no secrets in config/console; mobile; no JS errors")
             print("Task download defaults: new tasks enabled; disabling one task does not affect later tasks")
+            print("Manual web AI sorting: validated orders only, stable duplicates, reset on new search and task switch")
         finally:
             server.shutdown()
             worker.join(timeout=5)
