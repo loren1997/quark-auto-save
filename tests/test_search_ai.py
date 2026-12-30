@@ -239,6 +239,19 @@ class SearchAiTests(unittest.TestCase):
         self.post.side_effect = [reply([], 503), reply([1, 0, 2])]
         self.assertEqual(self.rank()[0], [self.rows[1], self.rows[0], self.rows[2]])
         self.assertEqual(len(set(self.prompt()["titles"].values())), 3)
+        self.assertIn("第四季", self.prompt()["titles"]["1"])
+        self.assertLess(len(self.prompt()["titles"]["1"]), len(prefix))
+
+    def test_compact_fallback_keeps_years_and_does_not_send_identical_prefixes(self):
+        prefix = "这是一个非常长的标题" * 2
+        self.rows = [{"taskname": prefix + " S04 (2026)"}, {"taskname": prefix + " S04 (2024)"}]
+        self.post.side_effect = [reply([], 503), reply([1, 0])]
+        self.assertEqual(self.rank()[0], self.rows[::-1])
+        self.assertTrue(self.prompt()["titles"]["0"].endswith("S04 2026"))
+        rows = [prefix + " 上篇", prefix + " 下篇"]
+        positions, data = search_ai._compact_input({"titles": [rows[0], *rows]})
+        self.assertEqual(positions, [0, 2])
+        self.assertEqual(data["titles"], rows)
 
     def test_manual_prompt_is_local_even_without_an_api_key(self):
         self.rows.insert(1, {"taskname": "https://example.test/secret"})
