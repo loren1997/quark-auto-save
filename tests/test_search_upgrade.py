@@ -77,6 +77,16 @@ class SearchUpgradeTests(unittest.TestCase):
         self.assertEqual(ai.call_args.kwargs["season"], 4)
         self.assertFalse(qas.resource_description_matches(task, other, []))
 
+    def test_expired_bulk_cannot_hide_second_cloudsaver_candidate(self):
+        task = {"taskname": "灵境行者 (2026)", "replace": "{TASKNAME}.S01E{E}.{EXT}"}
+        many = [dict(taskname="灵境行者", source_type="telegram_web",
+                     shareurl=f"https://pan.quark.cn/s/abc{i:09}") for i in range(50)]
+        cloud = [dict(taskname="灵境行者", source="CloudSaver",
+                      shareurl=f"https://pan.quark.cn/s/def{i:09}") for i in range(2)]
+        ordered = qas._order_search_candidates(task, many + cloud, [], self.config)
+        self.assertEqual(ordered[:4], [many[0], cloud[0], many[1], cloud[1]])
+        self.assertEqual([x for x in ordered if x not in cloud], many)
+
     def test_ai_settings_are_write_only_and_survive_an_unrelated_save(self):
         path = self.root / "config.json"
         self.config.update(webui={"username": "fixture", "password": "fixture"}, tasklist=[])

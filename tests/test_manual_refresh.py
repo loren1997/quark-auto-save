@@ -289,6 +289,32 @@ class ManualRefreshTests(unittest.TestCase):
             result = self.account.find_valid_resource(self.task, {}, latest=True)
         self.assertEqual(result["candidate"]["pwd_id"], "replacement1")
 
+    def test_explicit_second_season_beats_unmarked_collection_with_more_episodes(self):
+        self.task.update(taskname="第一序列 第二季 (2026)", replace="{TASKNAME}.S02E{E}.{EXT}")
+        old = {**self.row("olderbox1234", 100), "taskname": "第一序列"}
+        new = {**self.row("newseries123", 200), "taskname": "第一序列 第二季(2026) 4K 更新至03集"}
+        def leaves(share, *args):
+            name = "16.mp4" if share == "olderbox1234" else "03~第3话 副标题-4K WEB-2026-12-24.mp4"
+            return [(0, [{"file_name": name}])]
+        with patch.object(self.account, "get_stoken", return_value=self.token), \
+                patch.object(self.account, "_video_leaf_folders", side_effect=leaves):
+            for rows in ([old, new], [new, old], [old]):
+                result = self.account._find_described_video_resource(
+                    self.task, rows, set(), [], set(), 32, None, latest=True)
+                self.assertEqual(result["candidate"]["pwd_id"], "newseries123" if new in rows else "olderbox1234")
+
+    def test_duplicated_episode_prefix_and_title_must_agree(self):
+        def number(name):
+            return qas._resource_episode_number(self.task, name, title_matched=True)
+        self.assertEqual(number("03-第3话 副标题-4K WEB-2026-12-24.mp4"), 3)
+        self.assertEqual(number("03~第3话 副标题-4K WEB-2026-12-24.mp4"), 3)
+        self.assertIsNone(number("02~第3话 合集.mp4"))
+        self.assertIsNone(number("03-第4话 副标题-4K WEB-2026-12-24.mp4"))
+        self.assertIsNone(number("03-第3话 至第5话 合集.mp4"))
+        self.assertEqual(number("2026.S04E03.2160p.H264.AAC-Team.mp4"), 3)
+        self.assertIsNone(number("2026.S01E03.2160p.H264.AAC-Team.mp4"))
+        self.assertIsNone(number("2026.S04E03.2160p.H264.AAC.S04E04.mp4"))
+
     def test_unlisted_original_is_not_reported_as_newly_found_when_no_search_hit_validates(self):
         self.search_setup([self.row("invalidnew12", 190)])
         def token(share, code):

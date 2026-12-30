@@ -81,7 +81,16 @@ def _request(payload, key, count):
             if len(data) + len(chunk) > _MAX_RESPONSE:
                 raise ValueError()
             data.extend(chunk)
-    content = json.loads(data)["choices"][0]["message"]["content"]
+    choice = json.loads(data)["choices"][0]
+    if choice.get("finish_reason") == "length":
+        return None, "免费模型输出已截断，沿用原排序"
+    content = choice["message"]["content"]
+    if not isinstance(content, str) or not content.strip():
+        return None, "免费模型未返回排序，沿用原排序"
+    # 仅允许包住整个 JSON 的 Markdown 代码块。正文、推理文本和部分排列都不可作为结果。
+    fenced = re.fullmatch(r"\s*\x60{3}(?:json)?\s*(.*?)\s*\x60{3}\s*", content, re.I | re.S)
+    if fenced:
+        content = fenced[1]
     result = json.loads(content)
     order = result.get("order") if isinstance(result, dict) and len(result) == 1 else result
     if (not isinstance(order, list) or len(order) != count or any(type(i) is not int for i in order)
@@ -117,7 +126,9 @@ def rerank(query, candidates, config, *, season=None):
                      {"role": "user", "content": json.dumps(prompt, ensure_ascii=False)}],
         "response_format": {"type": "json_object"},
         "provider": {"data_collection": "deny"},
-        "max_tokens": 192,
+        # 免费路由可能选中推理模型。推理和最终 JSON 共用输出预算。
+        "reasoning": {"enabled": False},
+        "max_tokens": 1024,
     }
     if not _lock.acquire(blocking=False):
         return candidates, "AI 排序繁忙，沿用原排序"
@@ -129,7 +140,7 @@ def rerank(query, candidates, config, *, season=None):
         return candidates, "AI 排序超时，沿用原排序"
     except requests.RequestException:
         return candidates, "AI 连接失败，沿用原排序"
-    except (ValueError, KeyError, TypeError, IndexError, RecursionError):
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError, RecursionError):
         return candidates, "AI 返回的排序无效，沿用原排序"
     finally:
         _lock.release()

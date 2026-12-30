@@ -185,6 +185,12 @@ def resource_description_matches(task, candidate, aliases):
         line = re.sub(r"(?:\s+|\s*[·|]\s*)ID\s*[:#]?\s*\d{1,20}\s*$", "", line, flags=re.I)
         line = re.sub(r"(?:\s+|\s*[·|]\s*)更新中\s*$", "", line)
         label = re.sub(r"(?:\s+0\d{1,2}|资源网页)$", "", line)
+        # 仅清理资源帖中独立的发布标签，保留未知括号内容和片名里的数字。
+        label = re.sub(
+            r"(?<!\w)(?:1080p高码率|SDR增强|无标|10bit|DDP2\.0\+HiFi|HiFi声|中字|臻彩MAX|"
+            r"(?:更新至?|更至)\s*EP\d{1,3}|\d{1,3}集全|(?:已|超前)完结)(?!\w)",
+            " ", label, flags=re.I,
+        )
         heading = _resource_title_parts(re.sub(r"更\s*\d+\s*集", "", label))[0]
         if heading in names or any(heading == a + b for a in names for b in names if a != b):
             return True
@@ -196,6 +202,10 @@ def resource_description_matches(task, candidate, aliases):
 
     first = next((line.strip() for line in body.splitlines() if line.strip()), "")
     field = re.match(r"^(?:资源名称|资源名|作品名称|片名|名称|标题)\s*[:：]", first)
+    if field and candidate.get("source") == "CloudSaver":
+        # CloudSaver 的纯文本正文可能没有换行，如“名称：甲描述：乙…链接：…”
+        # 仍要独立检查名称字段，不能用简介里的同名词条覆盖不相符的标题。
+        first = re.split(r"(?:描述|简介|剧情介绍|资源大小|链接|标签)\s*[:：]", first, maxsplit=1)[0].strip()
     if field and not heading_matches(first):
         return False
     match = heading_matches(title[0]) if title else None
@@ -334,6 +344,16 @@ def ambiguous_episodes(files):
 
 def _episode_stem(filename):
     stem = _resource_release_labels(os.path.splitext(filename)[0])
+    # 有的片源省略 WEB-DL 标签。只剥离紧接明确季集号的编码参数。
+    stem = re.sub(
+        r"(s\d{1,2}e\d{1,3})[ ._-]+(?:2160p|1080p|720p|4k)[ ._-]+"
+        r"(?:[hx]\.?26[45]|hevc|avc)(?:[ ._-]+(?:aac|flac|ddp?|e?ac3|hdr10?|sdr|10bit|chs|cht))"
+        r"(?:-[a-z][a-z0-9]{1,30})?$", r"\1", stem, flags=re.I)
+    # 例如“03-第3话 副标题-4K WEB-2026-12-24”。数字前缀与集号必须一致。
+    numbered = re.fullmatch(r"(\d{1,3})\s*[-~～._、 ]\s*第(\d{1,3})[集话](?:\s+|[-._])(.+)", stem)
+    if (numbered and int(numbered[1]) == int(numbered[2])
+            and not re.search(r"第?\s*\d{1,3}[集话]|S\d{1,2}E|EP?\d{1,3}|^\s*\d{1,3}\b", numbered[3], re.I)):
+        return numbered[1]
     return re.sub(r"(s\d{1,2}e\d{1,3})[ ._-]+(?:19|20)\d{2}$", r"\1", stem, flags=re.I)
 
 
@@ -477,8 +497,7 @@ def _order_search_candidates(task, rows, aliases, config):
     if not any(r.get("source") == "CloudSaver" for r in rows if isinstance(r, dict)) and not (
             (config.get("source") or {}).get("search_ai") or {}).get("enable"):
         return rows
-    preferred, rest, unmatched = [], [], []
-    sources = set()
+    by_source, rest, unmatched = {}, [], []
     seen = set()
     for row in rows:
         if not isinstance(row, dict) or not resource_description_matches(task, row, aliases):
@@ -490,8 +509,10 @@ def _order_search_candidates(task, rows, aliases, config):
         seen.add(url)
         source = ("Telegram归档" if row.get("source_type") == "telegram_web" else
                   "CloudSaver" if row.get("source") == "CloudSaver" else "其他索引")
-        (rest if source in sources else preferred).append(row)
-        sources.add(source)
+        # 单个频道会成批发布同名的失效分享，轮流给各来源的前几条留出验证位置。
+        batch = by_source.setdefault(source, [])
+        (batch if len(batch) < 8 else rest).append(row)
+    preferred = [batch[i] for i in range(8) for batch in by_source.values() if i < len(batch)]
     seasons = _resource_title_parts(task["taskname"])[1] | _resource_rename_seasons(task)
     ordered, note = rerank(_resource_match_title(task), preferred + rest, config,
                            season=next(iter(seasons)) if len(seasons) == 1 else None)
@@ -2256,6 +2277,8 @@ class Quark:
         scan = {"limited": False}
         best = furthest = baseline = None
         archive_progress = {}
+        target_seasons = _resource_title_parts(task["taskname"])[1]
+        confirmed_season = False
         best_stamp, best_episode, furthest_rank = -1, None, (0, -1)
         deadline = time.monotonic() + 75 if latest else float("inf")
         if latest and candidates and task.get("shareurl"):
@@ -2340,6 +2363,16 @@ class Quark:
                     if not latest:
                         best = verified
                         break
+                    # 同名旧帖可能是上一季全集。任务明确指定续季且已验证到该季时，
+                    # 不让未标季数的旧版凭集数较多取代已确认的续季。
+                    if len(target_seasons) == 1 and next(iter(target_seasons)) > 1:
+                        claimed = _resource_title_parts(str(candidate.get("taskname") or "")[:500].split("\n", 1)[0])[1]
+                        if confirmed_season and claimed != target_seasons:
+                            break
+                        if not confirmed_season and claimed == target_seasons and candidate is not baseline:
+                            best = furthest = None
+                            best_stamp, best_episode, furthest_rank = -1, None, (0, -1)
+                            confirmed_season = True
                     stamp = candidate_timestamp(candidate)
                     episode = _last_video_episode(task, videos, source_season=source_season)
                     when = datetime.fromtimestamp(stamp, timezone.utc).strftime("%Y-%m-%d %H:%M UTC") if stamp > 0 else "未知"

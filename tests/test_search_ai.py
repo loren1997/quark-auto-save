@@ -74,6 +74,8 @@ class SearchAiTests(unittest.TestCase):
         self.assertEqual(args, ("https://openrouter.ai/api/v1/chat/completions",))
         self.assertEqual(kwargs["headers"], {"Authorization": "Bearer test-dummy-key"})
         self.assertEqual(kwargs["json"]["model"], "openrouter/free")
+        self.assertEqual(kwargs["json"]["reasoning"], {"enabled": False})
+        self.assertGreaterEqual(kwargs["json"]["max_tokens"], 512)
         self.assertNotIn("private", str(kwargs))
         self.assertNotIn("test-dummy-key", str(kwargs["json"]))
         self.assertTrue(kwargs["stream"])
@@ -109,6 +111,34 @@ class SearchAiTests(unittest.TestCase):
             self.assertIs(rows, self.rows)
             self.assertIn("无效", message)
             self.assertNotIn("private", message)
+
+    def test_incomplete_or_reasoning_only_replies_are_not_used_as_ranking(self):
+        for reason, content, status in (
+            ("length", "", "截断"), ("length", '{"order":[1,0]}', "截断"),
+            ("stop", None, "未返回排序"), ("stop", " ", "未返回排序"),
+        ):
+            response = reply([])
+            response._content = json.dumps({"choices": [{
+                "finish_reason": reason, "message": {"content": content, "reasoning": "sensitive"}
+            }]}).encode()
+            self.post.return_value = response
+            ranked, note = self.rank()
+            self.assertIs(ranked, self.rows)
+            self.assertIn(status, note)
+            self.assertNotIn("sensitive", note)
+
+    def test_single_fenced_json_is_validated_like_bare_json(self):
+        for text, accepted in (
+            ('```json\n{"order":[1,0]}\n```', True),
+            ('```json\n{"order":[1,1]}\n```', False),
+            ('text ```json\n{"order":[1,0]}\n```', False),
+        ):
+            response = reply([])
+            response._content = json.dumps({"choices": [{"message": {"content": text}}]}).encode()
+            self.post.return_value = response
+            ranked, note = self.rank()
+            self.assertEqual(ranked, self.rows[::-1] if accepted else self.rows)
+            self.assertEqual("已按标题" in note, accepted)
 
     def test_equal_titles_keep_local_publication_order(self):
         self.rows.append(dict(self.rows[1], channel="older"))
