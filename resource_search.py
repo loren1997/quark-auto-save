@@ -2,7 +2,9 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
+import json
 import os
+from pathlib import Path
 import re
 import time
 from urllib.parse import urlsplit
@@ -18,6 +20,21 @@ from run_progress import report_progress
 DEFAULT_PANSOU_SERVER = "http://pansou:8888"
 LEGACY_PANSOU_SERVER = "https://so.252035.xyz"
 MAX_PANSOU_SERVERS = 3
+CLOUDSAVER_LOGIN = Path("/run/secrets/qas-cloudsaver.json")
+
+
+def managed_cloudsaver(settings):
+    """私有账号只随只读挂载提供，绝不与页面填写的地址或认证信息混用。"""
+    if any(settings.get(k) for k in ("server", "username", "password", "token")):
+        return None
+    try:
+        login = json.loads(CLOUDSAVER_LOGIN.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(login, dict) or not all(isinstance(login.get(k), str) and login[k]
+                                             for k in ("username", "password")):
+        return None
+    return {"server": "http://cloudsaver:8008", "username": login["username"], "password": login["password"]}
 
 
 def pansou_server(settings):
@@ -151,6 +168,13 @@ def search_telegram_resources(query, config, health_path=None, limit=20, deadlin
         print(f"Telegram归档直链：范围为全部 {data.get('archived_count', 0)} 个归档对话；"
               f"本批读取 {progress['global_pages']} 页，命中 {progress.get('global_dialogs', 0)} 个对话，"
               f"新增 {progress.get('direct_links', 0)} 条直链", flush=True)
+    coverage = {}
+    if not reading_archives and "channel_total" in progress:
+        coverage = {k: progress.get(k, 0) for k in (
+            "channel_total", "channel_checked", "channel_failed", "channel_pages", "direct_dialogs")}
+        print(f"Telegram归档普通频道与超级群：累计检查 {coverage['channel_checked']}/{coverage['channel_total']} 个，"
+              f"其中失败 {coverage['channel_failed']} 个，本批补查 {coverage['channel_pages']} 页。"
+              f"归档中累计有 {coverage['direct_dialogs']} 个对话提供夸克直链", flush=True)
     bot = result.get("bot") or {}
     if bot:
         channel_state = "归档列表未读完，奥斯卡频道状态待确认" if reading_archives else ("奥斯卡资源频道在归档中" if bot.get("channel_archived") else "未检测到已归档的奥斯卡资源频道")
@@ -180,6 +204,7 @@ def search_telegram_resources(query, config, health_path=None, limit=20, deadlin
         errors.append({"source": "Telegram归档", "message": reason})
         print(f"Telegram归档：{reason}", flush=True)
     return {"success": bool(result.get("success") or candidates), "data": candidates, "errors": errors,
+            "archive_coverage": coverage,
             "partial": bool(result.get("partial")), "code": result.get("code"),
             "pending_buttons": bot.get("pending", 0),
             "retry_after": data.get("retry_after") or 0,
@@ -201,6 +226,7 @@ def search_web_resources(query, config, refresh=False, failed_engines=None, heal
         return {"success": False, "data": [], "errors": [], "message": "搜索词必须是 200 字以内的文本"}
     client = WebSearch(health_path=health_path)
     entries, errors, successful = [], [], False
+    coverage = {}
     deadline = time.monotonic() + 32
     try:
         channel_queries(channels, query)
@@ -231,6 +257,7 @@ def search_web_resources(query, config, refresh=False, failed_engines=None, heal
                     result = {"success": False, "data": [], "errors": [
                         {"source": "Telegram归档", "message": "Telegram 归档查询暂不可用"}]}
                 candidates = result.get("data") or []
+                coverage = result.get("archive_coverage") or {}
                 # Manual search also keeps archive hits ahead of anonymous web results.
                 entries[0:0] = candidates
                 successful = successful or bool(result.get("success")) or bool(candidates)
@@ -243,6 +270,7 @@ def search_web_resources(query, config, refresh=False, failed_engines=None, heal
     finally:
         client.session.close()
     return {"success": successful, "data": entries, "errors": errors,
+            **({"archive_coverage": coverage} if coverage else {}),
             "message": "；".join(f"{error['source']}：{error['message']}" for error in errors)}
 
 
@@ -294,6 +322,9 @@ def search_resources(query, config, refresh=False, include_web=True, failed_sour
             except (SearchError, ValueError) as error:
                 errors.append({"source": label, "message": str(error)})
     cs = sources.get("cloudsaver") or {}
+    managed = managed_cloudsaver(cs) if _enabled(cs) else None
+    if managed:
+        cs = {**managed, "enable": True}
     if _enabled(cs) and cs.get('enable') and (not cs.get('server') or not (cs.get('token') or (cs.get('username') and cs.get('password')))):
         errors.append({'source': 'CloudSaver', 'message': 'CloudSaver 未配置服务器或登录信息，已跳过'})
     elif _enabled(cs) and cs.get("server"):
@@ -305,11 +336,14 @@ def search_resources(query, config, refresh=False, include_web=True, failed_sour
                         or str((sources.get("telegram_web") or {}).get("enable", False)).lower() == "true"):
         jobs.append(("网页搜索", "", ""))
 
+    coverage = {}
+
     def search_source(job):
         label, server, token = job
         report_progress("search", source=label, query=query)
         if label == "网页搜索":
             response = search_web_resources(query, config, refresh=refresh, health_path=health_path)
+            coverage.update(response.get("archive_coverage") or {})
             return response["data"], response["errors"], response["success"]
         client = CloudSaver(server) if label == "CloudSaver" else PanSou(server, token=token)
         health = SourceHealth(health_path)
@@ -317,11 +351,15 @@ def search_resources(query, config, refresh=False, include_web=True, failed_sour
         try:
             health.check(server)
             if label == "CloudSaver":
+                if managed:
+                    client.session.trust_env = False
                 client.set_auth(cs.get("username", ""), cs.get("password", ""), cs.get("token", ""))
                 response = client.auto_login_search(query)
                 if not response.get("success"):
                     raise SearchError(response.get("message", "搜索失败"))
                 entries = client.clean_search_results(response.get("data", []))
+                count = len({str(x["channel"]) for x in entries if x.get("channel")})
+                print(f"CloudSaver：返回 {len(entries)} 条夸克候选，来自 {count} 个频道", flush=True)
             else:
                 from app.sdk.index_catalog import IndexCatalog
                 catalog = IndexCatalog(health_path, server)
@@ -387,9 +425,16 @@ def search_resources(query, config, refresh=False, include_web=True, failed_sour
             labels = (str(value).split(" / ") for value in (previous.get(field), item.get(field)) if value)
             winner[field] = " / ".join(dict.fromkeys(label for group in labels for label in group))
         unique[key] = winner
+    rows = list(unique.values())
+    ai_note = ""
+    if include_web:
+        from app.sdk.search_ai import rerank
+        rows, ai_note = rerank(query, rows, config)
     return {
         "success": successful > 0,
-        "data": list(unique.values()),
+        "data": rows,
+        **({"ai_note": ai_note} if ai_note else {}),
+        **({"archive_coverage": coverage} if coverage else {}),
         "errors": errors,
         "message": "；".join(f"{error['source']}: {error['message']}" for error in errors),
     }

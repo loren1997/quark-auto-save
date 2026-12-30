@@ -39,7 +39,8 @@ def make_handler(worker, token_path):
                 return self.reply(401, {"success": False, "message": "Unauthorized"})
             action = {("GET", "/status"): "status", ("POST", "/start"): "start",
                       ("POST", "/poll"): "poll", ("POST", "/password"): "password",
-                      ("DELETE", "/session"): "logout", ("POST", "/search"): "search"}.get(
+                      ("DELETE", "/session"): "logout", ("POST", "/search"): "search",
+                      ("POST", "/search-direct"): "search"}.get(
                           (self.command, self.path))
             if action is None:
                 return self.reply(404, {"success": False, "message": "Not found"})
@@ -54,6 +55,8 @@ def make_handler(worker, token_path):
                         raise ValueError()
                 except (ValueError, UnicodeError, OSError):
                     return self.reply(400, {"success": False, "message": "Invalid request"})
+            if self.path == "/search-direct":
+                payload["direct_only"] = True
             try:
                 result = worker.submit(action, payload)
             except Exception:

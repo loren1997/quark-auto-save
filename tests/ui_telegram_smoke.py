@@ -132,7 +132,12 @@ def main():
                 page.get_by_role('table', name='自动发现的网站索引').wait_for()
                 assert page.locator('#index-auto-discover').is_checked()
                 assert page.get_by_text('尚未发现已启用插件；后台巡检将读取本地 PanSou 的目录', exact=True).count() == 1
-                assert page.get_by_text('CloudSaver（可选独立服务）', exact=False).count() >= 1
+                assert page.get_by_text('未配置，不参与搜索', exact=True).count() == 1
+                page.locator('[data-target="#collapse_search_ai"]').click()
+                page.locator('#ai-search-key').wait_for()
+                assert not page.locator('#ai-enabled').is_checked()
+                assert page.evaluate("app.archiveCoverageLabel({channel_checked:4,channel_total:9,channel_failed:0,direct_dialogs:3})").startswith("普通频道与超级群已检查 4/9")
+                page.locator('[data-target="#collapse_search_ai"]').click()
                 page.evaluate("app.addTask()")
                 assert page.evaluate("app.formData.tasklist[0].addition.aria2.auto_download") is True
                 page.evaluate("app.formData.tasklist[0].addition.aria2.auto_download=false; app.addTask()")

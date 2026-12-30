@@ -375,8 +375,8 @@
             <div class="form-group row mb-0" style="display:flex; align-items:center;">
               <div data-toggle="collapse" data-target="#collapse_cloudsaver" aria-expanded="true" aria-controls="collapse_cloudsaver">
                 <div class="btn btn-block text-left">
-                  <i class="bi bi-caret-right-fill"></i> CloudSaver（可选独立服务）
-                  <span class="badge badge-light">{{ formData.source.cloudsaver.server ? '已填写服务器' : '未配置，不参与搜索' }}</span>
+                  <i class="bi bi-caret-right-fill"></i> CloudSaver
+                  <span class="badge badge-light">{{ cloudSaverLabel() }}</span>
                   <span class="badge badge-pill badge-light">
                     <a href="https://github.com/Cp0204/quark-auto-save/wiki/CloudSaver搜索源" target="_blank">?</a>
                   </span>
@@ -384,7 +384,8 @@
               </div>
             </div>
             <div class="collapse ml-3" id="collapse_cloudsaver">
-              <p class="small text-muted">CloudSaver 不是内置公共搜索源，需要自行部署服务和登录账号。未安装可保持关闭，本地 PanSou 和 Telegram 归档搜索不依赖它。</p>
+              <p v-if="searchFeatures.cloudsaver" class="small text-muted">已配置 NAS 内部搜索服务。服务器、用户名和密码留空即可使用独立账号搜索公开频道。填写自己的服务时，请同时填写对应的账号。</p>
+              <p v-else class="small text-muted">安装维护版配套服务可自动配置 CloudSaver，也可填写已有服务的账号。仅搜索公开频道，不需要夸克 Cookie。</p>
               <div class="form-group row">
                 <label class="col-sm-2 col-form-label">启用</label>
                 <div class="col-sm-10 d-flex align-items-center">
@@ -394,21 +395,38 @@
               <div class="form-group row">
                 <label class="col-sm-2 col-form-label">服务器</label>
                 <div class="col-sm-10">
-                  <input type="text" v-model="formData.source.cloudsaver.server" class="form-control" placeholder="资源搜索服务器地址，如 http://172.17.0.1:8008">
+                  <input type="text" v-model="formData.source.cloudsaver.server" class="form-control" :placeholder="searchFeatures.cloudsaver ? '自动使用 NAS 内部服务' : '填写 CloudSaver 服务器地址'">
                 </div>
               </div>
               <div class="form-group row">
                 <label class="col-sm-2 col-form-label">用户名</label>
                 <div class="col-sm-10">
-                  <input type="text" v-model="formData.source.cloudsaver.username" class="form-control" placeholder="用户名">
+                  <input type="text" v-model="formData.source.cloudsaver.username" class="form-control" autocomplete="off" placeholder="自定义服务用户名">
                 </div>
               </div>
               <div class="form-group row">
                 <label class="col-sm-2 col-form-label">密码</label>
                 <div class="col-sm-10">
-                  <input type="password" v-model="formData.source.cloudsaver.password" class="form-control" placeholder="密码">
+                  <input type="password" v-model="formData.source.cloudsaver.password" class="form-control" autocomplete="new-password" placeholder="自定义服务密码">
                 </div>
               </div>
+            </div>
+            <div class="form-group row mb-0">
+              <button type="button" class="btn text-left" data-toggle="collapse" data-target="#collapse_search_ai" aria-expanded="false" aria-controls="collapse_search_ai">
+                <i class="bi bi-caret-right-fill"></i> AI 辅助排序
+                <span class="badge badge-light">{{ formData.source.search_ai.enable ? '已启用' : '关闭' }}</span>
+              </button>
+            </div>
+            <div class="collapse ml-3" id="collapse_search_ai">
+              <label><input id="ai-enabled" type="checkbox" v-model="formData.source.search_ai.enable"> 使用 OpenRouter 免费模型为候选排序</label>
+              <p class="small text-muted">启用后将搜索词、季数和最多 24 条精简标题发送到 OpenRouter 及模型提供方。仅调整候选顺序，仍需通过本地标题匹配和夸克验证。超时或限流时沿用原排序。</p>
+              <label for="ai-search-key">OpenRouter API 密钥</label>
+              <a class="small ml-2" href="https://openrouter.ai/keys" rel="noopener noreferrer" target="_blank">获取密钥</a>
+              <input id="ai-search-key" type="password" autocomplete="new-password" class="form-control" maxlength="512"
+                     v-model.trim="formData.source.search_ai.api_key" :disabled="formData.source.search_ai.clear_key"
+                     :placeholder="searchFeatures.ai_key ? '已配置，留空保留现有密钥' : '输入后保存设置'">
+              <label class="small mt-1" v-if="searchFeatures.ai_key"><input type="checkbox" v-model="formData.source.search_ai.clear_key" @change="clearAIKey"> 清除已保存的密钥并关闭排序</label>
+              <p v-if="searchFeatures.ai_env" class="small text-muted">环境变量也提供了密钥，清除页面密钥不会移除环境变量。</p>
             </div>
             <div class="form-group row mb-0" style="display:flex; align-items:center;">
               <div data-toggle="collapse" data-target="#collapse_pansou" aria-expanded="true" aria-controls="collapse_pansou">
@@ -476,6 +494,7 @@
               <label class="col-sm-2 col-form-label" for="telegram-account-enabled">Telegram Web</label>
               <div class="col-sm-10">
                 <label><input id="telegram-account-enabled" type="checkbox" v-model="formData.source.telegram_web.enable"> 搜索已归档对话中的夸克资源</label>
+                <p class="small text-muted mb-1">先查全部归档对话，再分批补查普通频道和超级群的直链。仅奥斯卡频道使用“获取资源”按钮。</p>
                 <p class="small text-muted">无需 API ID / API Hash。登录后只搜索 Telegram 的“已归档聊天 / Archived chats”，包括其中的频道、群组和私聊。你可以在 Telegram 中归档或移出对话来调整搜索范围。</p>
                 <div class="mb-2">
                   <button id="telegram-status" type="button" class="btn btn-outline-secondary btn-sm" @click="loadTelegramStatus" :disabled="telegramBusy">查看连接状态</button>
@@ -667,6 +686,10 @@
                             <span v-else>{{ smart_param.taskSuggestions.message || (smart_param.taskSuggestions.data.length ? '以下资源来自网络搜索，请自行辨识' : '未搜索到资源') }}</span>
                           </div>
                           <div v-if="smart_param.isVerifying && smart_param.taskSuggestions.message" class="dropdown-item text-warning small">{{ smart_param.taskSuggestions.message }}</div>
+                          <div v-if="smart_param.taskSuggestions.archive_coverage" class="dropdown-item small text-muted" style="white-space:normal">
+                            {{ archiveCoverageLabel(smart_param.taskSuggestions.archive_coverage) }}
+                          </div>
+                          <div v-if="smart_param.taskSuggestions.ai_note" class="dropdown-item small text-muted">{{ smart_param.taskSuggestions.ai_note }}</div>
                           <div v-for="(suggestion, sIndex) in smart_param.taskSuggestions.data" :key="suggestion.shareurl" class="dropdown-item cursor-pointer" @click.prevent="selectSuggestion(index, suggestion)" style="font-size: 12px;" :title="suggestion.content">
                             <span>{{ suggestion.verify === true ? '✅' : suggestion.verify === false ? '❌' : '❔' }}</span> {{ suggestion.taskname }}
                             <small class="text-muted">
@@ -953,6 +976,7 @@
             monitor: { enable: true },
             channelsearch: { enable: true, auto_discover: false, telegram_channels: '', telegram_folders: '', qq_channels: 'pd26778899' },
             telegram_web: { enable: false },
+            search_ai: { enable: false, api_key: '', clear_key: false },
             net: {
               enable: ""
             },
@@ -969,6 +993,7 @@
         },
         toasts: [],
         sourceStatus: null,
+        searchFeatures: {},
         sourceStatusLoading: false,
         sourceStatusError: '',
         telegramStatus: null,
@@ -1456,10 +1481,25 @@
               console.error('Error:', error);
             });
         },
+        archiveCoverageLabel(c) {
+          return `普通频道与超级群已检查 ${c.channel_checked}/${c.channel_total} 个，失败 ${c.channel_failed} 个。归档直链来自 ${c.direct_dialogs} 个对话`;
+        },
+        cloudSaverLabel() {
+          const c = this.formData.source.cloudsaver;
+          if (c.server && (c.token || (c.username && c.password))) return c.enable === false ? '自定义服务已关闭' : '自定义服务';
+          if (c.server || c.username || c.password || c.token) return '请补全自定义配置';
+          if (!this.searchFeatures.cloudsaver) return '未配置，不参与搜索';
+          return c.enable ? '已自动配置，参与搜索' : '已自动配置，已停用';
+        },
+        clearAIKey() {
+          const ai = this.formData.source.search_ai;
+          if (ai.clear_key) { ai.api_key = ''; ai.enable = false; }
+        },
         fetchData() {
           return axios.get('/data')
             .then(response => {
               config_data = response.data.data
+              this.searchFeatures = response.data.search_features || {};
               if (config_data.auto_repair === undefined) config_data.auto_repair = true;
               if (!config_data.discovery) config_data.discovery = { savepath: '/cartoon' };
               if (config_data.discovery.auto_download === undefined) config_data.discovery.auto_download = true;
@@ -1491,6 +1531,7 @@
               if (config_data.source.channelsearch.enable === undefined) config_data.source.channelsearch.enable = true;
               if (config_data.source.channelsearch.auto_discover === undefined) config_data.source.channelsearch.auto_discover = true;
               if (!config_data.source.telegram_web) config_data.source.telegram_web = { enable: false };
+              config_data.source.search_ai = {enable: config_data.source.search_ai?.enable === true, api_key: '', clear_key: false};
               if (config_data.source.channelsearch.telegram_folders === undefined) config_data.source.channelsearch.telegram_folders = [];
               if (Array.isArray(config_data.source.channelsearch.telegram_folders)) config_data.source.channelsearch.telegram_folders = config_data.source.channelsearch.telegram_folders.join('\n');
               for (const key of ['telegram_channels', 'qq_channels']) {
@@ -1565,7 +1606,7 @@
               console.log('Config saved result:', response.data);
             })
             .catch(error => {
-              console.error('Error saving config:', error);
+              console.error('保存设置失败', error.response?.status);
               this.showToast(error.response?.data?.message || '保存失败，请重试', 'error', 8000);
             });
         },

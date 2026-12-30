@@ -101,6 +101,8 @@ def check_resource_button(page):
       const channel={_: 'channel',id:3,access_hash:'fixture',username:'Oscar_4Kmovies',title:'归档影视'};
       const directPeer={_: 'peerChannel',channel_id:8};
       const directChannel={_: 'channel',id:8,access_hash:'direct-fixture',username:'OtherArchive',title:'其他归档频道'};
+      const missedPeer={_: 'peerChannel',channel_id:9};
+      const missedChannel={_: 'channel',id:9,access_hash:'missed-fixture',username:'MissedArchive',title:'归档补查频道'};
       const bot={_: 'user',id:42,access_hash:'fixture-bot',username:'Oscar4KBot',pFlags:{bot:true}};
       const botPeer={_: 'peerUser',user_id:42};
       const post={_: 'message',id:12,peer_id:peer,date:2,message:'[📺 剧集] 诛仙 第4季 (2026) 更新中',reply_markup:{rows:[{buttons:[
@@ -111,10 +113,15 @@ def check_resource_button(page):
         window.calls.push(method);
         if(method==='messages.getPinnedDialogs')return {dialogs:[],messages:[],chats:[],users:[]};
         if(method==='messages.getDialogs')return {_: 'messages.dialogs',dialogs:[{_: 'dialog',folder_id:1,peer},
-          {_: 'dialog',folder_id:1,peer:directPeer}],messages:[],chats:[channel,directChannel]};
+          {_: 'dialog',folder_id:1,peer:directPeer},{_: 'dialog',folder_id:1,peer:missedPeer}],
+          messages:[],chats:[channel,directChannel,missedChannel]};
         if(method==='messages.searchGlobal')return {_: 'messages.messages',messages:[{
           _: 'message',id:14,peer_id:directPeer,date:1,message:'诛仙 https://pan.quark.cn/s/direct123456'}, {
           _: 'message',id:13,peer_id:directPeer,date:1,message:'无上神帝 (2020) · 推荐诛仙 https://pan.quark.cn/s/fixture123456'}],chats:[directChannel]};
+        if(method==='messages.search'&&params.peer.channel_id===9){
+          if(params.peer.access_hash!=='missed-fixture'||params.q!=='诛仙')throw Error('Unexpected search');
+          return {_: 'messages.channelMessages',messages:[{
+            _: 'message',id:15,peer_id:missedPeer,date:3,message:'诛仙 第4季 https://pan.quark.cn/s/missed123456'}]};}
         if(method==='messages.search'){const preview={...post};delete preview.reply_markup;
           return {_: 'messages.channelMessages',messages:[preview],chats:[channel]};}
         if(method==='channels.getMessages'){
@@ -140,6 +147,9 @@ def check_resource_button(page):
     assert result["bot"]["requests"] == 1 and result["bot"]["pending"] == 1, result
     assert any(row["url"] == "https://pan.quark.cn/s/direct123456" for row in result["results"]), result
     assert result["progress"]["global_dialogs"] == 1, result
+    assert result["progress"]["channel_checked"] == result["progress"]["channel_total"] == 2, result
+    assert result["progress"]["channel_pages"] == 1 and result["progress"]["direct_dialogs"] == 2, result
+    assert any(row["url"] == "https://pan.quark.cn/s/missed123456" for row in result["results"]), result
     assert result["bot"]["channel_posts"] == 1 and result["bot"]["channel_archived"] == 1, result
     assert result["bot"]["details_read"] == 1 and result["bot"]["button_count"] >= 1, result
     page.evaluate("window.replyReady=true")
@@ -154,10 +164,21 @@ def check_resource_button(page):
     print("Archived Oscar resource button and reply extraction: passed (offline fixture)", flush=True)
     result = page.evaluate(bridge, {**options, "refresh": True})
     assert {item["url"] for item in result["results"]} == {
-        "https://pan.quark.cn/s/direct123456", "https://pan.quark.cn/s/fixture123456"}, result
+        "https://pan.quark.cn/s/direct123456", "https://pan.quark.cn/s/missed123456",
+        "https://pan.quark.cn/s/fixture123456"}, result
     assert page.evaluate("calls.filter(m=>m==='messages.searchGlobal').length") == 2
     assert page.evaluate("calls.filter(m=>m==='messages.startBot').length") == 1
     print("Manual refreshed archive search preserves bot request: passed (offline fixture)", flush=True)
+    page.evaluate("window.calls=[]")
+    result = page.evaluate(bridge, {**options, "direct_only": True})
+    # One direct post happens to share a URL with the cached bot reply. Verify the source, too.
+    assert [(item["url"], item["source_url"]) for item in result["results"]] == [
+        ("https://pan.quark.cn/s/direct123456", "https://t.me/OtherArchive/14"),
+        ("https://pan.quark.cn/s/missed123456", "https://t.me/MissedArchive/15"),
+        ("https://pan.quark.cn/s/fixture123456", "https://t.me/OtherArchive/13")], result
+    assert page.evaluate("calls") == ["messages.getPinnedDialogs", "messages.getDialogs",
+                                       "messages.searchGlobal", "messages.search"]
+    print("Read-only archive probe never contacts bot: passed (offline fixture)", flush=True)
 
 
 def main():

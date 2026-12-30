@@ -470,6 +470,36 @@ def _episode_archives(task, files, read, *, startfid=None):
     return next(iter(source_seasons), None), archives
 
 
+def _order_search_candidates(task, rows, aliases, config):
+    """验证名额有限。先让各来源的最新同名候选进入首批，最终仍以核实的集数和时间决定。"""
+    from app.sdk.search_ai import rerank
+
+    if not any(r.get("source") == "CloudSaver" for r in rows if isinstance(r, dict)) and not (
+            (config.get("source") or {}).get("search_ai") or {}).get("enable"):
+        return rows
+    preferred, rest, unmatched = [], [], []
+    sources = set()
+    seen = set()
+    for row in rows:
+        if not isinstance(row, dict) or not resource_description_matches(task, row, aliases):
+            unmatched.append(row)
+            continue
+        url = row.get("shareurl")
+        if not isinstance(url, str) or url in seen:
+            continue
+        seen.add(url)
+        source = ("Telegram归档" if row.get("source_type") == "telegram_web" else
+                  "CloudSaver" if row.get("source") == "CloudSaver" else "其他索引")
+        (rest if source in sources else preferred).append(row)
+        sources.add(source)
+    seasons = _resource_title_parts(task["taskname"])[1] | _resource_rename_seasons(task)
+    ordered, note = rerank(_resource_match_title(task), preferred + rest, config,
+                           season=next(iter(seasons)) if len(seasons) == 1 else None)
+    if note:
+        print(f"AI 辅助排序：{note}")
+    return ordered + unmatched
+
+
 def _resource_search_queries(title, aliases):
     queries, seen = [], set()
 
@@ -2098,7 +2128,8 @@ class Quark:
                 print("索引未找到可验证资源，继续查询网页来源")
         if latest:
             latest_candidates.sort(key=candidate_timestamp, reverse=True)
-            print(f"已获取 {len(latest_candidates)} 条候选，先复核原目录，再按来源时间由新到旧验证并比较同季视频进度")
+            latest_candidates = _order_search_candidates(task, latest_candidates, aliases, config)
+            print(f"已获取 {len(latest_candidates)} 条候选，先复核原目录，再验证候选并比较同季视频进度和帖子时间")
             if interrupted:
                 print("本轮搜索尚未读完，只在已返回的候选及原目录中选择")
             result = self._find_described_video_resource(
@@ -2262,7 +2293,8 @@ class Quark:
                 break
             visited.add(attempt)
             checked += 1
-            source = "Telegram归档" if candidate.get("source_type") == "telegram_web" else "夸克分享"
+            source = ("Telegram归档" if candidate.get("source_type") == "telegram_web" else
+                      "CloudSaver" if candidate.get("source") == "CloudSaver" else "夸克分享")
             report_progress("verify", task=task["taskname"], source=source, query=f"候选 {checked}：定位视频目录")
             if candidate is baseline:
                 print(f"{source}：原目录已有匹配的资源帖标题，复核视频进度")

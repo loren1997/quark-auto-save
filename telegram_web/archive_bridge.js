@@ -1,5 +1,5 @@
 // Executed only in the already authenticated official WebK page. No credentials leave it.
-async ({query, limit, timeout, refresh = false, target_season = null}) => {
+async ({query, limit, timeout, refresh = false, target_season = null, direct_only = false}) => {
   if (location.origin !== 'https://web.telegram.org' || location.pathname !== '/k/') {
     return {success: false, code: 'BRIDGE_UNAVAILABLE'};
   }
@@ -16,12 +16,14 @@ async ({query, limit, timeout, refresh = false, target_season = null}) => {
     state.account = account;
     state.archives = null;
     state.searches = new Map();
+    state.directSearches = new Map();
     state.botJobs = new Map();
   }
-  // Re-read posts skipped by the old button parser, retaining already-started bot requests.
-  if (state.buttonSchema !== 8) {
+  // Old searches used a single queue for archive links and bot replies.
+  if (state.buttonSchema !== 9) {
     state.searches = new Map();
-    state.buttonSchema = 8;
+    state.directSearches = new Map();
+    state.buttonSchema = 9;
     for (const job of state.botJobs?.values() || []) {
       if (job.started) { delete job.replies; job.failed = false; job.polls = 0; job.waitUntil = Date.now() + 45000; }
     }
@@ -30,7 +32,8 @@ async ({query, limit, timeout, refresh = false, target_season = null}) => {
   for (const [payload, job] of botJobs) {
     if (job.created < Date.now() - 15 * 60 * 1000) botJobs.delete(payload);
   }
-  const searches = state.searches;
+  // A read-only probe must neither consume a task's queue nor replay its cached bot replies.
+  const searches = direct_only ? state.directSearches : state.searches;
   const searchKey = target_season === null ? query : JSON.stringify([query, target_season]);
   for (const [name, cached] of searches) {
     // Unfinished pages must survive daily/weekly runs; the cache still holds at most 20 queries.
@@ -49,7 +52,7 @@ async ({query, limit, timeout, refresh = false, target_season = null}) => {
   let archive = state.archives;
   let botPeer, activeJob, detailRequest;
   let botChecked = false;
-  let globalPages = 0, directLinks = 0;
+  let globalPages = 0, directLinks = 0, channelPages = 0;
   const globalDialogs = new Set(), richCache = new WeakMap();
   const bot = {requests: 0, links: 0, pending: 0, failed: 0, channel_posts: 0, buttons: 0, channel_archived: 0,
     details_read: 0, details_failed: 0, button_count: 0, button_rejections: {},
@@ -65,22 +68,23 @@ async ({query, limit, timeout, refresh = false, target_season = null}) => {
     const archiveRead = ['messages.getDialogs', 'messages.getPinnedDialogs', 'messages.searchGlobal'].includes(method)
       && params.folder_id === 1;
     // Only a validated archived resource button can authorize this one bot's private history/start.
-    const botRead = activeJob && (method === 'contacts.resolveUsername' && params.username === 'Oscar4KBot'
+    const botRead = !direct_only && activeJob && (method === 'contacts.resolveUsername' && params.username === 'Oscar4KBot'
       || botPeer && params.peer?._ === 'inputPeerUser' && params.peer.user_id === botPeer.user_id
         && params.peer.access_hash === botPeer.access_hash && (method === 'messages.getHistory'
           || method === 'messages.startBot' && params.start_param === activeJob.payload
             && params.bot?._ === 'inputUser' && params.bot.user_id === botPeer.user_id
             && params.bot.access_hash === botPeer.access_hash));
-    const channelRead = archive?.complete
-      && [...archive.peers.values()].some(entity => isOscarChannel(entity)
-        && (method === 'messages.search' && params.peer?._ === 'inputPeerChannel'
-          && params.peer.channel_id === entity.input.channel_id && params.peer.access_hash === entity.input.access_hash
-          || method === 'channels.getMessages' && detailRequest?.peerKey === `c:${entity.input.channel_id}`
-            && params.channel?._ === 'inputChannel' && params.channel.channel_id === entity.input.channel_id
-            && params.channel.access_hash === entity.input.access_hash && Array.isArray(params.id)
-            && params.id.length > 0 && params.id.length <= 20
-            && params.id.every(id => id._ === 'inputMessageID' && detailRequest.ids.has(id.id))));
-    if (!archiveRead && !botRead && !channelRead) throw {type: 'BRIDGE_UNAVAILABLE'};
+    const channelRead = archive?.complete && method === 'messages.search' && params.q === query
+      && params.peer?._ === 'inputPeerChannel' && params.limit === 20
+      && archive.peers.get(`c:${params.peer.channel_id}`)?.input === params.peer;
+    const detailChannel = detailRequest && archive.peers.get(detailRequest.peerKey);
+    const detailRead = !direct_only && archive?.complete && method === 'channels.getMessages'
+      && detailChannel && isOscarChannel(detailChannel) && params.channel?._ === 'inputChannel'
+      && params.channel.channel_id === detailChannel.input.channel_id
+      && params.channel.access_hash === detailChannel.input.access_hash && Array.isArray(params.id)
+      && params.id.length > 0 && params.id.length <= 20
+      && params.id.every(id => id._ === 'inputMessageID' && detailRequest.ids.has(id.id));
+    if (!archiveRead && !botRead && !channelRead && !detailRead) throw {type: 'BRIDGE_UNAVAILABLE'};
     const remaining = until - Date.now();
     if (remaining < 250) throw {type: 'BUDGET_EXHAUSTED'};
     let timer;
@@ -127,9 +131,13 @@ async ({query, limit, timeout, refresh = false, target_season = null}) => {
     }
   }
   function progress() {
+    const channels = phase === 'archives' ? [] : [...search.channels.values()];
     return {phase, current: phase === 'archives' ? archive?.peers.size || 0 : search?.seen || 0,
       total: phase === 'archives' ? archive?.total || 0 : search?.total || 0,
-      global_pages: globalPages, global_dialogs: globalDialogs.size, direct_links: directLinks};
+      global_pages: globalPages, global_dialogs: globalDialogs.size, direct_links: directLinks,
+      direct_dialogs: phase === 'archives' ? 0 : search.directDialogs.size,
+      channel_total: channels.length, channel_checked: channels.filter(c => c.checked).length,
+      channel_failed: channels.filter(c => c.failed).length, channel_pages: channelPages};
   }
   function richContent(message) {
     if (richCache.has(message)) return richCache.get(message);
@@ -240,10 +248,9 @@ async ({query, limit, timeout, refresh = false, target_season = null}) => {
     }
     for (const url of urls) {
       const intro = multiple ? contexts.get(locationKey(url)) || '' : text;
-      if (multiple) {
-        const heading = headingOf(intro), season = headingSeason(heading);
-        if (!matchesHeading(heading) || target_season !== null && season !== null && season !== target_season) continue;
-      }
+      const heading = headingOf(intro), season = headingSeason(heading);
+      const matching = matchesHeading(heading) && (target_season === null || season === null || season === target_season);
+      if (multiple && !matching) continue;
       const title = priority && !multiple ? headingOf(text) : intro.split('\n').map(s => s.trim()).find(Boolean) || '';
       const content = priority && !multiple ? title.split(/https?:\/\//i)[0] : intro;
       const candidate = {title: title.slice(0,240), url, content: content.slice(0,1600), source_type: 'telegram_web',
@@ -263,7 +270,20 @@ async ({query, limit, timeout, refresh = false, target_season = null}) => {
         search.pending.unshift(item); bot.links++;
         search.botResults.set(evidence, {...item, payload: activeJob.payload});
         if (search.botResults.size > 100) search.botResults.delete(search.botResults.keys().next().value);
-      } else { search.pending.push(item); directLinks++; }
+      } else {
+        // Keep alternate titles for the application's alias matcher, behind title hits.
+        const queue = matching ? search.direct : search.other;
+        if (!queue.has(item.peerKey)) queue.set(item.peerKey, []);
+        queue.get(item.peerKey).push(candidate);
+        search.directDialogs.add(item.peerKey);
+        if (matching && search.channels.has(item.peerKey)) {
+          const channel = search.channels.get(item.peerKey);
+          channel.checked = true;
+          channel.failed = false;
+          channel.offset = null;
+        }
+        directLinks++;
+      }
     }
   }
   function resourcePayload(button) {
@@ -294,7 +314,7 @@ async ({query, limit, timeout, refresh = false, target_season = null}) => {
     if (botChecked || !search.botPending.length || until - Date.now() < 1000) return;
     botChecked = true;
     const item = search.botPending[0], entity = archive.peers.get(item.peerKey);
-    if (!entity) { search.botPending.shift(); return; }
+    if (!entity || !isOscarChannel(entity)) { search.botPending.shift(); return; }
     let job = botJobs.get(item.payload);
     // An already completed lookup can predate an edit that changes this button's download link.
     if (job?.replies && item.post.date > Math.floor(job.created / 1000)) job = null;
@@ -407,6 +427,7 @@ async ({query, limit, timeout, refresh = false, target_season = null}) => {
       const entity = archive.peers.get(key(message.peer_id));
       if (!entity || message._ !== 'message') continue;
       addShares(message, message, entity);
+      if (direct_only || !isOscarChannel(entity)) continue;
       const actions = buttons(message);
       bot.button_count += actions.length;
       const heading = headingOf(messageText(message)), season = headingSeason(heading);
@@ -423,10 +444,62 @@ async ({query, limit, timeout, refresh = false, target_season = null}) => {
       }
     }
   }
+  async function readChannel(cursor, oscar) {
+    const channel = archive.peers.get(cursor.id);
+    try {
+      if (!channel.input.access_hash) throw {type: 'CHANNEL_UNAVAILABLE'};
+      const response = await invoke('messages.search', {peer: channel.input, q: query,
+        filter: {_: 'inputMessagesFilterEmpty'}, min_date: 0, max_date: 0, offset_id: cursor.offset,
+        add_offset: 0, limit: 20, max_id: 0, min_id: 0, hash: '0'});
+      if (!Array.isArray(response.messages)) throw {type: 'BRIDGE_UNAVAILABLE'};
+      const posts = response.messages.filter(m => key(m.peer_id) === cursor.id);
+      if (oscar) {
+        bot.channel_posts = posts.length;
+        collectMessages(await messageDetails(posts, channel));
+      } else {
+        channelPages++;
+        cursor.checked = true;
+        collectMessages(posts);
+        if (cursor.offset === null) return; // A matching direct share was found.
+      }
+      cursor.read += posts.length;
+      const more = response._ !== 'messages.messages' && posts.length > 0 &&
+        (Number.isInteger(response.count) ? cursor.read < response.count : posts.length >= 20);
+      const next = posts.at(-1)?.id;
+      if (more && !(Number.isInteger(next) && next > 0 && (!cursor.offset || next < cursor.offset))) {
+        throw {type: 'PAGINATION_FAILED'};
+      }
+      cursor.offset = more ? next : null;
+    } catch (error) {
+      if (/FLOOD|ACCOUNT_CHANGED|AUTH_KEY|SESSION_|BUDGET_EXHAUSTED/.test(String(error?.type || ''))) throw error;
+      if (oscar) bot.failed++;
+      else { cursor.checked = true; cursor.failed = true; }
+      cursor.offset = null;
+    }
+  }
   function drain() {
-    while (search.pending.length && results.length < limit) {
-      const item = search.pending.shift();
-      if (archive.peers.has(item.peerKey)) results.push(item.candidate);
+    // Alternate bot replies and direct shares, even when the caller can take only one result.
+    while (results.length < limit) {
+      const queue = search.direct.size ? search.direct : search.other;
+      if (search.pending.length && (!queue.size || !search.preferDirect)) {
+        const item = search.pending.shift(), entity = archive.peers.get(item.peerKey);
+        if (!entity || !isOscarChannel(entity)) continue;
+        results.push(item.candidate);
+        search.preferDirect = true;
+      } else if (queue.size) {
+        // Move a busy dialog to the back after each result, across pages and batches.
+        const [peerKey, candidates] = queue.entries().next().value;
+        queue.delete(peerKey);
+        if (!archive.peers.has(peerKey)) continue;
+        if (queue.size && peerKey === search.lastDirect) {
+          queue.set(peerKey, candidates);
+          continue;
+        }
+        results.push(candidates.shift());
+        if (candidates.length) queue.set(peerKey, candidates);
+        search.lastDirect = peerKey;
+        search.preferDirect = false;
+      } else break;
     }
   }
   try {
@@ -465,43 +538,32 @@ async ({query, limit, timeout, refresh = false, target_season = null}) => {
       const botPending = search?.botPending || [];
       search = {query, id: 0, peer: empty(), rate: 0, cursor: '', seen: 0, total: 0,
         done: false, exhausted: false, pending: [...botResults.values()], urls: new Set(botResults.keys()),
+        channels: new Map(), lastChannel: search?.lastChannel, directDialogs: new Set(),
+        direct: new Map(), other: new Map(), preferDirect: botResults.size > 0,
         botPending, botSeen: new Map(), botResults, used: Date.now()};
       for (const item of [...botResults.values(), ...botPending]) {
         search.botSeen.set(item.payload, Math.max(search.botSeen.get(item.payload) || 0, item.post?.date ?? item.candidate.datetime));
       }
       searches.set(searchKey, search);
     }
-    const channel = [...archive.peers.values()].find(isOscarChannel);
-    bot.channel_archived = channel ? 1 : 0;
-    const channelKey = channel ? `c:${channel.input.channel_id}` : '';
-    if (search.channelKey !== channelKey) {
-      search.channelKey = channelKey; search.channelOffset = 0; search.channelRead = 0;
+    const oscar = [...archive.peers].find(([, entity]) => isOscarChannel(entity));
+    bot.channel_archived = oscar ? 1 : 0;
+    const channelKey = direct_only ? undefined : oscar?.[0];
+    if (search.oscar?.id !== channelKey) search.oscar = channelKey ? {id: channelKey, offset: 0, read: 0} : null;
+    // Membership and access_hash come from this request's complete archive listing, never from a search result.
+    search.channels = new Map([...archive.peers]
+      .filter(([, entity]) => entity.input._ === 'inputPeerChannel' && !isOscarChannel(entity))
+      .map(([id]) => [id, search.channels.get(id) || {id, offset: 0, read: 0}]));
+    for (const collection of [search.directDialogs, search.direct, search.other]) {
+      for (const id of collection.keys()) if (!archive.peers.has(id)) collection.delete(id);
     }
-    // One channel page per batch leaves time for other archived chats and pending bot replies.
-    if (channel && search.channelOffset !== null) {
-      try {
-        const response = await invoke('messages.search', {peer: channel.input, q: query,
-          filter: {_: 'inputMessagesFilterEmpty'}, min_date: 0, max_date: 0, offset_id: search.channelOffset,
-          add_offset: 0, limit: 20, max_id: 0, min_id: 0, hash: '0'});
-        if (!Array.isArray(response.messages)) throw {type: 'BRIDGE_UNAVAILABLE'};
-        bot.channel_posts = response.messages.length;
-        const posts = response.messages.filter(message => key(message.peer_id) === channelKey);
-        collectMessages(await messageDetails(posts, channel));
-        search.channelRead += response.messages.length;
-        const more = response._ !== 'messages.messages' && response.messages.length > 0 &&
-          (Number.isInteger(response.count) ? search.channelRead < response.count : response.messages.length >= 20);
-        const next = posts.at(-1)?.id;
-        if (more && !(Number.isInteger(next) && next > 0 && (!search.channelOffset || next < search.channelOffset))) {
-          throw {type: 'PAGINATION_FAILED'};
-        }
-        search.channelOffset = more ? next : null;
-      } catch (error) {
-        if (/FLOOD|ACCOUNT_CHANGED|AUTH_KEY|SESSION_|BUDGET_EXHAUSTED/.test(String(error?.type || ''))) throw error;
-        bot.failed++; search.channelOffset = null;
-      }
-    }
-    // Search all archived dialogs independently of pending resource buttons.
-    while (!search.exhausted && search.pending.length < limit && archive.peers.size) {
+    search.botPending = search.botPending.filter(({peerKey}) => {
+      const current = archive.peers.get(peerKey);
+      return current && isOscarChannel(current);
+    });
+    // Always advance the archived global cursor, even when a previous page or bot has a full queue.
+    // Bound the lookahead so a deep search cannot consume the whole budget before ordinary channels.
+    while (!search.exhausted && !search.stalled && archive.peers.size && globalPages < 2 && (!globalPages || directLinks < limit)) {
       const response = await invoke('messages.searchGlobal', {folder_id: 1, q: query,
         filter: {_: 'inputMessagesFilterEmpty'}, min_date: 0, max_date: 0,
         offset_rate: search.rate, offset_peer: search.peer, offset_id: search.id, limit: 100});
@@ -518,9 +580,25 @@ async ({query, limit, timeout, refresh = false, target_season = null}) => {
       const id = key(last.peer_id), entity = entities.get(id) || archive.peers.get(id);
       const nextRate = response.next_rate ?? last.date ?? 0;
       const cursor = `${id}/${last.id}/${nextRate}`;
-      if (!entity || !last.id || cursor === search.cursor) throw {type: 'PAGINATION_FAILED'};
+      if (!entity || !last.id || cursor === search.cursor) {
+        // A bad global cursor must not hide valid links or prevent the independent channel pass.
+        search.stalled = true;
+        break;
+      }
       search.cursor = cursor; search.id = last.id; search.peer = entity.input; search.rate = nextRate;
     }
+    // Probe channels with missing direct title hits in rotation. Refresh restarts global pagination,
+    // but does not force the same first channels to consume every subsequent run's allowance.
+    const channels = [...search.channels.values()];
+    const start = channels.findIndex(c => c.id === search.lastChannel) + 1;
+    const remaining = channels.slice(start).concat(channels.slice(0, start)).filter(c => c.offset !== null);
+    remaining.sort((a, b) => Number(!!a.checked) - Number(!!b.checked));
+    for (const cursor of remaining.slice(0, 3)) {
+      if (until - Date.now() < 1000) break;
+      search.lastChannel = cursor.id;
+      await readChannel(cursor, false);
+    }
+    if (channelKey && search.oscar.offset !== null) await readChannel(search.oscar, true);
     // Finish a started request first. Then try the main button on matching-season posts, newest first.
     const botRank = item => {
       const job = botJobs.get(item.payload);
@@ -528,11 +606,18 @@ async ({query, limit, timeout, refresh = false, target_season = null}) => {
       return Number(target_season !== null && item.season === target_season) * 2 + Number(item.primary);
     };
     search.botPending.sort((a, b) => botRank(b) - botRank(a) || b.post.date - a.post.date);
-    await resolveResourceButton();
+    if (!direct_only) await resolveResourceButton();
     drain();
     if (!archive.peers.size) search.exhausted = true;
     bot.pending = search.botPending.length;
-    search.done = search.exhausted && (!channel || search.channelOffset === null) && !search.pending.length && !bot.pending;
+    const drained = (!channelKey || search.oscar.offset === null)
+      && channels.every(c => c.offset === null) && !search.direct.size && !search.other.size
+      && !search.pending.length && !bot.pending;
+    if (drained && search.stalled) {
+      search.stalled = false;
+      throw {type: 'PAGINATION_FAILED'};
+    }
+    search.done = search.exhausted && drained;
     if (search.done) phase = 'complete';
     return {success: true, results, archived_count: archive.peers.size,
       partial: !search.done, progress: progress(), bot};

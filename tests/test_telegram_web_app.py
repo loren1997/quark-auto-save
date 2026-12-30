@@ -102,13 +102,27 @@ class TelegramWebClientTests(unittest.TestCase):
         self.respond(result("waiting_qr", qr={"id": ATTEMPT, "image": "https://external.example/qr"}))
         self.assertNotIn("qr", self.client.start())
 
+    def test_direct_search_never_falls_back_to_normal_search_on_legacy_sidecar(self):
+        self.response.status_code = 404
+        self.assertEqual(self.client.search("作品", direct_only=True)["code"], "WEB_HTTP_ERROR")
+        self.assertEqual(self.http.request.call_count, 1)
+        self.assertEqual(self.http.request.call_args.args, ("POST", "http://telegram-web:8765/search-direct"))
+        self.response.status_code = 200
+        self.respond(result("authorized", results=[
+            {"title": "作品", "url": "https://pan.quark.cn/s/abcdef123456", "source_type": "telegram_web"}]))
+        self.assertEqual(self.client.search("作品", direct_only=True)["results"][0]["taskname"], "作品")
+        self.assertEqual(self.client.search("作品", direct_only="true")["code"], "WEB_INVALID_INPUT")
+        self.assertEqual(self.http.request.call_count, 2)
+
     def test_search_normalizes_only_archived_share_results_and_does_not_expose_cursor(self):
         self.respond(result("authorized", results=[
             {"title": "作品 第二集", "url": "https://pan.quark.cn/s/abcdef123456", "content": "已归档的消息",
              "source_type": "telegram_web", "peer_id": "private-id", "datetime": 1795305600},
             {"title": "无关链接", "url": "https://example.com", "source_type": "telegram_web"},
         ], partial=True, progress={"phase": "search", "current": 10, "total": 15, "cursor": "private-cursor",
-                                   "global_pages": 1, "global_dialogs": 4, "direct_links": 6},
+                                   "global_pages": 1, "global_dialogs": 4, "direct_links": 6, "direct_dialogs": 3,
+                                   "channel_total": 27, "channel_checked": 7, "channel_failed": "private-token",
+                                   "channel_pages": 3, "channel_names": ["private-channel"]},
             bot={"requests": 1, "links": 1, "pending": 0, "failed": 0, "payload": "private-start",
                  "reply_matched": 1, "reply_duplicates": "private-url",
                  "button_rejections": {"other_target": 5, "invalid_url": "private-url", "private-button": 1}}))
@@ -119,7 +133,9 @@ class TelegramWebClientTests(unittest.TestCase):
         self.assertEqual(len(returned["results"]), 1)
         self.assertTrue(returned["partial"])
         self.assertEqual(returned["progress"], {"phase": "search", "current": 10, "total": 15,
-                                              "global_pages": 1, "global_dialogs": 4, "direct_links": 6})
+                                              "global_pages": 1, "global_dialogs": 4, "direct_links": 6,
+                                              "direct_dialogs": 3, "channel_total": 27, "channel_checked": 7,
+                                              "channel_failed": 0, "channel_pages": 3})
         self.assertEqual(returned["bot"], {"requests": 1, "links": 1, "pending": 0, "failed": 0, "channel_posts": 0, "buttons": 0, "channel_archived": 0, "details_read": 0, "details_failed": 0, "button_count": 0,
                                          "button_rejections": {"other_target": 5}, "reply_messages": 0, "reply_rich": 0,
                                          "reply_links": 0, "reply_matched": 1, "reply_duplicates": 0})

@@ -428,6 +428,7 @@ class TelegramWebWorker:
             return self._result(False, "TIMEOUT", results=[])
         self._next_search = self._clock() + 3
         result = self._page.evaluate(self._bridge, {"query": query.strip(), "limit": limit, "timeout": remaining,
+                                                  **({"direct_only": True} if payload.get("direct_only") is True else {}),
                                                   **({"target_season": target_season} if target_season is not None else {}),
                                                   **({"refresh": True} if payload.get("refresh") is True else {})})
         if not isinstance(result, dict):

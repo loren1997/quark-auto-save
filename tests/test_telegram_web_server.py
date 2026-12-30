@@ -57,6 +57,13 @@ class InternalBrowserServerTests(unittest.TestCase):
         self.assertEqual(headers["Cache-Control"], "no-store")
         self.worker.submit.assert_called_once_with("search", {"query": "动画", "limit": 20})
 
+    def test_direct_search_route_requires_auth_and_forces_read_only_mode(self):
+        body = {"query": "动画", "direct_only": False}
+        self.assertEqual(self.request("/search-direct", body, token=False)[0], 401)
+        self.worker.submit.assert_not_called()
+        self.assertEqual(self.request("/search-direct", body)[0], 200)
+        self.worker.submit.assert_called_once_with("search", {"query": "动画", "direct_only": True})
+
     def test_transport_errors_never_echo_password_or_profile(self):
         self.worker.submit.side_effect = RuntimeError("secret-password /private/profile")
         status, body, _ = self.request("/password", {"password": "secret-password"})

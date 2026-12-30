@@ -195,6 +195,11 @@ class TelegramWebWorkerTests(unittest.TestCase):
         self.assertEqual(result["progress"]["phase"], "complete")
         self.assertEqual(result["bot"]["links"], 2)
 
+    def test_direct_search_uses_read_only_browser_mode(self):
+        self.authorize()
+        self.worker.submit("search", {"query": "作品", "direct_only": True})
+        self.assertIs(self.page.last_search["direct_only"], True)
+
     def test_flood_wait_skips_following_browser_request(self):
         self.authorize()
         self.page.search_result = {"success": False, "code": "FLOOD_WAIT", "retry_after": 60}
@@ -349,7 +354,12 @@ global.location = {origin: 'https://web.telegram.org', pathname: '/k/'};
 let calls = [];
 global.rootScope = {myId: 777, managers: {apiManager: {invokeApi: async (method, params, options) => {
   calls.push({method, params, options});
-  if (global.validateBotCall && ['contacts.resolveUsername','messages.startBot','messages.getHistory','messages.search','channels.getMessages'].includes(method)) {
+  if (method==='messages.search' && (!global.validateBotCall || params.peer.channel_id!==3)) {
+    assert.equal(params.peer._,'inputPeerChannel');assert.equal(params.limit,20);
+    if (global.ordinarySearch) return await global.ordinarySearch(params);
+    assert.equal(params.peer.channel_id,3);assert.equal(params.peer.access_hash,'PRIVATE_ACCESS_HASH');
+    return {_: 'messages.channelMessages',messages:[]};
+  } else if (global.validateBotCall && ['contacts.resolveUsername','messages.startBot','messages.getHistory','messages.search','channels.getMessages'].includes(method)) {
     global.validateBotCall(method, params);
   } else {
     assert.equal(params.folder_id, 1);
@@ -418,11 +428,12 @@ global.response=async method=>method==='messages.getPinnedDialogs'?emptyPinned()
  ? allDialogs() : {_: 'messages.messages',messages:[post],users:[],chats:[channel]};
 const result=await run();assert.equal(result.results.length,1);
 assert.equal(result.results[0].url,'https://pan.quark.cn/s/abcdef111111?pwd=a1b2');
-assert.equal(calls.length,3);
+assert.deepEqual(calls.map(c=>c.method),['messages.getPinnedDialogs','messages.getDialogs','messages.searchGlobal','messages.search']);
 """)
 
     def run_bot_bridge(self, scenario):
         self.run_bridge(r"""
+channel.title='奥斯卡4K蓝光(精品)影视磁力站';
 const oscar={_: 'user',id:42,access_hash:'BOT_PRIVATE_HASH',username:'Oscar4KBot',pFlags:{bot:true}};
 const botPeer={_: 'peerUser',user_id:42};
 const post=message(peers[2],12,'作品 第4季');
@@ -446,6 +457,7 @@ global.validateBotCall=(method,params)=>{
 global.response=async(method,params)=>{
   if(method==='messages.getPinnedDialogs')return emptyPinned();
   if(method==='messages.getDialogs')return {...allDialogs(),dialogs:archived?allDialogs().dialogs:[]};
+  if(method==='messages.search')return {_: 'messages.channelMessages',messages:[]};
   if(method==='messages.searchGlobal')return {_: 'messages.messages',messages:posts,users:[],chats:[channel]};
   if(method==='contacts.resolveUsername')return {peer:botPeer,users:[botResolved]};
   if(method==='messages.startBot'){
@@ -517,7 +529,7 @@ global.response=async(method,params)=>method==='messages.search'
 const result=await run('作品',1);
 assert.equal(starts,0);assert.equal(result.results[0].url,'https://pan.quark.cn/s/NEW000111111');
 assert.equal(result.bot.channel_posts,1);assert.equal(result.bot.buttons,1);
-assert.equal(window.__qasArchiveReadState.buttonSchema,8);
+assert.equal(window.__qasArchiveReadState.buttonSchema,9);
 assert.equal(window.__qasArchiveReadState.searches.get('作品').id,0);
 assert.equal(calls.filter(c=>c.method==='messages.searchGlobal').length,1);
 """)
@@ -578,6 +590,153 @@ const result=await run();assert.equal(result.results.length,1);
 assert.equal(result.results[0].url,'https://pan.quark.cn/s/ID000059171');assert.equal(result.bot.reply_links,2);
 """)
 
+    def test_global_misses_are_supplemented_by_ordinary_channels_alongside_oscar(self):
+        self.run_bot_bridge(r"""
+const ordinary=[4,5,6].map(id=>({...channel,id,title:'归档'+id,username:'archive'+id,access_hash:'hash'+id}));
+const peer=id=>({_: 'peerChannel',channel_id:id});
+const original=response;
+global.response=async(method,params)=>{
+  if(method==='messages.getDialogs')return {...allDialogs(),dialogs:[...allDialogs().dialogs,...ordinary.map(c=>dialog(peer(c.id)))],
+    chats:[chat,channel,...ordinary]};
+  if(method==='messages.searchGlobal')return {_: 'messages.messages',messages:[post,
+    message(peer(4),45,'作品 https://pan.quark.cn/s/first400001'),
+    message(peer(5),35,'无上神帝\n介绍：作品 https://pan.quark.cn/s/other500001')]};
+  return original(method,params);
+};
+const probes=[];
+global.ordinarySearch=async params=>{
+  const id=params.peer.channel_id;
+  assert.equal(params.peer.access_hash,'hash'+id);assert.equal(params.q,'作品');probes.push(id);
+  const item=message(peer(id),12,'作品 第4季');
+  item.reply_markup={rows:[{buttons:[...post.reply_markup.rows[0].buttons,
+    {_: 'keyboardButtonCopy',copy_text:'https://pan.quark.cn/s/direct'+id+'00001'}]}]};
+  return {_: 'messages.channelMessages',messages:[item,
+    message(peer(4),11,'作品 https://pan.quark.cn/s/forged000001')]};
+};
+const res=await run('作品',6);
+assert.equal(res.success,true);assert.equal(starts,1);assert.deepEqual(probes,[5,6]);
+assert.deepEqual(res.results.map(r=>r.url.split('/').pop()),
+ ['NEW000111111','first400001','direct500001','direct600001','other500001']);
+assert.equal(res.progress.global_dialogs,3);assert.equal(res.progress.direct_dialogs,3);
+assert.equal(res.progress.channel_total,3);assert.equal(res.progress.channel_checked,3);
+assert.equal(res.progress.channel_pages,2);assert.equal(res.progress.channel_failed,0);
+assert.equal(res.bot.button_count,1);assert.equal(res.partial,false);
+assert.ok(!JSON.stringify(res).includes('hash6'));
+""")
+
+    def test_ordinary_channels_rotate_across_batches_only_within_the_current_archive(self):
+        self.run_bridge(r"""
+const ordinary=Array.from({length:10},(_,i)=>({...channel,id:i+11,username:'archive'+(i+11),access_hash:'hash'+(i+11)}));
+const peer=id=>({_: 'peerChannel',channel_id:id});
+let visible=ordinary.slice(0,8);
+ordinary[8].pFlags={kicked:true};
+global.response=async method=>{
+  if(method==='messages.getPinnedDialogs')return {...emptyPinned(),dialogs:[dialog(peer(20),0)],chats:[ordinary[9]]};
+  if(method==='messages.getDialogs')return {...allDialogs(),dialogs:[...visible.map(c=>dialog(peer(c.id))),dialog(peer(19))],chats:ordinary};
+  assert.equal(method,'messages.searchGlobal');
+  return {_: 'messages.messages',messages:[]};
+};
+const probes=[];
+global.ordinarySearch=async params=>{
+  const id=params.peer.channel_id;probes.push([id,params.offset_id]);
+  if(id===11&&!params.offset_id)return {_: 'messages.channelMessages',count:2,messages:[message(peer(id),12,'作品 无链接')]};
+  if(id===12)throw {type:'CHANNEL_PRIVATE'};
+  const item=message(peer(id),10,'作品 第4季');
+  item.entities=[{_: 'messageEntityTextUrl',url:'https://pan.quark.cn/s/direct'+id+'00001'}];
+  item.reply_markup={rows:[{buttons:[{_: 'keyboardButtonUrl',text:'获取资源',url:'https://t.me/Oscar4KBot?start=get12345'}]}]};
+  return {_: 'messages.channelMessages',messages:[item]};
+};
+const a=await run();assert.equal(a.progress.channel_total,8);assert.equal(a.progress.channel_checked,3);
+assert.equal(a.progress.channel_failed,1);assert.equal(a.results.length,1);assert.equal(a.partial,true);
+visible=visible.filter(c=>c.id!==14);
+const b=await run();assert.equal(b.progress.channel_total,7);assert.equal(b.progress.channel_checked,6);
+assert.equal(b.results.length,3);assert.equal(b.partial,true);
+const c=await run();assert.equal(c.progress.channel_checked,7);assert.equal(c.progress.channel_pages,2);
+assert.equal(c.progress.direct_dialogs,6);assert.equal(c.partial,false);assert.equal(c.bot.requests,0);
+assert.deepEqual(probes,[[11,0],[12,0],[13,0],[15,0],[16,0],[17,0],[18,0],[11,12]]);
+assert.ok(calls.every(c=>['messages.search','messages.searchGlobal','messages.getDialogs','messages.getPinnedDialogs'].includes(c.method)));
+""")
+
+    def test_ordinary_channel_budget_rotates_even_when_every_run_refreshes(self):
+        self.run_bridge(r"""
+const ordinary=Array.from({length:6},(_,i)=>({...channel,id:i+11,access_hash:'hash'+(i+11)}));
+global.response=async method=>method==='messages.getPinnedDialogs'?emptyPinned():method==='messages.getDialogs'?
+  {...allDialogs(),dialogs:ordinary.map(c=>dialog({_: 'peerChannel',channel_id:c.id})),chats:ordinary}:
+  {_: 'messages.messages',messages:[]};
+const probes=[];
+global.ordinarySearch=async params=>{probes.push(params.peer.channel_id);return {_: 'messages.messages',messages:[]};};
+for(let i=0;i<2;i++){
+  const r=await bridge({query:'作品',limit:20,timeout:2,refresh:true});
+  assert.equal(r.partial,true);assert.equal(r.progress.channel_pages,3);
+}
+assert.deepEqual(probes,[11,12,13,14,15,16]);
+""")
+
+    def test_large_ordinary_backlog_cannot_block_a_new_global_page_or_another_dialog(self):
+        self.run_bridge(r"""
+let page=0;
+global.response=async(method,p)=>{
+ if(method==='messages.getPinnedDialogs')return emptyPinned();
+ if(method==='messages.getDialogs')return allDialogs();
+ assert.equal(method,'messages.searchGlobal');
+ if(!page++)return {_: 'messages.messagesSlice',count:101,next_rate:800,messages:
+   Array.from({length:100},(_,i)=>message(peers[2],200-i,'作品 https://pan.quark.cn/s/big000000'+i))};
+ assert.equal(p.offset_rate,800);assert.equal(p.offset_id,101);
+ return {_: 'messages.messages',messages:[message(peers[1],15,'作品 https://pan.quark.cn/s/small000001')]};
+};
+const first=await run('作品',1);assert.ok(first.results[0].url.endsWith('big0000000'));
+const second=await run('作品',1);assert.ok(second.results[0].url.endsWith('small000001'));
+assert.equal(page,2);assert.equal(second.progress.direct_dialogs,2);assert.equal(second.partial,true);
+""")
+
+    def test_cached_bot_replies_cannot_fill_the_first_page_and_hide_other_archives(self):
+        self.run_bot_bridge(r"""
+const main=message(peers[1],14,'作品 https://pan.quark.cn/s/GROUP0111111');
+posts.push(main);
+const first=await run('作品',1);assert.ok(first.results[0].url.endsWith('NEW000111111'));
+const refreshed=await bridge({query:'作品',limit:1,timeout:2,refresh:true});
+assert.equal(refreshed.progress.global_pages,1);
+assert.ok(refreshed.results[0].url.endsWith('GROUP0111111'));assert.equal(starts,1);
+assert.equal(refreshed.partial,true);
+const next=await run('作品',1);assert.ok(next.results[0].url.endsWith('NEW000111111'));
+""")
+
+    def test_ordinary_channel_flood_wait_returns_global_hits_and_makes_no_more_requests(self):
+        self.run_bridge(r"""
+global.response=async method=>method==='messages.getPinnedDialogs'?emptyPinned():method==='messages.getDialogs'?
+  allDialogs():{_: 'messages.messages',messages:[message(peers[0],14,'作品 https://pan.quark.cn/s/GLOBAL011111')]};
+global.ordinarySearch=async()=>{throw {type:'FLOOD_WAIT_14'};};
+const result=await run();assert.equal(result.code,'FLOOD_WAIT');assert.equal(result.retry_after,14);
+assert.equal(result.results.length,1);assert.equal(result.progress.channel_checked,0);
+assert.equal(calls.at(-1).method,'messages.search');
+""")
+
+    def test_global_cursor_failure_preserves_both_global_and_targeted_links(self):
+        self.run_bridge(r"""
+global.response=async method=>method==='messages.getPinnedDialogs'?emptyPinned():method==='messages.getDialogs'?
+  allDialogs():{_: 'messages.messagesSlice',count:200,messages:[message(peers[0],14,'作品 https://pan.quark.cn/s/GLOBAL011111')]};
+global.ordinarySearch=async()=>({_: 'messages.messages',messages:[message(peers[2],13,'作品 https://pan.quark.cn/s/DIRECT011111')]});
+const result=await run();assert.equal(result.code,'PAGINATION_FAILED');assert.equal(result.partial,true);
+assert.deepEqual(result.results.map(r=>r.url.split('/').pop()),['GLOBAL011111','DIRECT011111']);
+assert.equal(result.progress.channel_checked,1);assert.equal(result.progress.channel_pages,1);
+""")
+
+    def test_read_only_probe_neither_contacts_bot_nor_uses_or_mutates_regular_result_queue(self):
+        self.run_bot_bridge(r"""
+posts.push(message(peers[0],13,'作品 https://pan.quark.cn/s/GLOBAL011111'));
+const first=await run('作品',1);
+assert.equal(first.bot.links,1);assert.equal(first.partial,true);assert.equal(starts,1);
+const offset=calls.length;
+const probe=await bridge({query:'作品',limit:20,timeout:2,refresh:true,direct_only:true});
+assert.equal(probe.success,true);assert.equal(probe.partial,false);assert.equal(probe.bot.channel_archived,1);
+assert.equal(probe.bot.requests,0);assert.equal(probe.bot.pending,0);assert.equal(probe.bot.links,0);
+assert.deepEqual(probe.results.map(r=>r.url.split('/').pop()),['GLOBAL011111']);
+assert.deepEqual(calls.slice(offset).map(c=>c.method),['messages.getPinnedDialogs','messages.getDialogs','messages.searchGlobal']);
+const second=await run('作品',1);
+assert.equal(second.results[0].url,probe.results[0].url);assert.equal(second.partial,false);
+assert.equal(starts,1);assert.equal(calls.filter(c=>c.method==='messages.searchGlobal').length,2);
+""")
+
     def test_pending_bot_reply_does_not_block_other_archived_links(self):
         self.run_bot_bridge(r"""
 channel.title='奥斯卡4K蓝光(精品)影视磁力站';
@@ -622,7 +781,7 @@ post.rich_message.blocks.push({_: 'pageBlockCover',cover:post.rich_message});
 const result=await run();assert.equal(starts,0);assert.equal(result.results.length,0);assert.equal(result.success,true);
 """)
 
-    def test_archived_oscar_channel_is_searched_before_global_stale_results(self):
+    def test_oscar_main_button_still_returns_ahead_of_its_own_stale_link_after_global_search(self):
         self.run_bot_bridge(r"""
 channel.username='Oscar_4Kmovies';
 const original=response;
@@ -634,7 +793,7 @@ global.response=async(method,params)=>{
 const result=await run('作品',1);
 assert.equal(result.results[0].url,'https://pan.quark.cn/s/NEW000111111');
 assert.equal(result.bot.channel_posts,1);assert.equal(result.bot.buttons,1);assert.equal(starts,1);
-assert.ok(calls.findIndex(c=>c.method==='messages.search') < calls.findIndex(c=>c.method==='messages.searchGlobal'));
+assert.ok(calls.findIndex(c=>c.method==='messages.searchGlobal') < calls.findIndex(c=>c.method==='messages.search'));
 await run('作品',1);assert.equal(calls.filter(c=>c.method==='messages.search').length,1);
 """)
 
@@ -701,17 +860,20 @@ const result=await run();assert.equal(result.bot.details_read,0);assert.equal(re
 assert.equal(starts,0);assert.equal(result.results.length,0);
 """)
 
-    def test_message_detail_flood_wait_stops_before_bot_or_global_search(self):
+    def test_message_detail_flood_wait_preserves_direct_links_and_stops_before_bot(self):
         self.run_bot_bridge(r"""
 channel.username='Oscar_4Kmovies';const preview={...post};delete preview.reply_markup;
 const original=response;
 global.response=async(method,params)=>{
  if(method==='messages.search')return {messages:[preview]};
+ if(method==='messages.searchGlobal')return {_: 'messages.messages',messages:[
+   message(peers[1],1,'作品 https://pan.quark.cn/s/DIRECT111111')]};
  if(method==='channels.getMessages')throw {type:'FLOOD_WAIT_45'};
  return original(method,params);
 };
 const result=await run();assert.equal(result.code,'FLOOD_WAIT');assert.equal(result.retry_after,45);
-assert.equal(starts,0);assert.ok(!calls.some(c=>c.method==='messages.searchGlobal'));
+assert.equal(starts,0);assert.equal(calls.at(-1).method,'channels.getMessages');
+assert.equal(result.results[0].url,'https://pan.quark.cn/s/DIRECT111111');
 """)
 
     def test_resource_button_ignores_invisible_spacing_in_label(self):
@@ -732,16 +894,18 @@ assert.equal(result.results[0].url,'https://pan.quark.cn/s/NEW000111111');
 assert.equal(calls.filter(c=>c.method==='messages.searchGlobal').length,1);
 """)
 
-    def test_unarchived_oscar_title_and_inactive_username_do_not_authorize_search(self):
+    def test_unarchived_oscar_title_and_inactive_username_do_not_authorize_bot(self):
         for identity in ("channel.title='奥斯卡4K蓝光(精品)影视磁力站';archived=false;",
-                         "channel.usernames=[{username:'Oscar_4Kmovies',pFlags:{}}];posts=[];"):
+                         "channel.title='普通频道';channel.usernames=[{username:'Oscar_4Kmovies',pFlags:{}}];"):
             self.run_bot_bridge(identity + r"""
 const result=await run();assert.equal(result.bot.channel_archived,0);
-assert.ok(!calls.some(c=>c.method==='messages.search'));assert.equal(starts,0);
+assert.equal(calls.some(c=>c.method==='messages.search'),archived);assert.equal(starts,0);
+assert.ok(!calls.some(c=>c.method==='contacts.resolveUsername'||c.method==='channels.getMessages'));
 """)
 
     def test_oscar_recognition_is_retried_for_unfinished_query_after_metadata_changes(self):
         self.run_bot_bridge(r"""
+channel.title='普通频道';
 posts=[message(peers[2],11,'作品 https://pan.quark.cn/s/STALE0111111'),
        message(peers[2],10,'作品 https://pan.quark.cn/s/STALE0222222')];
 assert.equal((await run('作品',1)).partial,true);assert.equal(starts,0);

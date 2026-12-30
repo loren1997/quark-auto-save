@@ -17,7 +17,8 @@ from .common import normalize_share_url
 
 STATES = {"disconnected", "starting", "waiting_qr", "waiting_password", "authorized", "error", "unavailable"}
 METHODS = {"status": ("GET", "/status"), "start": ("POST", "/start"), "poll": ("POST", "/poll"),
-           "password": ("POST", "/password"), "logout": ("DELETE", "/session"), "search": ("POST", "/search")}
+           "password": ("POST", "/password"), "logout": ("DELETE", "/session"), "search": ("POST", "/search"),
+           "search_direct": ("POST", "/search-direct")}
 MAX_RESPONSE = 2 * 1024 * 1024
 
 
@@ -95,7 +96,7 @@ def _safe_result(result, action):
                 and isinstance(image, str) and len(image) <= MAX_RESPONSE
                 and (image == "" or re.fullmatch(r"data:image/png;base64,[A-Za-z0-9+/]+={0,2}", image))):
             clean["qr"] = {"id": identifier, "image": image}
-    if action == "search":
+    if action in ("search", "search_direct"):
         clean["results"] = []
         rows = result.get("results")
         for row in rows[:40] if isinstance(rows, list) else []:
@@ -130,7 +131,9 @@ def _safe_result(result, action):
             clean["progress"] = {"phase": progress["phase"], "current": _number(progress.get("current")),
                                  "total": _number(progress.get("total"))}
             clean["progress"].update({key: _number(progress.get(key)) for key in
-                                     ("global_pages", "global_dialogs", "direct_links") if key in progress})
+                                     ("global_pages", "global_dialogs", "direct_links", "direct_dialogs",
+                                      "channel_total", "channel_checked", "channel_failed", "channel_pages")
+                                     if key in progress})
     return clean
 
 
@@ -188,14 +191,16 @@ class TelegramWeb:
     def logout(self):
         return self._request("logout", {})
 
-    def search(self, query, limit=20, deadline=None, refresh=False, target_season=None):
+    def search(self, query, limit=20, deadline=None, refresh=False, target_season=None, *, direct_only=False):
         if (not isinstance(query, str) or not query.strip() or len(query) > 512
-                or type(limit) is not int or not 1 <= limit <= 40
+                or type(limit) is not int or not 1 <= limit <= 40 or type(direct_only) is not bool
                 or target_season is not None and (type(target_season) is not int or not 0 <= target_season <= 99)):
             return {**_failure("搜索参数不正确", "WEB_INVALID_INPUT"), "results": []}
         budget = min(25, deadline - time.monotonic()) if deadline is not None else 25
         if budget <= 0:
             return {**_failure("本轮搜索时间已用完", "WEB_TIMEOUT"), "results": [], "partial": True}
-        return self._request("search", {"query": query.strip(), "limit": limit, "timeout": budget,
+        # A distinct route fails closed on older sidecars that would ignore a new JSON option.
+        action = "search_direct" if direct_only else "search"
+        return self._request(action, {"query": query.strip(), "limit": limit, "timeout": budget,
                                       **({"target_season": target_season} if target_season is not None else {}),
                                       **({"refresh": True} if refresh is True else {})}, timeout=budget + 2)

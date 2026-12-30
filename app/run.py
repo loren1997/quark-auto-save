@@ -37,7 +37,8 @@ from quark_auto_save import (Quark, Config, MagicRename, TRANSFER_STATE, resourc
                              ambiguous_episodes, download_followups, next_tls_recovery)
 from media_files import (MEDIA_PATTERN, file_size_bytes, is_media_file, is_video_file, largest_video_versions,
                          video_name_matches_task, video_stem)
-from resource_search import search_resources, pansou_server
+from resource_search import search_resources, pansou_server, managed_cloudsaver
+from app.sdk.search_ai import api_key
 from app.sdk.source_monitor import maintain_sources
 from app.sdk.channel_registry import ChannelRegistry
 from app.sdk.source_health import SourceHealth
@@ -380,11 +381,14 @@ def get_data():
         return jsonify({"success": False, "message": "未登录"})
     data = editable_config(Config.read_json(CONFIG_PATH))
     revision = config_revision(data)
+    features = {"cloudsaver": bool(managed_cloudsaver({})), "ai_key": bool(api_key(data)),
+                "ai_env": bool(os.getenv("QAS_OPENROUTER_API_KEY"))}
+    (data.get("source", {}).get("search_ai") or {}).pop("api_key", None)
     del data["webui"]
     data["config_revision"] = revision
     data["api_token"] = get_login_token()
     data["task_plugins_config_default"] = task_plugins_config_default
-    return jsonify({"success": True, "data": data})
+    return jsonify({"success": True, "data": data, "search_features": features})
 
 
 # 更新数据
@@ -417,6 +421,12 @@ def update():
         browser = payload["source"]["telegram_web"]
         if set(browser) - {"enable"} or not isinstance(browser.get("enable", False), bool):
             return jsonify(success=False, message="Telegram Web 配置仅支持启用开关；连接凭据单独保存"), 400
+    if "search_ai" in payload.get("source", {}):
+        ai = payload["source"]["search_ai"]
+        if (set(ai) - {"enable", "api_key", "clear_key"} or type(ai.get("enable", False)) is not bool
+                or type(ai.get("clear_key", False)) is not bool or not isinstance(ai.get("api_key", ""), str)
+                or (ai.get("api_key") and not re.fullmatch(r"[!-~]{12,512}", ai["api_key"]))):
+            return jsonify(success=False, message="请检查 AI 辅助排序开关及密钥格式"), 400
     if "plugins" in payload and (not isinstance(payload["plugins"], dict)
             or any(not isinstance(value, dict) for value in payload["plugins"].values())):
         return jsonify(success=False, message="插件配置格式错误"), 400
@@ -438,6 +448,19 @@ def update():
         for key, value in payload.items():
             if key in allowed_keys:
                 updated[key] = value
+        if "source" in payload:
+            previous = current.get("source", {})
+            if "search_ai" in payload["source"]:
+                ai = updated["source"]["search_ai"]
+                secret = ai.pop("api_key", "") or previous.get("search_ai", {}).get("api_key")
+                if not ai.pop("clear_key", False) and secret:
+                    ai["api_key"] = secret
+                if ai.get("enable") and not api_key(updated):
+                    return jsonify(success=False, message="请填写 OpenRouter 密钥，或关闭 AI 辅助排序"), 400
+            elif "search_ai" in previous:
+                updated["source"]["search_ai"] = previous["search_ai"]
+            if previous.get("cloudsaver", {}).get("managed_initialized") and "cloudsaver" in updated["source"]:
+                updated["source"]["cloudsaver"]["managed_initialized"] = True
         # 自动加入频道已取消；旧页面和历史配置不得重新启用它。
         telegram = (updated.get("source") or {}).get("telegram")
         if isinstance(telegram, dict):
@@ -1260,7 +1283,10 @@ def init():
         config_data.setdefault("discovery", {"savepath": "/cartoon"})
         source = config_data.setdefault("source", {})
         source.setdefault("pansou", {"enable": True, "server": pansou_server({})})
-        source.setdefault("cloudsaver", {"enable": False, "server": "", "username": "", "password": ""})
+        cs = source.setdefault("cloudsaver", {"enable": False, "server": "", "username": "", "password": ""})
+        if not cs.get("managed_initialized") and managed_cloudsaver(cs):
+            cs.update(enable=True, managed_initialized=True)
+        source.setdefault("search_ai", {"enable": False})
         source.setdefault("websearch", {"enable": True})
         source.setdefault("monitor", {"enable": True})
         source['pansou'].setdefault('auto_discover', True)
