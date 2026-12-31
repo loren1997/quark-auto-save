@@ -27,6 +27,59 @@ class MediaRenameDefaultsTests(unittest.TestCase):
                 task = qas.apply_media_rename_defaults(self.task(taskname=title))
                 self.assertEqual(task["replace"], "{TASKNAME} S03E{EXX}.{EXT}")
 
+    def test_new_subscription_uses_dots_and_source_episode_digits(self):
+        task = self.task(taskname="我们生活在南京 (2026)")
+        qas.apply_media_rename_defaults(task, subscription={})
+        self.assertEqual(task["replace"], "{TASKNAME}.S01E{E}.{EXT}")
+        rename = qas.MagicRename()
+        rename.set_taskname(task["taskname"])
+        for source, expected in (
+            ("We Live in Nanjing S01E01 - 第 1 集 - 2160p WEB-DL HDR HQ H265 DTS.mkv", "S01E01.mkv"),
+            ("S01E02 4KHQHDR60FPS-GyWEB.mp4", "S01E02.mp4"),
+            ("S01E03.2026.2160p.YK.HQ.WEB-DL.H265.DV.DTS.mkv", "S01E03.mkv"),
+            ("S01E4.mkv", "S01E4.mkv"),
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(rename.media_name(task["pattern"], task["replace"], source),
+                                 "我们生活在南京 (2026)." + expected)
+        before = copy.deepcopy(task)
+        qas.apply_media_rename_defaults(task)
+        self.assertEqual(task, before)
+
+    def test_tvmaze_alias_without_season_uses_numbered_season_only_on_creation(self):
+        task = self.task(taskname="北派笔记 (2025)", resource_id="tvmaze:99:s2")
+        old = copy.deepcopy(task)
+        qas.apply_media_rename_defaults(task, subscription={})
+        self.assertEqual(task["replace"], "{TASKNAME}.S02E{E}.{EXT}")
+        qas.apply_media_rename_defaults(old)
+        self.assertEqual(old["replace"], "{TASKNAME} S01E{EXX}.{EXT}")
+
+    def test_subscription_notes_distinguish_seasons_from_episodes_and_ranges(self):
+        for entry, season in (({"schedule_note": "周一 第 2 季 第 30 集；第 1 季已完结"}, "02"),
+                              ({"schedule_note": "更新至第 30 集"}, "01"),
+                              ({"episodes": [{"season": 3, "number": 12}], "schedule_note": "第一季回顾"}, "03"),
+                              ({"schedule_note": "第 1 季、第 2 季"}, None),
+                              ({"schedule_note": "第1-2季合集"}, None),
+                              ({"episodes": [{"season": 1}, {"season": 2}]}, None)):
+            with self.subTest(entry=entry):
+                task = self.task(resource_id="bilibili:98765")
+                qas.apply_media_rename_defaults(task, subscription=entry)
+                self.assertEqual(task["replace"], f"{{TASKNAME}}.S{season}E{{E}}.{{EXT}}" if season else "")
+
+    def test_explicit_season_is_never_used_as_an_episode(self):
+        rename = qas.MagicRename()
+        rename.set_taskname("北派笔记")
+        rule = "{TASKNAME}.S02E{E}.{EXT}"
+        for source in ("北派笔记 第 2 季 第 30 集.mkv", "北派笔记 第2季 30.mkv",
+                       "北派笔记 第二季 EP30.mkv", "北派笔记 Season 2 - 30 2160p.mkv"):
+            with self.subTest(source=source):
+                self.assertEqual(rename.media_name(MEDIA_PATTERN, rule, source), "北派笔记.S02E30.mkv")
+        for source in ("北派笔记 第 2 季 4K.mkv", "北派笔记 第2季 2026 2160p.mkv",
+                       "北派笔记 第2季 第1集 第2集.mkv"):
+            self.assertEqual(rename.media_name(MEDIA_PATTERN, rule, source), source)
+        self.assertEqual(rename.media_name(MEDIA_PATTERN, "{TASKNAME}.S01E{E}.{EXT}", "第 2 季 第30集.mkv"),
+                         "北派笔记.S01E30.mkv")
+
     def test_custom_rules_ordinary_tasks_and_ambiguous_seasons_are_preserved(self):
         for changes in ({"resource_id": ""}, {"pattern": r".*\.mkv$"},
                         {"replace": "my-custom-name.mkv"}, {"pattern": "$TV"},

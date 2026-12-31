@@ -827,7 +827,13 @@ def subscribe_discovery_payload(payload):
         "resource_id": entry["id"], "runweek": list(range(1, 8)),
         "addition": deepcopy(task_plugins_config_default),
     })
-    apply_media_rename_defaults(task)
+    if pending is not None:
+        # 手动补充链接时沿用创建待查找订阅时的命名规则。
+        task["pattern"] = pending["task"].get("pattern", MEDIA_PATTERN)
+        task["replace"] = pending["task"].get("replace", "")
+    apply_media_rename_defaults(task, subscription=entry if pending is None else None)
+    if pending is None and not task["replace"]:
+        return jsonify(success=False, message="无法确认唯一季号，请选择单季条目或在任务列表手动指定季号"), 400
     task["addition"].setdefault("aria2", {})["save_path"] = base.strip("/")
     task["addition"]["aria2"]["auto_download"] = auto_download
     if auto_download:

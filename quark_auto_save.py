@@ -656,7 +656,33 @@ TRANSFER_STATE = ("aria2_pending", "aria2_pending_dirs", "aria2_video_sizes",
                   "aria2_pending_upgrades", "aria2_tracking", "aria2_tls_failures", "upgrade_cleanup", "upgrade_pending")
 
 
-def apply_media_rename_defaults(task):
+_SEASON_RANGE = re.compile(r"第\s*[\d零一二三四五六七八九十两]+\s*[-~～至到、]\s*[\d零一二三四五六七八九十两]+\s*季")
+
+
+def _subscription_season(task, entry):
+    """标题未注明季号时，只从所选卡片的排期和标题信息补充，不用集数或网盘文件名猜测。"""
+    match = re.fullmatch(r"tvmaze:[0-9]+:s([1-9][0-9]?)", str(task["resource_id"]))
+    if match:
+        return int(match[1])
+    seasons = {item["season"] for item in entry.get("episodes") or []
+               if isinstance(item, dict) and type(item.get("season")) is int and 1 <= item["season"] <= 99}
+    if seasons:
+        return next(iter(seasons)) if len(seasons) == 1 else None
+    # 排期分号后可能有延期说明，不能把说明中提到的其他季度当作当前季。
+    note = re.split(r"[；;]", entry.get("schedule_note") or "", maxsplit=1)[0]
+    for labels in ((entry.get("title"), entry.get("search_title")), (note,), task.get("search_aliases") or []):
+        for label in labels:
+            if not isinstance(label, str):
+                continue
+            if _SEASON_RANGE.search(label):
+                return None
+            seasons.update(_resource_title_parts(label)[1])
+        if seasons:
+            return next(iter(seasons)) if len(seasons) == 1 else None
+    return 1
+
+
+def apply_media_rename_defaults(task, *, subscription=None):
     if not task.get("resource_id"):
         return task
     title = task.get("taskname", "")
@@ -677,13 +703,19 @@ def apply_media_rename_defaults(task):
             or task.get("pattern") not in (None, "", legacy_pattern, MEDIA_PATTERN)):
         return task
     _, seasons, _ = _resource_title_parts(title)
-    if len(seasons) > 1 or re.search(r"第\s*[\d零一二三四五六七八九十两]+\s*[-~～至到、]\s*[\d零一二三四五六七八九十两]+\s*季", title):
+    if len(seasons) > 1 or _SEASON_RANGE.search(title):
         return task
     season = next(iter(seasons)) if seasons else 1
-    if season < 1:
+    if subscription is not None and not seasons:
+        season = _subscription_season(task, subscription)
+    if season is None or season < 1 or (subscription is not None and season > 99):
         return task
     task["pattern"] = MEDIA_PATTERN
-    task["replace"] = f"{{TASKNAME}} S{season:02d}E{{EXX}}.{{EXT}}"
+    # 新订阅采用点号和原集号。旧配置缺少模板时仍按原来的规则补齐。
+    if subscription is not None:
+        task["replace"] = f"{{TASKNAME}}.S{season:02d}E{{E}}.{{EXT}}"
+    else:
+        task["replace"] = f"{{TASKNAME}} S{season:02d}E{{EXX}}.{{EXT}}"
     return task
 
 
@@ -1274,6 +1306,21 @@ class MagicRename:
         """魔法正则、变量替换"""
         if not replace:
             return file_name
+        if re.fullmatch(r"\{TASKNAME\}\.S\d{2}E\{E\}\.\{EXT\}", replace):
+            # 第 2 季 第 30 集中的 2 不能进入 {E} 的数字兜底。仍按模板指定的季号输出。
+            stem = os.path.splitext(file_name)[0]
+            marker = re.search(_RESOURCE_SEASON_PATTERN, stem, re.I)
+            if marker and not re.match(r"e\d", stem[marker.end():], re.I):
+                numbers = re.findall(r"第\s*(\d{1,3})\s*[集话期]|(?:s\d{1,2}|(?<![a-z]))e(?:p(?:isode)?)?[ ._-]*(\d{1,3})(?!\d)",
+                                     stem, re.I)
+                digits = [chinese or latin for chinese, latin in numbers]
+                if not digits:
+                    bare = re.fullmatch(r"[ ._-]*(\d{1,3})", _resource_release_labels(stem[marker.end():]))
+                    if bare:
+                        digits.append(bare[1])
+                if len({int(value) for value in digits}) != 1 or not int(digits[0]):
+                    return file_name
+                replace = replace.replace("{E}", digits[0])
         if "{EXX}" in replace:
             episode = self._strict_episode(file_name)
             if episode is None:
@@ -2350,7 +2397,11 @@ class Quark:
     def _video_leaf_folders(self, pwd_id, stoken, start_fid, scan, task, aliases=()):
         leaves, visited = [], set()
         deadline = min(time.monotonic() + 25, scan.get("deadline", float("inf")))
-        seasons = _resource_title_parts(task["taskname"])[1] or _resource_rename_seasons(task)
+        title_seasons = _resource_title_parts(task["taskname"])[1]
+        seasons = title_seasons or _resource_rename_seasons(task)
+        # 已选季度的订阅不能因分享里只剩另一季就退回错误目录。手动任务仍可指定输出季号。
+        selected_season = bool(task.get("resource_id") and len(seasons) == 1
+                               and (title_seasons or re.fullmatch(r"tvmaze:\d+:s[1-9]\d?", str(task["resource_id"]))))
 
         def read(fid, depth, first=False):
             if str(fid) in visited or len(visited) >= 32 or depth > 12 or time.monotonic() >= deadline:
@@ -2384,7 +2435,7 @@ class Quark:
             marked = [(_resource_title_parts(item["file_name"])[1], item) for item in children]
             has_target = any(s & seasons for s, _ in marked)
             return [(int(bool(s & seasons)), item) for s, item in marked
-                    if not has_target or not s or s & seasons]
+                    if not s or s & seasons or (not selected_season and not has_target)]
 
         def visit(fid, data, depth, score):
             files = data["list"]
@@ -2430,6 +2481,9 @@ class Quark:
                  any(not isinstance(node, dict) or not node.get("file_name") or not node.get("fid") for node in path)
                  or str(path[-1]["fid"]) != str(start_fid)))):
             scan["limited"] = True
+            return []
+        if selected_season and any(labels and not labels & seasons
+                                   for labels in (_resource_title_parts(node["file_name"])[1] for node in path)):
             return []
         # An indexed link may already point at an archive. Its nested recommendations are outside that range.
         if path and _episode_archive_range(path[-1]["file_name"]):

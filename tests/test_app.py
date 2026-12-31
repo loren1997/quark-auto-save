@@ -296,6 +296,7 @@ class AppIntegrationTests(unittest.TestCase):
         saved = self.saved_config()
         self.assertEqual(saved["tasklist"], [])
         self.assertEqual(len(saved["pending_subscriptions"]), 1)
+        self.assertEqual(saved["pending_subscriptions"][0]["task"]["replace"], "{TASKNAME}.S02E{E}.{EXT}")
         self.assertNotIn("shareurl", saved["pending_subscriptions"][0]["task"])
 
     def test_direct_subscription_rejects_invalid_links_without_network_or_writing(self):
@@ -322,7 +323,7 @@ class AppIntegrationTests(unittest.TestCase):
             self.assertEqual(task["shareurl"], "https://pan.quark.cn/s/abc123?pwd=abcd")
             self.assertEqual(task["resource_id"], self.entry["id"])
             self.assertEqual(task["savepath"], "/cartoon")
-            self.assertEqual(task["replace"], "{TASKNAME} S02E{EXX}.{EXT}")
+            self.assertEqual(task["replace"], "{TASKNAME}.S02E{E}.{EXT}")
             self.assertEqual(task["addition"]["aria2"]["save_path"], "cartoon")
             self.assertEqual(self.saved_config()["tasklist"], [task])
             self.assertNotIn("private-test-token", response.get_data(as_text=True))
@@ -507,6 +508,24 @@ class AppIntegrationTests(unittest.TestCase):
         self.assertTrue(self.subscribe(card["id"]).json["existing"])
         self.find.assert_called_once()
 
+    def test_tvmaze_card_uses_season_two_not_episode_thirty_for_rename(self):
+        from datetime import datetime
+        from sdk import discovery
+
+        now = datetime(2026, 12, 1, tzinfo=discovery.CHINA_TZ)
+        schedule = [{"airdate": "2026-12-01", "season": 2, "number": 30, "_embedded": {
+            "show": {"id": 99, "name": "Bei Pai Bi Ji", "type": "Animation", "premiered": "2025-12-01"}}}]
+        with patch.dict(discovery.TVMAZE_ZH_TITLES, {99: "北派笔记"}):
+            self.get_calendar.return_value = discovery._assemble_calendar(
+                now, {"web:2026-12-01": schedule}, {}, enrich=False)[0]
+            self.get_search_aliases.side_effect = discovery.get_search_aliases
+            card = self.client.get("/api/discovery").json["data"]["days"][1]["donghua"][0]
+            self.assertEqual(card["title"], "北派笔记 第2季")
+            self.assertIn("第2季 第30集", card["schedule_note"])
+            task = self.subscribe(card["id"]).json["data"]
+        self.assertEqual(task["replace"], "{TASKNAME}.S02E{E}.{EXT}")
+        self.assertEqual(self.saved_config()["tasklist"][0]["replace"], task["replace"])
+
     def test_tvmaze_subscription_localizes_a_preview_and_keeps_existing_tasks(self):
         entry = dict(self.entry, id="tvmaze:99:s1", search_title="Original Name", year="2026")
         self.calendar["days"][0]["tv"] = [entry]
@@ -541,15 +560,26 @@ class AppIntegrationTests(unittest.TestCase):
         self.assertEqual(self.find.call_args.args[0]["resource_type"], "anime")
 
     def test_popular_subscription_returns_and_saves_season_episode_rename_rule(self):
-        for title, season in (("测试动漫", "01"), ("测试动漫 第三季", "03"), ("测试动漫 Season 12", "12")):
+        for title, season in (("测试动漫", "01"), ("测试动漫 第 1 季", "01"), ("测试动漫 第 2 季", "02"),
+                              ("测试动漫 第三季", "03"), ("测试动漫 Season 12", "12")):
             with self.subTest(title=title):
-                self.entry["search_title"] = title
+                self.entry.update(title=title, search_title=title)
                 self.write_config()
                 response = self.subscribe()
                 self.assertTrue(response.json["success"])
                 task = response.json["data"]
-                self.assertEqual(task["replace"], f"{{TASKNAME}} S{season}E{{EXX}}.{{EXT}}")
+                self.assertEqual(task["replace"], f"{{TASKNAME}}.S{season}E{{E}}.{{EXT}}")
                 self.assertEqual(self.saved_config()["tasklist"][0]["replace"], task["replace"])
+
+    def test_subscription_uses_schedule_season_and_does_not_save_ambiguous_seasons(self):
+        self.entry.update(title="北派笔记", search_title="北派笔记", schedule_note="第 1 季、第 2 季")
+        response = self.subscribe()
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("季号", response.json["message"])
+        self.assertEqual(self.saved_config()["tasklist"], [])
+        self.find.assert_not_called()
+        self.entry.update(schedule_note="第 2 季 第 30 集")
+        self.assertEqual(self.subscribe().json["data"]["replace"], "{TASKNAME}.S02E{E}.{EXT}")
 
     def test_share_preview_excludes_other_files_even_with_unrestricted_pattern(self):
         files = [{"fid": str(index), "file_name": name, "dir": False,
@@ -723,7 +753,10 @@ class AppIntegrationTests(unittest.TestCase):
     def test_direct_share_can_replace_pending_intent_only_after_validation(self):
         self.find.return_value = {"success": False, "error": "请求超时"}
         self.subscribe()
-        pending = self.saved_config()["pending_subscriptions"]
+        saved = self.saved_config()
+        pending = saved["pending_subscriptions"]
+        pending[0]["task"]["replace"] = "{TASKNAME} S02E{EXX}.{EXT}"
+        web.Config.write_json(self.config_path, saved)
         with patch.object(web.Quark, "verify_resource_link", return_value={"success": False, "error": "作品不匹配"}):
             failed = self.client.post("/api/discovery/subscribe", json={
                 "id": self.entry["id"], "shareurl": "https://pan.quark.cn/s/manual"})
@@ -735,6 +768,7 @@ class AppIntegrationTests(unittest.TestCase):
         self.assertTrue(success.json["success"])
         self.assertEqual(self.saved_config()["pending_subscriptions"], [])
         self.assertEqual(len(self.saved_config()["tasklist"]), 1)
+        self.assertEqual(self.saved_config()["tasklist"][0]["replace"], pending[0]["task"]["replace"])
 
     def test_cancelling_pending_during_manual_verification_does_not_recreate_it(self):
         self.find.return_value = {"success": False, "error": "请求超时"}

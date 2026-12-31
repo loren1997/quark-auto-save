@@ -131,6 +131,22 @@ class DescriptionResourceTests(unittest.TestCase):
         with patch.object(self.q, "get_detail", side_effect=lambda _p, _s, fid, **kw: tree[fid]):
             self.assertEqual(self.find()["candidate"]["pdir_fid"], d)
 
+    def test_subscription_rejects_wrong_season_directory_and_deep_link(self):
+        task = dict(self.task, taskname="北派笔记 第 2 季", resource_id="tvmaze:99:s2",
+                    replace="{TASKNAME}.S02E{E}.{EXT}")
+        first, second = "a" * 32, "b" * 32
+        tree = {0: listing(folder(first, "第 1 季")),
+                first: listing(video("01.mkv"), full_path=[folder(first, "第 1 季")]),
+                second: listing(video("30.mkv"), full_path=[folder(second, "第 2 季")])}
+        with patch.object(self.q, "get_detail", side_effect=lambda _p, _s, fid, **kw: tree[fid]):
+            def selected(parent):
+                return [fid for fid, _ in self.q._video_leaf_folders("fixture", "opaque", parent, {}, task)]
+            self.assertEqual(selected(0), [])
+            self.assertEqual(selected(first), [])
+            tree[0] = listing(folder(first, "第 1 季"), folder(second, "第 2 季"))
+            self.assertEqual(selected(0), [second])
+            self.assertEqual(selected(second), [second])
+
     def test_deep_link_must_have_authentic_complete_path_and_preserves_anonymous_names(self):
         self.task["taskname"] = "诛仙(2022)"
         fid = "b" * 32

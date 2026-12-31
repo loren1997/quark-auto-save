@@ -977,8 +977,10 @@ class Aria2:
             attempt = entry.get("attempt", 0) if isinstance(entry, dict) else 0
             # 旧队列可能来自不识别发布标签的版本。只挡住尚未提交的裸集号，不干扰已提交的断点。
             template = task.get("replace") or ""
+            subscription_template = task.get("resource_id") and re.fullmatch(
+                r"\{TASKNAME\}\.S\d{2}E\{E\}\.\{EXT\}", template)
             if (stem and not attempt and not (isinstance(entry, dict) and entry.get("stage"))
-                    and "{TASKNAME}" in template and "{EXX}" in template
+                    and "{TASKNAME}" in template and ("{EXX}" in template or subscription_template)
                     and re.match(r"^\s*S\d{1,2}E\d+", name, re.I)
                     and not video_name_matches_task(task.get("taskname", ""), name)):
                 print(f"Aria2下载: 重命名未完成，暂不提交无片名视频 {name}")

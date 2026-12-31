@@ -394,15 +394,17 @@ class Aria2TlsRecoveryTests(unittest.TestCase):
 
     def test_unrenamed_legacy_queue_is_held_before_direct_or_aria_submission(self):
         self.prepare_direct()
-        self.task["replace"] = "{TASKNAME} S01E{EXX}.{EXT}"
         raw = "/cartoon/S01E02 4KHQHDR60FPS-GyWEB.mp4"
-        self.task["aria2_pending"] = {"file108": {"path": raw, "size": 100}}
-        self.plugin.run(self.task, account=self.account)
-        self.account.download.assert_not_called()
-        self.plugin.add_uri.assert_not_called()
-        self.assertNotIn("aria2_tls_failures", self.task)
-        self.assertIn("无片名视频", self.output.getvalue())
-        self.assertEqual(self.task["aria2_pending"]["file108"]["path"], raw)
+        for rule, resource in (("{TASKNAME} S01E{EXX}.{EXT}", ""), ("{TASKNAME}.S02E{E}.{EXT}", "tvmaze:99:s2")):
+            with self.subTest(rule=rule):
+                task = dict(self.task, replace=rule, resource_id=resource,
+                            aria2_pending={"file108": {"path": raw, "size": 100}})
+                self.plugin.run(task, account=self.account)
+                self.account.download.assert_not_called()
+                self.plugin.add_uri.assert_not_called()
+                self.assertNotIn("aria2_tls_failures", task)
+                self.assertIn("无片名视频", self.output.getvalue())
+                self.assertEqual(task["aria2_pending"]["file108"]["path"], raw)
 
     def test_direct_new_transfer_queues_once_without_aria_or_storing_credentials(self):
         self.prepare_direct()
