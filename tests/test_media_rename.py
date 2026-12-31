@@ -70,6 +70,28 @@ class MediaRenameTests(unittest.TestCase):
                 self.assertEqual(self.rename.media_name(self.pattern, "{TASKNAME} S01E{EXX}.{EXT}", source),
                                  "我们生活在南京 (2026) S01E02.mkv")
 
+    def test_release_year_frame_rate_and_dts_channels_are_not_episodes(self):
+        self.rename.set_taskname("梦响年代 (2026)")
+        template = "{TASKNAME} S01E{EXX}.{EXT}"
+        suffix = ".2026.2160p.60fps.HQ.WEB-DL.H265.10bit.DTS.5.1"
+        for source in (f"S01E01{suffix}.mkv", "S01E1.1080p.23.976fps.WEB-DL.H.264.DTS5.1.mkv"):
+            with self.subTest(source=source):
+                self.assertEqual(self.rename.media_name(self.pattern, template, source), "梦响年代 (2026) S01E01.mkv")
+        for source in (f"S01E01-E02{suffix}.mkv", f"S01E01{suffix}-E02.mkv",
+                       f"S01E01{suffix}.Unknown.mkv", f"预告{suffix}.mkv"):
+            with self.subTest(source=source):
+                self.assertEqual(self.rename.media_name(self.pattern, template, source), source)
+
+    def test_date_prefix_does_not_replace_episode_with_month_or_a_date_range(self):
+        self.rename.set_taskname("第一序列 第二季 (2026)")
+        for variable, expected in (("{EXX}", "04"), ("{E}", "4")):
+            template = "{TASKNAME} S02E" + variable + ".{EXT}"
+            self.assertEqual(self.rename.media_name(self.pattern, template, "12.31-4.mp4"),
+                             f"第一序列 第二季 (2026) S02E{expected}.mp4")
+            for source in ("12.01-04.mp4", "12.01-1.mp4", "02.30-4.mp4", "12.31-0.mp4"):
+                with self.subTest(source=source, variable=variable):
+                    self.assertEqual(self.rename.media_name(self.pattern, template, source), source)
+
     def test_missing_ambiguous_or_multiple_episodes_keep_original(self):
         for source in ("[10月] 与暗黑召唤师秘密恋爱中.mp4", "3月的狮子.mp4", "复仇者联盟 2.mp4",
                        "作品 2026.mp4", "1080p.mp4", "2026.mp4", "作品 00.mp4", "01-02.mp4",

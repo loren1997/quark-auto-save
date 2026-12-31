@@ -215,9 +215,11 @@ def resource_description_matches(task, candidate, aliases):
 _RESOURCE_SEASON_PATTERN = r"第\s*([\d零一二三四五六七八九十两]+)\s*[季部]|\bseason\s*(\d{1,2})\b|(?<![a-z])s(\d{1,2})(?=e\d|\b)"
 _RESOURCE_CHINESE_CONVERTER = OpenCC("t2s")
 _RESOURCE_RELEASE_SUFFIX = re.compile(
-    r"[ ._-]+(?:2160p|1080p|720p|4k)[ ._-]+(?:WEB[- .]?DL|WEBRIP|BDRIP|BLURAY)"
+    r"[ ._-]+(?:2160p|1080p|720p|4k)(?:[ ._-]+\d{1,3}(?:\.\d{1,3})?fps)?"
+    r"(?:[ ._-]+HQ)?[ ._-]+(?:WEB[- .]?DL|WEBRIP|BDRIP|BLURAY)"
     r"[ ._-]+(?:HEVC|AVC|[hx]\.?26[45])"
-    r"(?:[ ._-]+(?:(?:DDP?|E?AC3|AAC)(?:[1257]\.[01])?|FLAC|[2-9]Audios|10bit|8bit|HDR10|HDR|SDR|DV|CHS|CHT|ENG)){0,8}"
+    r"(?:[ ._-]+(?:(?:DDP?|E?AC3|AAC|DTS)(?:[ ._-]?[1257]\.[01])?|FLAC|[2-9]Audios|"
+    r"10bit|8bit|HDR10|HDR|SDR|DV|CHS|CHT|ENG)){0,8}"
     r"(?:-(?P<group>[A-Za-z][A-Za-z0-9]{1,31}))?\s*$", re.I,
 )
 
@@ -226,7 +228,8 @@ def _resource_release_suffix(value):
     """只识别完整的分辨率/来源/编码尾缀，不截断片名或未知标签。"""
     match = _RESOURCE_RELEASE_SUFFIX.search(value)
     group = (match.group("group") or "") if match else ""
-    if not match or re.search(_RESOURCE_SEASON_PATTERN, group, re.I) or re.search(r"(?:19|20)\d{2}", group):
+    if (not match or re.search(_RESOURCE_SEASON_PATTERN, group, re.I)
+            or re.search(r"(?:19|20)\d{2}|^EP?\d", group, re.I)):
         return value
     return value[:match.start()].rstrip()
 
@@ -342,8 +345,20 @@ def ambiguous_episodes(files):
     return {s for s in repeated if str(int(s) - 1) not in stems and str(int(s) + 1) not in stems}
 
 
+def _strip_episode_date(stem):
+    """仅处理独立的月.日-集号。无效日期或可能的同月日期区间不提供集号。"""
+    match = re.fullmatch(r"([0-9]{1,2})\.([0-9]{2})-([0-9]{1,2})", stem)
+    if not match:
+        return stem
+    try:
+        date = datetime(2000, int(match[1]), int(match[2]))
+    except ValueError:
+        return ""
+    return match[3] if 0 < int(match[3]) < date.day else ""
+
+
 def _episode_stem(filename):
-    stem = _resource_release_labels(os.path.splitext(filename)[0])
+    stem = _resource_release_labels(_strip_episode_date(os.path.splitext(filename)[0]))
     # 仅在明确的季集号后剥离整串技术标签。裸数字、第二个集号和未知后缀留给严格判断。
     stem = re.sub(
         r"(s\d{1,2}e\d{1,3})(?:[ ._-]+(?:4k|2160p|1080p|720p|hdr(?:10\+?)?|sdr|dv|"
@@ -846,7 +861,7 @@ class Config:
     def restore_transfer_state(tasks, saved_tasks):
         for task in tasks:
             matches = [saved for saved in saved_tasks if all(saved.get(key) == task.get(key)
-                       for key in ("taskname", "shareurl", "savepath"))]
+                       for key in ("taskname", "shareurl", "savepath", "resource_id"))]
             saved = matches[0] if len(matches) == 1 else {}
             for field in TRANSFER_STATE:
                 task.pop(field, None)
@@ -857,7 +872,8 @@ class Config:
         matches = [task for task in config_data.get("tasklist", []) if all(
             task.get(key) == original.get(key) for key in ("taskname", "shareurl", "savepath")
         )]
-        if len(matches) != 1:
+        if (len(matches) != 1 or updated.get("taskname") != original.get("taskname")
+                or not (matches[0].get("resource_id") == original.get("resource_id") == updated.get("resource_id"))):
             return False
         fields = ("shareurl", "shareurl_ban", "startfid", "repair_history", "search_aliases", "addition",
                   "pattern", "replace", "savepath", "rename_pending", *TRANSFER_STATE)
@@ -867,30 +883,35 @@ class Config:
 
     def merge_runtime_state(current, original, updated):
         originals = original.get("tasklist", [])
+        groups = (originals, updated.get("tasklist", []), current.get("tasklist", []))
         for task in originals:
             identity = ("taskname", "shareurl", "savepath")
             if sum(all(other.get(key) == task.get(key) for key in identity) for other in originals) != 1:
                 continue
             matches = [other for other in updated.get("tasklist", []) if all(
                 other.get(key) == task.get(key) for key in identity)]
-            if not matches and task.get("resource_id"):
-                resource_id = task["resource_id"]
-                groups = (originals, updated.get("tasklist", []), current.get("tasklist", []))
-                if any(sum(other.get("resource_id") == resource_id for other in tasks) != 1 for tasks in groups):
-                    continue
-                matches = [other for other in updated.get("tasklist", []) if other.get("resource_id") == resource_id]
             if not matches:
-                # 自动换源会改变 shareurl；仅作品名和保存路径唯一时允许配对。
-                pair = ("taskname", "savepath")
-                if sum(all(other.get(key) == task.get(key) for key in pair) for other in originals) != 1:
-                    continue
-                matches = [other for other in updated.get("tasklist", []) if all(
-                    other.get(key) == task.get(key) for key in pair)]
+                # 复制订阅可能保留相同的 resource_id。只换源时先按三份配置中均唯一的片名和路径配对。
+                def same_path(other):
+                    return other.get("taskname") == task.get("taskname") and other.get("savepath") == task.get("savepath")
+
+                if all(sum(map(same_path, tasks)) == 1 for tasks in groups):
+                    matches = [other for other in groups[1] if same_path(other)]
+                elif task.get("resource_id"):
+                    # 同时迁移保存目录时，资源编号仍须在三份配置中均唯一。
+                    resource_id = task["resource_id"]
+                    if all(sum(other.get("resource_id") == resource_id for other in tasks) == 1 for tasks in groups):
+                        matches = [other for other in groups[1] if other.get("resource_id") == resource_id]
             if len(matches) == 1:
                 Config.merge_task_state(current, task, matches[0])
         Config._merge_changes(current, {"plugins": original["plugins"]} if "plugins" in original else {},
                              {"plugins": updated["plugins"]} if "plugins" in updated else {})
         return current
+
+    def tracked_gids(tasks):
+        return {record["gid"] for task in tasks for field in ("aria2_tracking", "aria2_pending_upgrades")
+                if isinstance(task.get(field), dict) for record in task[field].values()
+                if isinstance(record, dict) and isinstance(record.get("gid"), str) and record["gid"]}
 
     # 读取CK
     def get_cookies(cookie_val):
@@ -1122,10 +1143,15 @@ class MagicRename:
                 if p_list and isinstance(p_list, list):
                     source_name = file_name
                     if key == "{E}":
+                        stem, extension = os.path.splitext(file_name)
+                        stem = _strip_episode_date(stem)
+                        if not stem:
+                            return file_name
+                        source_name = stem + extension
                         # 发布月份不是集号；只去掉明确的开头月份标签。
                         source_name = re.sub(
                             r"^\s*(?:[\[【](?:0?[1-9]|1[0-2])月(?:新番)?[\]】]\s*)+",
-                            "", file_name,
+                            "", source_name,
                         )
                     for p in p_list:
                         match = re.search(p, source_name)
@@ -4112,6 +4138,13 @@ def main():
             latest = Config.read_json(config_path)
             Config.merge_runtime_state(latest, original_config, CONFIG_DATA)
             Config.write_json(config_path, latest)
+            if accounts[0].is_active:
+                before = originals if tasklist_from_env else original_config.get("tasklist", [])
+                submitted = Config.tracked_gids(tasklist_from_env or CONFIG_DATA.get("tasklist", [])) - Config.tracked_gids(before)
+                missing = submitted - Config.tracked_gids(latest.get("tasklist", []))
+                if missing:
+                    print(f"Aria2下载: {len(missing)} 个新下载的跟踪记录保存失败，任务可能未保存、已变更或重复。"
+                          "请保留 Aria2 记录和临时文件，按本次提交的 GID 核对，避免重复下载")
             CONFIG_DATA = latest
 
     report_progress("finish")

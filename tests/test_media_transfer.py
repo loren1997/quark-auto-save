@@ -139,6 +139,17 @@ class MediaTransferTests(unittest.TestCase):
         self.assertEqual({node.data["fid"]: node.data["path"] for node in tree.all_nodes() if not node.is_root()},
                          {fid: f"/cartoon/{name}" for fid, name in expected.items()})
 
+    def test_web_release_download_tree_uses_the_task_name_instead_of_raw_tags(self):
+        self.task.update(taskname="梦响年代 (2026)", resource_id="tv:example",
+                         resource_type="tv", pattern=qas.MEDIA_PATTERN)
+        self.source[""] = [file(n, f"S01E{n}.2026.2160p.60fps.HQ.WEB-DL.H265.10bit.DTS.5.1.mkv")
+                           for n in ("01", "02", "03")]
+        tree = self.account.do_save_task(self.task, original_only=True)
+        expected = {f"saved-{n}": f"梦响年代 (2026) S01E{n}.mkv" for n in ("01", "02", "03")}
+        self.assertEqual({item["fid"]: item["file_name"] for item in self.target}, expected)
+        self.assertEqual({node.data["fid"]: node.data["path"] for node in tree.all_nodes() if not node.is_root()},
+                         {fid: f"/cartoon/{name}" for fid, name in expected.items()})
+
     def test_subtitles_only_are_not_saved_and_trigger_new_resource_lookup(self):
         self.source[""] = [file("s", "01.srt"), file("txt", "说明.txt")]
         with patch.object(self.account, "repair_share", return_value=None) as repair:

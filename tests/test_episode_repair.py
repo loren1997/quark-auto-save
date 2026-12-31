@@ -179,6 +179,17 @@ class EpisodeRepairTests(unittest.TestCase):
                       video("S01E02_4K_HDR_60fps.mkv", "second")]
         self.assertEqual(qas._episode_repair_files(task, candidates, {2}), {"second": 2})
 
+    def test_extended_web_release_and_date_prefix_use_the_verified_episode(self):
+        task = {**self.task, "taskname": "梦响年代 (2026)", "replace": "{TASKNAME} S01E{EXX}.{EXT}"}
+        suffix = ".2026.2160p.60fps.HQ.WEB-DL.H265.10bit.DTS.5.1.mkv"
+        files = [video(f"S01E{n:02d}{suffix}", str(n)) for n in (1, 2, 3)]
+        files.insert(0, video("S02E02" + suffix, "wrong-season"))
+        self.assertEqual(qas._last_video_episode(task, files), 3)
+        self.assertEqual(qas._episode_repair_files(task, files, {2}), {"2": 2})
+        task.update(taskname="第一序列 第二季 (2026)", replace="{TASKNAME} S02E{EXX}.{EXT}")
+        files = [video("12.01-04.mp4", "range"), video("12.31-4.mp4", "four")]
+        self.assertEqual(qas._episode_repair_files(task, files, {4}), {"four": 4})
+
     def test_candidate_without_missing_episode_does_not_prevent_later_match(self):
         candidates = [self.candidate("without"), self.candidate("with")]
         def detail(share, *_args, **_kwargs):

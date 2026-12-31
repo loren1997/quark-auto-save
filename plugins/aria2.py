@@ -244,7 +244,23 @@ class Aria2:
 
     @staticmethod
     def _output_name(record):
+        # 修复已提交任务的成品名时，Aria2 仍持有原来的暂存文件和断点。
+        if "partial_source" in record:
+            source = record["partial_source"]
+            if (record.get("partial") is not True or "stage" in record or not isinstance(source, str)
+                    or re.search(r"[\\/:\x00-\x1f]", source) or not _video_stem(source)
+                    or Path(source).suffix.casefold() != Path(record["name"]).suffix.casefold()):
+                raise ValueError("原暂存文件名无效")
+            return source + ".qas.part"
         return record.get("stage") or record["name"] + (".qas.part" if record.get("partial") else "")
+
+    def _publication_temp(self, folder, record):
+        temp = folder / self._output_name(record)
+        if "partial_source" in record:
+            if (self._local_versions(folder, record["partial_source"], publishing=True)
+                    or os.path.lexists(folder / (record["name"] + ".qas.part"))):
+                raise ValueError("原暂存文件仍在使用或已有同名视频")
+        return temp
 
     @staticmethod
     def _tls_retryable(receipt):
@@ -507,15 +523,17 @@ class Aria2:
             raise ValueError("已有其他同集记录")
         if folder is None or not folder.is_dir():
             raise ValueError("共享下载目录不可用")
-        temp = folder / (name + ".qas.part")
+        temp = self._publication_temp(folder, record)
 
         def check_file():
-            if folder.resolve(strict=True) != folder or self._local_versions(folder, name, publishing=True):
+            if (folder.resolve(strict=True) != folder or self._publication_temp(folder, record) != temp
+                    or self._local_versions(folder, name, publishing=True)):
                 raise ValueError("下载目录已变化或已有同名视频")
             return self._partial_identity(temp.lstat(), size)
 
         identity = check_file()
-        if self._queue_conflict(record["dir"], stem, gid):
+        stems = {stem, _video_stem(record.get("partial_source", name))}
+        if any(self._queue_conflict(record["dir"], item, gid) for item in stems):
             raise ValueError("下载器队列存在冲突或无法核对")
         print(f"Aria2下载: 下载记录已失效，正在校验暂存文件 MD5 {name}", flush=True)
         flags = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -540,7 +558,7 @@ class Aria2:
                     raise ValueError("校验期间暂存文件已变化")
         # 大文件计算摘要期间，可能又有人提交、取消或改写了同集文件。
         reply = self._make_rpc_request("aria2.tellStatus", [gid, ["status"]])
-        if not self._missing_gid(reply, gid) or self._queue_conflict(record["dir"], stem, gid):
+        if not self._missing_gid(reply, gid) or any(self._queue_conflict(record["dir"], item, gid) for item in stems):
             raise ValueError("校验后无法确认下载器状态")
         if check_file() != identity:
             raise ValueError("校验后暂存文件已变化")
@@ -553,7 +571,7 @@ class Aria2:
         name = record["name"]
         if folder is None or not folder.is_dir():
             raise ValueError("共享下载目录不可用")
-        temp, target = folder / self._output_name(record), folder / name
+        temp, target = self._publication_temp(folder, record), folder / name
         files = status.get("files") or []
         if (len(files) != 1 or not record.get("size") or size != record["size"]
                 or file_size_bytes(status.get("completedLength")) != size

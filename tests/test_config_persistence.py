@@ -133,6 +133,78 @@ class ConfigPersistenceTests(unittest.TestCase):
                 Config.merge_runtime_state(current, original, updated)
                 self.assertEqual(current, expected)
 
+    def test_manual_switch_keeps_tracking_for_copied_subscription_after_reorder(self):
+        first = dict(task("我们生活在南京 (2026)"), resource_id="tv:42", savepath="/cartoon",
+                     aria2_tracking={"before": {"gid": "keep"}})
+        second = dict(task("梦响年代 (2026)"), resource_id="tv:42", savepath="/cartoon", runweek=[4])
+        initial = {"tasklist": [first, second], "cookie": "fixture", "download_defaults_version": 1}
+        Config.write_json(self.path, initial)
+        submitted = {str(i): {"gid": f"{i:016x}", "partial": True} for i in range(1, 4)}
+
+        def switch(account, tasks, *, latest):
+            self.assertTrue(latest)
+            self.assertNotIn("aria2_tracking", tasks[0])
+            tasks[0].update(shareurl="https://pan.quark.cn/s/new", aria2_tracking=submitted)
+            current = Config.read_json(self.path)
+            current["tasklist"].reverse()
+            current["tasklist"][0]["replace"] = "用户的新规则"
+            Config.write_json(self.path, current)
+
+        request = {key: value for key, value in second.items() if key != "runweek"}
+        with patch.object(sys, "argv", ["quark_auto_save.py", str(self.path)]), \
+                patch.dict(os.environ, {"TASKLIST": json.dumps([request]), "QAS_MANUAL_RUN": "1"}, clear=True), \
+                patch.object(runner, "CONFIG_DATA", {}), patch.object(runner, "NOTIFYS", []), \
+                patch.object(runner, "Quark"), patch.object(runner, "verify_account"), \
+                patch.object(runner, "do_save", side_effect=switch), patch("builtins.print") as output:
+            runner.main()
+        saved, other = Config.read_json(self.path)["tasklist"]
+        self.assertEqual(saved["shareurl"], "https://pan.quark.cn/s/new")
+        self.assertEqual(saved["aria2_tracking"], submitted)
+        self.assertEqual(saved["replace"], "用户的新规则")
+        self.assertEqual(saved["runweek"], [4])
+        self.assertEqual((other["shareurl"], other["aria2_tracking"]), (first["shareurl"], first["aria2_tracking"]))
+        self.assertNotIn("跟踪记录保存失败", str(output.call_args_list))
+
+    def test_duplicate_resource_switch_requires_unique_title_path_and_unchanged_identity(self):
+        a = dict(task("甲"), resource_id="tv:42", savepath="/cartoon")
+        b = dict(task("乙"), resource_id="tv:42", savepath="/cartoon")
+        for conflict in ("original", "updated", "current", "new_resource", "edited_link"):
+            with self.subTest(conflict=conflict):
+                original = {"tasklist": [deepcopy(a), deepcopy(b)]}
+                updated, current = deepcopy(original), deepcopy(original)
+                updated["tasklist"][1].update(shareurl="changed", aria2_tracking={"fid": {"gid": "test"}})
+                if conflict == "new_resource":
+                    current["tasklist"][1]["resource_id"] = "tv:88"
+                elif conflict == "edited_link":
+                    current["tasklist"][1]["shareurl"] = "user-edited"
+                else:
+                    group = {"original": original, "updated": updated, "current": current}[conflict]
+                    group["tasklist"].append(dict(b, shareurl="another"))
+                expected = deepcopy(current)
+                Config.merge_runtime_state(current, original, updated)
+                self.assertEqual(current, expected)
+
+    def test_unsaved_identity_cannot_claim_tracking_and_logs_missing_new_submissions(self):
+        saved = dict(task(), resource_id="tv:42", aria2_tracking={"old": {"gid": "keep"}})
+        initial = {"tasklist": [saved], "cookie": "fixture", "download_defaults_version": 1}
+        Config.write_json(self.path, initial)
+        temporary = dict(saved, resource_id="other", aria2_tracking={"fake": {"gid": "from-ui"}})
+
+        def submit(account, tasks, *, latest):
+            self.assertNotIn("aria2_tracking", tasks[0])
+            tasks[0].update(shareurl="switched", aria2_tracking={"new": {"gid": "test"}})
+
+        with patch.object(sys, "argv", ["quark_auto_save.py", str(self.path)]), \
+                patch.dict(os.environ, {"TASKLIST": json.dumps([temporary]), "QAS_MANUAL_RUN": "1"}, clear=True), \
+                patch.object(runner, "CONFIG_DATA", {}), patch.object(runner, "NOTIFYS", []), \
+                patch.object(runner, "Quark"), patch.object(runner, "verify_account"), \
+                patch.object(runner, "do_save", side_effect=submit), patch("builtins.print") as output:
+            runner.main()
+        current = Config.read_json(self.path)["tasklist"][0]
+        self.assertEqual(current["shareurl"], saved["shareurl"])
+        self.assertEqual(current["aria2_tracking"], saved["aria2_tracking"])
+        self.assertIn("1 个新下载的跟踪记录保存失败", str(output.call_args_list))
+
     def test_client_cannot_inject_or_erase_transfer_receipts_and_cleanup(self):
         task = {"taskname": "测试", "shareurl": "one", "savepath": "/cartoon"}
         new = dict(task, aria2_tracking={"fid": {"gid": "real"}}, upgrade_cleanup={"123": "owned"},

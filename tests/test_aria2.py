@@ -55,6 +55,45 @@ class Aria2MissingPartialTests(unittest.TestCase):
         self.part.write_bytes(self.content)
         return self.task["aria2_tracking"]["file04"]
 
+    def test_inflight_rename_publishes_only_completed_original_partial(self):
+        record = self.submit()
+        record["partial_source"] = "S01E04.2026.2160p.60fps.HQ.WEB-DL.H265.10bit.DTS.5.1.mkv"
+        original = self.folder / (record["partial_source"] + ".qas.part")
+        self.part.rename(original)
+        size = str(len(self.content))
+        status = {"status": "active", "completedLength": size, "totalLength": size,
+                  "files": [{"path": "/downloads/cartoon/" + original.name, "completedLength": size}]}
+        self.plugin._make_rpc_request.side_effect = lambda method, params: (
+            {"result": status} if method == "aria2.tellStatus" else {"result": []})
+        self.plugin.run(self.task, account=self.account)
+        self.assertTrue(original.exists())
+        self.assertFalse(self.target.exists())
+        status["status"] = "complete"
+        control = Path(str(original) + ".aria2")
+        control.touch()
+        self.plugin.run(self.task, account=self.account)
+        self.assertFalse(self.target.exists())
+        control.unlink()
+        self.plugin.run(self.task, account=self.account)
+        self.assertEqual(self.target.read_bytes(), self.content)
+        self.assertFalse(original.exists())
+        self.assertEqual(self.task["aria2_video_sizes"][self.key]["gid"], self.gid)
+        self.plugin.add_uri.assert_called_once()
+
+    def test_inflight_rename_missing_gid_still_requires_verified_source(self):
+        record = self.submit()
+        record["partial_source"] = "S01E04_4K_HDR_60fps.mkv"
+        self.part.rename(self.folder / (record["partial_source"] + ".qas.part"))
+        self.plugin.run(self.task, account=self.account)
+        self.assertEqual(self.target.read_bytes(), self.content)
+        self.assertIn("MD5 校验通过", self.output.getvalue())
+
+    def test_inflight_rename_rejects_non_media_and_paths(self):
+        record = self.submit()
+        for source in ("../odd.mkv", r"dir\odd.mkv", "/odd.mkv", "odd.mp4", "a.txt", None):
+            with self.subTest(source=source), self.assertRaises(ValueError):
+                self.plugin._output_name(dict(record, partial_source=source))
+
     def test_missing_gid_publishes_only_after_full_digest_without_redownloading(self):
         record = self.submit()
         self.assertEqual(record["md5"], self.md5)
