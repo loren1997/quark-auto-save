@@ -517,7 +517,7 @@
             </div>
             <div class="collapse ml-3" id="collapse_search_ai">
               <label><input id="ai-enabled" type="checkbox" v-model="formData.source.search_ai.enable"> 使用 OpenRouter 免费模型为候选排序</label>
-              <p class="small text-muted mb-1">启用后将搜索词、季数和最多 24 条精简标题发送到 OpenRouter 及模型提供方。首选模型限流时自动切换免费模型，比较前 3 个不同标题。账号限流或超时则沿用原排序。仅调整候选顺序，仍需通过本地标题匹配和夸克验证。</p>
+              <p class="small text-muted mb-1">启用后将搜索词、季数、作品类型、年份和最多 24 条精简标题发送到 OpenRouter 及模型提供方。首选模型限流时自动切换免费模型，比较前 3 个不同标题。账号限流或超时则沿用原排序。仅调整候选顺序，仍需通过本地标题匹配和夸克验证。</p>
               <p class="small text-muted">无需启用此选项也可在搜索建议中使用“网页 AI 排序”。请手动将提示词粘贴到 ChatGPT 或 Gemini，再将回复粘贴回来。</p>
               <label for="ai-search-key">OpenRouter API 密钥</label>
               <a class="small ml-2" href="https://openrouter.ai/keys" rel="noopener noreferrer" target="_blank">获取密钥</a>
@@ -679,7 +679,7 @@
                   <button type="button" class="btn btn-outline-primary" :disabled="!!subscribing || !discoveryShareUrl.trim()" @click="subscribeDiscovery(discoveryFailedItem, discoveryShareUrl)">{{ subscribing ? '正在验证…' : '验证链接并订阅' }}</button>
                 </div>
               </div>
-              <small class="text-muted">直接验证分享内的视频、片名、季度和年份，通过后按当前设置转存。</small>
+              <small class="text-muted">直接验证分享内的视频、片名、作品类型、季度和年份，通过后按当前设置转存。</small>
             </div>
             <details v-if="calendar.warnings.length || discoveryLoadError" class="small text-muted my-2" aria-label="排期来源提示">
               <summary>排期来源提示（{{ calendar.warnings.length + (discoveryLoadError ? 1 : 0) }}）</summary>
@@ -821,7 +821,7 @@
                           </div>
                         </div>
                         <div class="input-group-append" title="深度搜索">
-                          <button class="btn btn-primary" type="button" @click="searchSuggestions(index, task.taskname)">
+                          <button class="btn btn-primary" type="button" @click="searchSuggestions(index)">
                             <i v-if="smart_param.isSearching && smart_param.index === index" class="spinner-border spinner-border-sm" role="status" aria-hidden="true"></i>
                             <i v-else class="bi bi-search-heart"></i>
                           </button>
@@ -830,6 +830,18 @@
                           </div>
                         </div>
                       </div>
+                    </div>
+                  </div>
+                  <div class="form-group row">
+                    <label class="col-sm-2 col-form-label" :for="'resource-type-' + index">作品类型</label>
+                    <div class="col-sm-10">
+                      <select class="form-control" :id="'resource-type-' + index" name="resource_type[]"
+                              :value="task.resource_type || ''" @change="changeResourceType(index, task, $event.target.value)">
+                        <option value="">自动识别</option>
+                        <option value="anime">动漫</option>
+                        <option value="tv">电视剧</option>
+                      </select>
+                      <small class="form-text text-muted">有同名版本时，请指定类型，并在任务名称中注明年份，例如「片名 (2026)」。</small>
                     </div>
                   </div>
                   <div class="form-group row" title="支持子目录链接，Web端打开分享点入目录，复制浏览器的URL即可；支持带提取码链接，说明见Wiki">
@@ -1052,7 +1064,7 @@
           </div>
           <div class="modal-footer" v-if="fileSelect.selectDir && !fileSelect.previewRegex">
             <span>{{ fileSelect.selectShare ? '转存：' : '保存到：' }}</span>
-            <button type="button" class="btn btn-primary btn-sm" @click="selectCurrentFolder()">当前文件夹</button>
+            <button type="button" class="btn btn-primary btn-sm" :disabled="fileSelect.selectShare && (modalLoading || !!fileSelect.error)" @click="selectCurrentFolder()">当前文件夹</button>
             <button type="button" class="btn btn-primary btn-sm" v-if="!fileSelect.selectShare" @click="selectCurrentFolder(true)">当前文件夹<span class="badge badge-light" v-if="fileSelect.index<this.formData.tasklist.length">/{{ formData.tasklist[fileSelect.index].taskname }}</span></button>
           </div>
         </div>
@@ -1468,7 +1480,8 @@
           const year = item.year || item.premiere_year;
           const title = year && !/[(（]\s*(?:18|19|20)\d{2}\s*[)）]/.test(item.search_title)
             ? `${item.search_title} (${year})` : item.search_title;
-          return this.formData.tasklist.some(task => task.resource_id === item.id || task.taskname === title);
+          return this.formData.tasklist.some(task => task.resource_id === item.id ||
+            (task.taskname === title && (!task.resource_type || task.resource_type === this.discoveryKind)));
         },
         discoveryRun(item) {
           return this.runs.find(run => run.discovery_id === item.id && this.isRunActive(run));
@@ -1914,10 +1927,26 @@
             this.smart_param.savepath = undefined;
           }
         },
+        changeResourceType(index, task, value) {
+          this.resetSuggestions(index);
+          if (value) this.$set(task, 'resource_type', value);
+          else this.$delete(task, 'resource_type');
+          this.$delete(task, 'version_guard');
+        },
+        taskVersion(task) {
+          const marker = /[(（]\s*((?:18|19|20)\d{2})\s*[)）]/;
+          const year = task.taskname.match(marker)?.[1];
+          return {
+            q: task.taskname.replace(marker, '').trim(),
+            resource_type: task.resource_type,
+            year: task.version_guard?.year || (year === task.discovery_premiere_year ? undefined : year)
+          };
+        },
         changeTaskname(index, task) {
+          this.$delete(task, 'version_guard');
           this.resetSuggestions(index);
           this.smart_param.searchTimer = setTimeout(() => {
-            this.searchSuggestions(index, task.taskname, 0);
+            this.searchSuggestions(index, 0);
           }, 1000);
           if (this.smart_param.savepath)
             task.savepath = this.smart_param.savepath.replace('TASKNAME', task.taskname);
@@ -1944,7 +1973,8 @@
           }
           // 从分享中提取任务名
           axios.post('/get_share_detail', {
-            shareurl: task.shareurl
+            shareurl: task.shareurl,
+            version: this.taskVersion(task)
           }).then(response => {
             share_detail = response.data.data
             if (!response.data.success) {
@@ -2080,10 +2110,11 @@
           ai.applied = true;
           ai.reply = '';
         },
-        searchSuggestions(index, taskname, deep = 1) {
+        searchSuggestions(index, deep = 1) {
           this.resetSuggestions(index);
           const sequence = this.smart_param.searchSequence;
-          taskname = taskname.replace(/\((19|20)\d{2}\)/g, '').trim();
+          const version = this.taskVersion(this.formData.tasklist[index]);
+          const taskname = version.q;
           if (taskname.length < 2) {
             console.log(`任务名[${taskname}]过短${taskname.length} 不进行搜索`);
             return;
@@ -2091,10 +2122,7 @@
           this.smart_param.isSearching = true;
           try {
             axios.get('/task_suggestions', {
-              params: {
-                q: taskname,
-                d: deep
-              }
+              params: { ...version, d: deep }
             }).then(response => {
               if (sequence !== this.smart_param.searchSequence) return;
               this.smart_param.taskSuggestions = response.data;
@@ -2103,7 +2131,7 @@
               this.smart_param.isSearching = false;
               const data = response.data.data;
               if (data && data.length > 0) {
-                this.verifyShareLinks(data.slice(0, 20), sequence);
+                this.verifyShareLinks(data.slice(0, 20), sequence, version);
               }
             }).catch(error => {
               if (sequence !== this.smart_param.searchSequence) return;
@@ -2119,7 +2147,7 @@
             };
           }
         },
-        verifyShareLinks(data, sequence, concurrency = 2) {
+        verifyShareLinks(data, sequence, version, concurrency = 2) {
           this.smart_param.isVerifying = true;
           let idx = 0;
           const next = () => {
@@ -2132,7 +2160,7 @@
             const item = data[idx++];
             // 只验证未知链接
             if (item.verify !== undefined) { next(); return; }
-            axios.post('/get_share_detail', { shareurl: item.shareurl })
+            axios.post('/get_share_detail', { shareurl: item.shareurl, version })
               .then(res => {
                 if (this.smart_param.isSearching) return;
                 this.$set(item, 'verify', res.data.success);
@@ -2232,6 +2260,7 @@
             shareurl: this.fileSelect.shareurl,
             stoken: this.fileSelect.stoken,
             task: this.formData.tasklist[this.fileSelect.index],
+            version: this.taskVersion(this.formData.tasklist[this.fileSelect.index]),
             magic_regex: this.formData.magic_regex,
           }).then(response => {
             if (response.data.success) {

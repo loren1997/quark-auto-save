@@ -274,7 +274,8 @@ def search_web_resources(query, config, refresh=False, failed_engines=None, heal
             "message": "；".join(f"{error['source']}：{error['message']}" for error in errors)}
 
 
-def search_resources(query, config, refresh=False, include_web=True, failed_sources=None, health_path=None, preserve_titles=False):
+def search_resources(query, config, refresh=False, include_web=True, failed_sources=None, health_path=None,
+                     preserve_titles=False, *, resource_type=None, year=None):
     """聚合网盘索引与公开网页；索引源最多三个 PanSou 与一个 CloudSaver。
 
     PanSou fallback_servers 与 PANSOU_FALLBACK_SERVERS 环境变量为补充源，
@@ -429,7 +430,7 @@ def search_resources(query, config, refresh=False, include_web=True, failed_sour
     ai_note = ""
     if include_web:
         from app.sdk.search_ai import rerank
-        rows, ai_note = rerank(query, rows, config)
+        rows, ai_note = rerank(query, rows, config, resource_type=resource_type, year=year)
     return {
         "success": successful > 0,
         "data": rows,

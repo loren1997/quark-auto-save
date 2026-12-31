@@ -34,7 +34,7 @@ from run_manager import RunManager, validate_payload, history_retention_days
 parent_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, parent_dir)
 from quark_auto_save import (Quark, Config, MagicRename, TRANSFER_STATE, resource_titles_match, apply_media_rename_defaults,
-                             ambiguous_episodes, download_followups, next_tls_recovery)
+                             ambiguous_episodes, download_followups, next_tls_recovery, resource_version_conflict)
 from media_files import (MEDIA_PATTERN, file_size_bytes, is_media_file, is_video_file, largest_video_versions,
                          video_name_matches_task, video_stem)
 from resource_search import search_resources, pansou_server, managed_cloudsaver
@@ -97,6 +97,22 @@ def editable_config(data):
         return data
     tasks = [{k: v for k, v in task.items() if k not in TRANSFER_STATE} for task in data["tasklist"]]
     return {**data, "tasklist": tasks}
+
+
+def _restore_version_guards(tasks, saved_tasks):
+    # 版本校验记录属于既有作品。换链接时继续使用，复制、改名或切换类型时不继承。
+    for task in tasks:
+        task.pop("version_guard", None)
+    for saved in saved_tasks:
+        if not saved.get("version_guard"):
+            continue
+        matches = [task for task in tasks if all(task.get(k) == saved.get(k)
+                   for k in ("taskname", "resource_type", "resource_id"))]
+        if len(matches) > 1:
+            matches = [task for task in matches if all(task.get(k) == saved.get(k)
+                       for k in ("shareurl", "savepath"))]
+        if matches:
+            matches[0]["version_guard"] = deepcopy(saved["version_guard"])
 
 
 def config_revision(data):
@@ -444,6 +460,7 @@ def update():
         if "tasklist" in payload:
             if not isinstance(payload["tasklist"], list) or not all(isinstance(t, dict) for t in payload["tasklist"]):
                 return jsonify(success=False, message="任务列表格式错误"), 400
+            _restore_version_guards(payload["tasklist"], current.get("tasklist", []))
             # 换季时下载编号和网盘文件只对原下载器、原账号有效。
             Config.restore_transfer_state(payload["tasklist"], current.get("tasklist", []),
                                           allow_source_change=Config.same_download_environment(current, {**current, **payload}))
@@ -509,6 +526,8 @@ def start_requested_run():
         if request.content_length and request.content_length > 256 * 1024:
             return None, (jsonify(success=False, message="运行参数过大"), 413)
         payload = validate_payload(request.get_json(silent=True))
+        if payload.get("tasklist"):
+            _restore_version_guards(payload["tasklist"], Config.read_json(CONFIG_PATH).get("tasklist", []))
         if payload.get("shareurl"):
             normalized = normalize_share_url(payload["shareurl"])
             if not normalized:
@@ -680,6 +699,18 @@ def run_script_now():
                     headers={"X-Run-ID": record["id"], "Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
+def _manual_version(params):
+    # 仅透传明确指定的类型与年份，搜索服务仍按原来的片名查询。
+    ranking = {}
+    if params.get("resource_type") in ("anime", "tv"):
+        ranking["resource_type"] = params["resource_type"]
+    if re.fullmatch(r"(?:18|19|20)[0-9]{2}", str(params.get("year", ""))):
+        ranking["year"] = int(params["year"])
+    query = params.get("q", params.get("taskname", ""))
+    title = _discovery_task_name(query if isinstance(query, str) else "", ranking.get("year"))
+    return {"taskname": title, "resource_type": ranking.get("resource_type")}, ranking
+
+
 @app.route("/task_suggestions")
 def get_task_suggestions():
     if not is_login():
@@ -687,31 +718,37 @@ def get_task_suggestions():
     from urllib.parse import urlsplit
 
     query = request.args.get("q", "")
+    task, ranking = _manual_version(request.args)
     config = Config.read_json(CONFIG_PATH)
     result = search_resources(
         query, config,
         refresh=request.args.get("d") == "1",
         health_path=Config.search_health_path(CONFIG_PATH),
+        **ranking,
     )
+    rows = result.get("data") or []
+    if ranking:
+        rows = [row for row in rows if not resource_version_conflict(task, row)]
     history = []
     if query.strip() and len(query) <= 200:
         for item in Config.resource_history(Config.resource_history_path(CONFIG_PATH)):
             title = item.get("taskname", "")
             link = normalize_share_url(item.get("shareurl", ""))
-            if link and resource_titles_match(query, title, allow_missing_year=True):
+            if (link and resource_titles_match(task["taskname"], title, allow_missing_year=True)
+                    and not (ranking and resource_version_conflict(task, item))):
                 history.append({"taskname": title, "shareurl": link, "source": "历史资源（待验证）",
                                 "content": "本机保存的分享线索，使用前仍需验证有效性", "datetime": ""})
     if not history:
-        return jsonify({**result, **web_ranking_prompt(query, result.get("data") or [], config)})
+        return jsonify({**result, "data": rows, **web_ranking_prompt(query, rows, config, **ranking)})
     unique = {}
-    for item in result.get("data", []) + history:
+    for item in rows + history:
         parts = urlsplit(item["shareurl"])
         key = (parts.path.rstrip("/"), parts.fragment)
         previous = unique.get(key)
         if previous is None or (not urlsplit(previous["shareurl"]).query and parts.query):
             unique[key] = item
     rows = list(unique.values())
-    return jsonify({**result, "success": True, "data": rows, **web_ranking_prompt(query, rows, config)})
+    return jsonify({**result, "success": True, "data": rows, **web_ranking_prompt(query, rows, config, **ranking)})
 
 
 @app.route("/api/discovery")
@@ -790,7 +827,7 @@ def subscribe_discovery_payload(payload):
     title = _discovery_task_name(name, year)
     from run_progress import report_progress
     report_progress("task", task=title)
-    existing = existing_subscription(current.get("tasklist", []), entry["id"], title)
+    existing = existing_subscription(current.get("tasklist", []), entry["id"], title, entry["resource_type"])
     if existing:
         return jsonify(success=True, existing=True, data=existing, message="已经订阅")
     settings = current.get("discovery", {})
@@ -813,7 +850,7 @@ def subscribe_discovery_payload(payload):
     if resolved_title != title:
         title = resolved_title
         report_progress("task", task=title)
-        existing = existing_subscription(current.get("tasklist", []), entry["id"], title)
+        existing = existing_subscription(current.get("tasklist", []), entry["id"], title, entry["resource_type"])
         if existing:
             return jsonify(success=True, existing=True, data=existing, message="已经订阅")
     task = {"taskname": title, "resource_type": entry["resource_type"]}
@@ -847,7 +884,7 @@ def subscribe_discovery_payload(payload):
         if shareurl is None and not result.get("success"):
             with Config.locked(CONFIG_PATH):
                 config_data = Config.read_json(CONFIG_PATH)
-                existing = existing_subscription(config_data.get("tasklist", []), entry["id"], title)
+                existing = existing_subscription(config_data.get("tasklist", []), entry["id"], title, entry["resource_type"])
                 if existing:
                     return jsonify(success=True, existing=True, data=existing, message="已经订阅")
                 records = config_data.setdefault("pending_subscriptions", [])
@@ -874,7 +911,7 @@ def subscribe_discovery_payload(payload):
         config_data = Config.read_json(CONFIG_PATH)
         if pending and not any(item["id"] == pending["id"] for item in config_data.get("pending_subscriptions", [])):
             return jsonify(success=False, message="待查找订阅已取消，本次结果不会重新创建任务"), 409
-        existing = existing_subscription(config_data.get("tasklist", []), entry["id"], title)
+        existing = existing_subscription(config_data.get("tasklist", []), entry["id"], title, entry["resource_type"])
         if existing:
             return jsonify(success=True, existing=True, data=existing, message="已经订阅")
         config_data.setdefault("tasklist", []).append(task)
@@ -899,8 +936,8 @@ def valid_discovery_path(path):
             and not any(part in (".", "..") for part in path.split("/")))
 
 
-def existing_subscription(tasks, resource_id, title):
-    return Config.existing_subscription(tasks, resource_id, title)
+def existing_subscription(tasks, resource_id, title, resource_type=None):
+    return Config.existing_subscription(tasks, resource_id, title, resource_type)
 
 @app.route("/get_share_detail", methods=["POST"])
 def get_share_detail():
@@ -928,6 +965,14 @@ def get_share_detail():
         )
 
     data = share_detail["data"]
+    version = request.json.get("version", request.json.get("task"))
+    if isinstance(version, dict):
+        task, ranking = _manual_version(version)
+        # 只信任夸克返回的目录信息，分享 URL 片段中的显示名称可以被修改。
+        labels = [(data.get("share") or {}).get("title", "")]
+        labels.extend(node.get("file_name") for node in data.get("full_path") or [] if isinstance(node, dict))
+        if ranking and any(resource_version_conflict(task, {"taskname": name}) for name in labels if name):
+            return jsonify(success=False, data={"error": "分享标题或目录与任务的作品类型或年份不符"})
     data["paths"] = [
         {"fid": i["fid"], "name": i["file_name"]}
         for i in share_detail["data"].get("full_path", [])
@@ -1143,6 +1188,7 @@ def add_task():
                 ),
                 400,
             )
+    request_data.pop("version_guard", None)
     Config.restore_transfer_state([request_data], [])
     if not request_data.get("addition"):
         request_data["addition"] = deepcopy(task_plugins_config_default)

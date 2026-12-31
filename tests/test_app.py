@@ -99,6 +99,32 @@ class AppIntegrationTests(unittest.TestCase):
                 self.assertEqual(self.client.post("/update", json=payload).status_code, 400)
                 self.assertEqual(self.saved_config(), self.config)
 
+    def test_existing_version_guard_follows_link_changes_only_for_the_same_work(self):
+        guarded = {"taskname": "雪中悍刀行 (2026)", "shareurl": "https://pan.quark.cn/s/old",
+                   "savepath": "/cartoon", "resource_type": "anime",
+                   "version_guard": {"year": 2026, "reject_years": [2021], "duration_seconds": [1603, 1628]}}
+        legacy = {"taskname": "旧任务", "savepath": "/old", "shareurl": "https://pan.quark.cn/s/legacy"}
+        self.config["tasklist"] = [guarded, legacy]
+        self.write_config()
+        edited = dict(guarded, shareurl="https://pan.quark.cn/s/new")
+        edited.pop("version_guard")
+        self.assertTrue(self.client.post("/update", json={"tasklist": [edited, legacy]}).json["success"])
+        saved = self.saved_config()["tasklist"]
+        self.assertEqual(saved, [dict(edited, version_guard=guarded["version_guard"]), legacy])
+        manager = self.patch("get_run_manager").return_value
+        manager.start.return_value = (True, {"id": "run"})
+        for task in (dict(guarded, taskname="另一部 (2026)"), dict(guarded, resource_type="tv")):
+            response = self.client.post("/api/runs", json={"tasklist": [task]})
+            self.assertEqual(response.status_code, 202)
+            self.assertNotIn("version_guard", manager.start.call_args.args[0]["tasklist"][0])
+        copied = dict(guarded, shareurl="https://pan.quark.cn/s/copied")
+        self.assertTrue(self.client.post("/update", json={"tasklist": [saved[0], copied]}).json["success"])
+        self.assertNotIn("version_guard", self.saved_config()["tasklist"][1])
+        self.assertNotIn("version_guard", self.client.post("/api/add_task", json=copied).json["data"])
+        renamed = dict(guarded, taskname="另一部 (2026)")
+        self.assertTrue(self.client.post("/update", json={"tasklist": [renamed]}).json["success"])
+        self.assertNotIn("version_guard", self.saved_config()["tasklist"][0])
+
     def test_update_always_disables_retired_telegram_auto_join(self):
         self.config["source"] = {
             "telegram": {"enable": True, "auto_join": True},
@@ -186,6 +212,41 @@ class AppIntegrationTests(unittest.TestCase):
         self.assertEqual(result["web_ai_titles"], ["测试动漫 第三季", "测试动漫 第二季"])
         for value in ("pan.quark", "AB12", "私密正文", "test-key-not-for-web"):
             self.assertNotIn(value, result["web_ai_prompt"])
+
+    def test_manual_search_and_link_checks_exclude_explicitly_conflicting_versions(self):
+        self.config["source"] = {key: {"enable": False} for key in ("channelsearch", "websearch", "cloudsaver")}
+        self.write_config()
+        version = {"q": "雪中悍刀行", "resource_type": "anime", "year": 2026}
+        titles = ["雪中悍刀行 电视剧", "雪中悍刀行 (2021)", "雪中悍刀行 国漫 (2026)", "雪中悍刀行"]
+        rows = [{"taskname": name, "shareurl": f"https://pan.quark.cn/s/test{i}"} for i, name in enumerate(titles)]
+        with patch.dict(os.environ, {"PANSOU_FALLBACK_SERVERS": "", "QAS_OPENROUTER_API_KEY": ""}), \
+                patch("resource_search.PanSou") as client, \
+                patch("app.sdk.search_ai.rerank", side_effect=lambda q, items, c, **kw: (items, "")) as ai:
+            client.return_value.search.return_value = rows
+            result = self.client.get("/task_suggestions", query_string=version).json
+        client.return_value.search.assert_called_once()
+        self.assertEqual(client.return_value.search.call_args.args, (version["q"],))
+        self.assertEqual(ai.call_args.kwargs, {"resource_type": "anime", "year": 2026})
+        self.assertEqual([row["taskname"] for row in result["data"]], titles[2:])
+        self.assertEqual(result["web_ai_titles"], titles[2:])
+        self.assertIn('"resource_type": "anime"', result["web_ai_prompt"])
+        self.assertIn('"year": 2026', result["web_ai_prompt"])
+        for name in titles:
+            detail = {"code": 0, "data": {"list": [], "share": {"title": name}}}
+            with self.subTest(name=name), patch.object(web.Quark, "get_detail", return_value=detail) as read:
+                response = self.client.post("/get_share_detail", json={
+                    "shareurl": rows[-1]["shareurl"], "stoken": "fixture", "version": version})
+                read.assert_called_once()
+                self.assertEqual(response.json["success"], name in titles[2:])
+        detail = {"code": 0, "data": {"list": [], "share": {"title": titles[-1]},
+                                       "full_path": [{"fid": "101", "file_name": titles[1]}]}}
+        with patch.object(web.Quark, "get_detail", return_value=detail), patch.object(web.Quark, "get_fids") as lookup:
+            response = self.client.post("/get_share_detail", json={
+                "shareurl": rows[-1]["shareurl"], "stoken": "fixture",
+                "task": {"taskname": "雪中悍刀行 (2026)", "resource_type": "anime"}})
+        self.assertFalse(response.json["success"])
+        self.assertIn("目录", response.json["data"]["error"])
+        lookup.assert_not_called()
 
     def test_manual_search_recovers_deleted_task_hints_when_sources_fail(self):
         title = "测试动漫 第二季 (2024)"
@@ -432,6 +493,20 @@ class AppIntegrationTests(unittest.TestCase):
                 self.assertTrue(response.json["existing"])
                 self.assertEqual(response.json["data"], existing)
                 self.assertEqual(self.saved_config()["tasklist"], [existing])
+        self.find.assert_not_called()
+
+    def test_same_title_and_year_different_type_still_requires_manual_verification(self):
+        self.entry.update(title="雪中悍刀行", search_title="雪中悍刀行", year=2026)
+        self.config["tasklist"] = [{"taskname": "雪中悍刀行 (2026)", "resource_type": "tv",
+                                    "shareurl": "https://pan.quark.cn/s/other", "savepath": "/剧集"}]
+        self.write_config()
+        with patch.object(web.Quark, "verify_resource_link", return_value=self.candidate) as verify:
+            response = self.client.post("/api/discovery/subscribe", json={
+                "id": self.entry["id"], "shareurl": "https://pan.quark.cn/s/manual", "resource_type": "tv"})
+        self.assertFalse(response.json["existing"])
+        self.assertEqual(verify.call_args.args[0]["resource_type"], "anime")
+        self.assertEqual([task["resource_type"] for task in self.saved_config()["tasklist"]], ["tv", "anime"])
+        self.assertTrue(self.subscribe().json["existing"])
         self.find.assert_not_called()
 
     def test_different_seasons_or_uncertain_years_are_not_merged_across_catalogs(self):

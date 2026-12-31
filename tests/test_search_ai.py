@@ -99,6 +99,23 @@ class SearchAiTests(unittest.TestCase):
             self.post.assert_called_once()
             self.assertEqual(self.prompt(), {"query": "诛仙", "titles": ["另一部", "诛仙 第四季"]})
 
+    def test_version_constraints_are_sanitized_and_preserved_for_compact_ranking(self):
+        prefix = "这是一个非常长的标题" * 2
+        self.rows = [{"taskname": prefix + " 电视剧 (2021)"}, {"taskname": prefix + " 国漫 (2026)"}]
+        self.post.side_effect = [reply([], 503), reply([1, 0])]
+        ranked, _ = self.rank("雪中悍刀行（2026）", resource_type="anime")
+        self.assertEqual(ranked, self.rows[::-1])
+        for request in self.post.call_args_list:
+            prompt = json.loads(request.kwargs["json"]["messages"][1]["content"])
+            self.assertEqual((prompt["resource_type"], prompt["year"]), ("anime", 2026))
+        self.assertIn("电视剧 2021", self.prompt()["titles"]["0"])
+        self.assertIn("国漫 2026", self.prompt()["titles"]["1"])
+        for kind, year in (("anime private", "2026 private"), ({"private": 1}, [2026]), (None, True)):
+            data = search_ai.web_ranking_prompt("作品", self.rows, {}, resource_type=kind, year=year)
+            prompt = json.loads(data["web_ai_prompt"].splitlines()[-1])
+            self.assertEqual(set(prompt), {"query", "titles"})
+        self.assertEqual(self.post.call_count, 2)
+
     def test_unsafe_lines_and_tail_stay_in_place_and_limit_is_applied_before_filtering(self):
         self.rows.insert(1, {"taskname": "https://pan.quark.cn/s/secret"})
         self.rows.extend([{"taskname": "作品 test-dummy-key"}] * 21)
