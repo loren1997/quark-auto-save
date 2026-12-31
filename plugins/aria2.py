@@ -24,6 +24,20 @@ def quark_download_host(host):
             and bool(re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:drive|pds)\.quark\.cn", host)))
 
 
+def _quark_https_host(url):
+    if not isinstance(url, str) or re.search(r"[\\\x00-\x20]", url):
+        return None
+    try:
+        parsed = urlsplit(url)
+        host = parsed.hostname
+    except ValueError:
+        return None
+    if (parsed.scheme == "https" and quark_download_host(host)
+            and parsed.netloc.lower() in (host, host + ":443")):
+        return host
+    return None
+
+
 def direct_host_enabled(host):
     """仅对明确配置的夸克下载主机启用后台直下。"""
     return quark_download_host(host) and host in {
@@ -324,13 +338,8 @@ class Aria2:
 
     def _queue_direct(self, task, folder, remote_dir, key, fid, entry, item, *, new_file):
         """已知有握手故障的节点直接排入校验下载队列。只存身份信息，不持久化临时链接。"""
-        url = item["download_url"]
-        if not isinstance(url, str) or re.search(r"[\\\x00-\x20]", url):
-            raise ValueError("下载地址格式异常")
-        parsed = urlsplit(url)
-        host = parsed.hostname
-        if (not quark_download_host(host) or parsed.scheme != "https"
-                or parsed.netloc.lower() not in (host, host + ":443")):
+        host = _quark_https_host(item["download_url"])
+        if not host:
             raise ValueError("下载地址未通过核验")
         if not direct_host_enabled(host):
             return False
@@ -1166,6 +1175,10 @@ class Aria2:
                 "timeout": "30", "lowest-speed-limit": "1024", "max-tries": "3", "retry-wait": "5",
                 "gid": stage[5:21] if stage else uuid.uuid4().hex[:16],
             })
+            # 夸克部分节点对超长 Range 响应很慢。按 Aria2 现有分片请求，保留断点布局。
+            # 换链重试沿用原下载方式，兼容不支持流水线的节点。
+            if _quark_https_host(file_url) and not (isinstance(entry, dict) and entry.get("attempt")):
+                options["enable-http-pipelining"] = "true"
             if isinstance(entry, dict) and entry.get("tls_retry") and entry.get("attempt") == self._max_refreshes:
                 # 保留下载器的 DNS 设置。部分容器关闭异步解析后无法解析下载域名。
                 options.update({"split": "1", "max-connection-per-server": "1"})

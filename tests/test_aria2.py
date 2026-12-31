@@ -822,6 +822,36 @@ class Aria2Tests(unittest.TestCase):
         self.assertIn("GID: accepted-gid", self.output.getvalue())
         self.assertNotIn("PRIVATE_COOKIE", self.output.getvalue())
 
+    def test_pipeline_only_on_first_quark_https_video_submission(self):
+        url = "https://dl-pc-zb.drive.quark.cn/video?signature=PRIVATE_SIGNATURE"
+        for source, name, entry, enabled in (
+            (url, "01.mkv", "/saved/01.mkv", True),
+            ("https://DL-PC-SZ.pds.quark.cn:443/file", "02.MP4", {"attempt": 0}, True),
+            (url, "01.mkv", {"attempt": 1}, False),
+            (url, "01.mkv", {"attempt": 2, "tls_retry": True}, False),
+            (url, "01.srt", {}, False),
+            ("http://dl.drive.quark.cn/file", "01.mkv", {}, False),
+            ("https://dl.drive.quark.cn.example.org/file", "01.mkv", {}, False),
+            ("https://other.invalid@dl.drive.quark.cn/file", "01.mkv", {}, False),
+            ("https://dl.drive.quark.cn:444/file", "01.mkv", {}, False),
+        ):
+            with self.subTest(name=name, entry=entry, enabled=enabled):
+                self.plugin._submit_file(source, "PRIVATE_COOKIE", "Test UA", entry, name,
+                                         "/downloads/cartoon", {}, None, partial=name != "01.srt")
+                urls, options = self.plugin.add_uri.call_args.args[0]
+                self.assertEqual(urls, [source])
+                self.assertEqual(options.get("enable-http-pipelining"), "true" if enabled else None)
+                self.assertNotIn("piece-length", options)
+                self.assertNotIn("allow-piece-length-change", options)
+                if name != "01.srt":
+                    connections = "1" if isinstance(entry, dict) and entry.get("tls_retry") else "4"
+                    self.assertEqual(options["split"], connections)
+                    self.assertEqual(options["max-connection-per-server"], connections)
+                    self.assertEqual(options["out"], name + ".qas.part")
+                    self.assertEqual(options["dir"], "/downloads/cartoon")
+                    self.assertEqual(options["check-certificate"], "true")
+        self.assertNotIn("PRIVATE_SIGNATURE", self.output.getvalue())
+
     def test_jsonrpc_400_distinguishes_evicted_gid_without_logging_server_message(self):
         response = Mock(status_code=400)
         response.json.return_value = {"error": {"code": 1, "message": "GID 123 is not found PRIVATE_COOKIE"}}

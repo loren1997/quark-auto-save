@@ -10,8 +10,9 @@ import tempfile
 import threading
 import time
 import unittest
-from http.server import HTTPServer, SimpleHTTPRequestHandler
+from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import Mock, patch
+from urllib.parse import urlsplit
 
 from plugins.aria2 import Aria2
 
@@ -35,7 +36,7 @@ class Aria2IntegrationTests(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-        server = HTTPServer(("127.0.0.1", 0), functools.partial(Handler, directory=str(root)))
+        server = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Handler, directory=str(root)))
         self.addCleanup(server.server_close)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -80,14 +81,114 @@ class Aria2IntegrationTests(unittest.TestCase):
         self.root, self.sample, self.server, self.plugin = root, sample, server, plugin
         self.output, self.log_path = output, log_path
 
-    def terminal_status(self, gid):
+    def wait_status(self, gid, ready):
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
-            status = self.plugin.statuses_by_gid([gid], ["status", "errorCode"])[gid]["result"]
-            if status["status"] in ("error", "complete"):
+            status = self.plugin.statuses_by_gid([gid], ["status", "errorCode", "completedLength"])[gid]["result"]
+            if ready(status):
                 return status
             time.sleep(0.05)
         self.fail(self.output.getvalue() + self.log_path.read_text(errors="replace"))
+
+    def terminal_status(self, gid):
+        return self.wait_status(gid, lambda row: row["status"] in ("error", "complete"))
+
+    def test_quark_pipelining_resumes_from_control_file_after_link_refresh(self):
+        os.environ.update(QAS_ARIA2_STAGE_NEW="1", QAS_HTTPS_DIRECT_HOSTS="")
+        rpc = self.plugin._make_rpc_request
+        # 只缩小测试进程的最小拆分阈值，插件应沿用下载器的分片配置。
+        self.assertEqual(rpc("aria2.changeGlobalOption", [{"min-split-size": "1M"}])["result"], "OK")
+        defaults = rpc("aria2.getGlobalOption")["result"]
+        piece = int(defaults["piece-length"])
+        data = b"".join(bytes([i]) * piece for i in range(1, 9)) + b"tail"
+        expired = threading.Event()
+        self.addCleanup(expired.set)
+        resumed = []
+
+        class RangeHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                if self.path == "/old" and expired.is_set():
+                    self.send_error(403)
+                    return
+                requested = self.headers.get("Range")
+                start, _, end = (requested or "bytes=0-").removeprefix("bytes=").partition("-")
+                start = int(start)
+                end = min(int(end) if end else len(data) - 1, len(data) - 1)
+                self.send_response(206 if requested else 200)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(end - start + 1))
+                if self.path == "/new":
+                    self.send_header("Connection", "close")
+                if requested:
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
+                self.end_headers()
+                if self.path == "/old":
+                    # 等 RPC 确认第一片写入并暂停，避免靠限速或固定延时制造断点。
+                    if start == 0:
+                        self.wfile.write(data[:piece])
+                    expired.wait(15)
+                    self.close_connection = True
+                    return
+                # 换链后 aria2 先用普通 GET 探测文件长度。探测只给响应头，确保首片来自断点。
+                if requested:
+                    resumed.append(start)
+                    self.wfile.write(memoryview(data)[start:end + 1])
+
+            def log_message(self, *args):
+                pass
+
+        self.server.RequestHandlerClass = RangeHandler
+        submit = self.plugin.add_uri
+
+        def local_submit(params):
+            (url,), options = params
+            return submit([[f"http://127.0.0.1:{self.server.server_port}{urlsplit(url).path}"], options])
+
+        self.enterContext(patch.object(self.plugin, "add_uri", side_effect=local_submit))
+        account = Mock(cookie="integration-only", USER_AGENT="qas-test")
+        account.download.side_effect = [
+            ({"code": 0, "data": [{"fid": "clip", "file_name": "clip.mp4", "size": len(data),
+              "download_url": f"https://dl.drive.quark.cn/{path}"}]}, "") for path in ("old", "new")
+        ]
+        task = {"savepath": "/cartoon", "addition": {"aria2": {"pause": True}},
+                "aria2_pending": {"clip": {"path": "/cartoon/clip.mp4", "size": len(data)}}}
+        self.plugin.run(task, account=account)
+        first = task["aria2_tracking"]["clip"]
+        gid = first["gid"]
+        options = rpc("aria2.getOption", [gid])["result"]
+        self.assertEqual(options["enable-http-pipelining"], "true")
+        self.assertEqual((options["split"], options["max-connection-per-server"]), ("4", "4"))
+        for key in ("piece-length", "min-split-size"):
+            self.assertEqual(options[key], defaults[key])
+        rpc("aria2.unpause", [gid])
+        self.wait_status(gid, lambda row: int(row["completedLength"]) >= piece)
+        rpc("aria2.forcePause", [gid])
+        paused = self.wait_status(gid, lambda row: row["status"] == "paused")
+        self.assertEqual(int(paused["completedLength"]), piece)
+        expired.set()
+        rpc("aria2.unpause", [gid])
+        self.assertEqual(self.terminal_status(gid)["errorCode"], "22")
+        folder = self.root / "downloads" / "cartoon"
+        control = folder / "clip.mp4.qas.part.aria2"
+        self.assertTrue(control.is_file())
+
+        first["submitted_at"] -= 60
+        self.plugin.run(task, account=account)
+        retry = task["aria2_tracking"]["clip"]["gid"]
+        self.assertNotEqual(retry, gid)
+        options = rpc("aria2.getOption", [retry])["result"]
+        self.assertEqual(options["enable-http-pipelining"], defaults["enable-http-pipelining"])
+        self.assertEqual(options["piece-length"], str(piece))
+        rpc("aria2.unpause", [retry])
+        self.assertEqual(self.terminal_status(retry)["status"], "complete")
+        self.assertGreater(len(set(resumed)), 1, resumed)
+        self.assertEqual(min(resumed), piece)
+        self.assertFalse(control.exists())
+        self.plugin.run(task, account=account)
+        self.assertEqual((folder / "clip.mp4").read_bytes(), data)
+        self.assertNotIn("aria2_tracking", task)
 
     def test_tls_receipt_and_cleared_history_with_real_aria2(self):
         from scripts import recover_aria2_tls as tls
