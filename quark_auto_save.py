@@ -216,7 +216,7 @@ _RESOURCE_SEASON_PATTERN = r"第\s*([\d零一二三四五六七八九十两]+)\s
 _RESOURCE_CHINESE_CONVERTER = OpenCC("t2s")
 _RESOURCE_RELEASE_SUFFIX = re.compile(
     r"[ ._-]+(?:2160p|1080p|720p|4k)(?:[ ._-]+\d{1,3}(?:\.\d{1,3})?fps)?"
-    r"(?:[ ._-]+HQ)?[ ._-]+(?:WEB[- .]?DL|WEBRIP|BDRIP|BLURAY)"
+    r"(?:[ ._-]+YK)?(?:[ ._-]+HQ)?[ ._-]+(?:WEB[- .]?DL|WEBRIP|BDRIP|BLURAY)"
     r"[ ._-]+(?:HEVC|AVC|[hx]\.?26[45])"
     r"(?:[ ._-]+(?:(?:DDP?|E?AC3|AAC|DTS)(?:[ ._-]?[1257]\.[01])?|FLAC|[2-9]Audios|"
     r"10bit|8bit|HDR10|HDR|SDR|DV|CHS|CHT|ENG)){0,8}"
@@ -359,6 +359,10 @@ def _strip_episode_date(stem):
 
 def _episode_stem(filename):
     stem = _resource_release_labels(_strip_episode_date(os.path.splitext(filename)[0]))
+    # 连写的画质、帧率与发布组标签只允许跟在明确季集号后，避免把未知后缀当作画质。
+    stem = re.sub(
+        r"(s\d{1,2}e\d{1,3})[ ._-]+(?:4k|2160p|1080p|720p)(?:HQ)?(?:HDR(?:10\+?)?|SDR|DV)?"
+        r"(?:\d{1,3}(?:\.\d{1,3})?fps)?(?:-GyWEB)?$", r"\1", stem, flags=re.I)
     # 仅在明确的季集号后剥离整串技术标签。裸数字、第二个集号和未知后缀留给严格判断。
     stem = re.sub(
         r"(s\d{1,2}e\d{1,3})(?:[ ._-]+(?:4k|2160p|1080p|720p|hdr(?:10\+?)?|sdr|dv|"
@@ -858,20 +862,158 @@ class Config:
         except (OSError, ValueError) as exc:
             print(f"资源记录保存失败（{type(exc).__name__}），本次转存与搜索继续")
 
-    def restore_transfer_state(tasks, saved_tasks):
+    def _same_download_location(*tasks):
+        paths = set()
         for task in tasks:
-            matches = [saved for saved in saved_tasks if all(saved.get(key) == task.get(key)
-                       for key in ("taskname", "shareurl", "savepath", "resource_id"))]
-            saved = matches[0] if len(matches) == 1 else {}
-            for field in TRANSFER_STATE:
-                task.pop(field, None)
-                if field in saved:
-                    task[field] = deepcopy(saved[field])
+            addition = task.get("addition") or {}
+            if not isinstance(addition, dict):
+                return False
+            settings = addition.get("aria2", {})
+            if not isinstance(settings, dict):
+                return False
+            path = settings.get("save_path") or task.get("savepath")
+            if not isinstance(path, str):
+                return False
+            paths.add(path.strip("/"))
+        return len(paths) == 1
 
-    def merge_task_state(config_data, original, updated):
+    def _is_download_retry(task, fid, record):
+        # 只续接已经尝试过且有明确断点路径的换链重试，不补交历史待办或旧版换版任务。
+        path, directory = record.get("path"), record.get("retry_dir")
+        if (type(record.get("attempt")) is not int or record["attempt"] <= 0
+                or record.get("retry_stage") is not False or record.get("partial") is not True
+                or not isinstance(record.get("retry_after"), (int, float))
+                or not isinstance(directory, str) or not posixpath.isabs(directory)
+                or not isinstance(path, str) or not is_video_file({"file_name": path})
+                or not file_size_bytes(record.get("size")) or fid in task.get("aria2_tracking", {})):
+            return False
+        key = posixpath.join(directory, video_stem(posixpath.basename(path)))
+        return not any(key in task.get(field, {}) for field in
+                       ("aria2_video_sizes", "aria2_pending_upgrades", "aria2_tls_failures"))
+
+    def _submitted_downloads(task):
+        # 保留已确认和已取消的保护记录，未确认的旧版回执不能成为新分享的补交依据。
+        for field in ("aria2_video_sizes", "aria2_tracking", "aria2_pending_upgrades", "aria2_tls_failures",
+                      "aria2_pending"):
+            records = task.get(field)
+            if not isinstance(records, dict):
+                continue
+            for key, record in records.items():
+                if not isinstance(record, dict):
+                    continue
+                closed = record.get("confirmed") or record.get("cancelled")
+                if field == "aria2_video_sizes":
+                    if not closed:
+                        continue
+                elif closed or record.get("failed"):
+                    continue
+                elif field == "aria2_pending":
+                    if not Config._is_download_retry(task, key, record):
+                        continue
+                elif not record.get("gid"):
+                    continue
+                # 在旧状态中被待办或旧版回执阻止的恢复，清除旧队列后也不能重新激活。
+                if field == "aria2_tls_failures" and not _can_recover_tls(task, key, record):
+                    continue
+                yield field, key, record
+
+    def restore_transfer_state(tasks, saved_tasks, *, allow_source_change=True):
+        """换源时仅接续服务器已提交的下载，不能把原分享的转存队列带到新一季。"""
+        def same(a, b, keys):
+            return all(a.get(key) == b.get(key) for key in keys)
+
+        identity = ("taskname", "shareurl", "savepath", "resource_id")
+        pair = ("taskname", "savepath")
+        for task in tasks:
+            fields = (*TRANSFER_STATE, "rename_pending")
+            for field in fields:
+                task.pop(field, None)
+            matches = [saved for saved in saved_tasks if same(saved, task, identity)]
+            if matches:
+                if len(matches) == 1 and sum(same(other, task, identity) for other in tasks) == 1:
+                    for field in fields:
+                        if field in matches[0]:
+                            task[field] = deepcopy(matches[0][field])
+                continue
+            if not allow_source_change or not all(isinstance(task.get(k), str) and task[k].strip() for k in pair):
+                continue
+            matches = [saved for saved in saved_tasks if same(saved, task, pair)]
+            if len(matches) != 1 or sum(same(other, task, pair) for other in tasks) != 1:
+                continue
+            saved = matches[0]
+            if ((saved.get("resource_id") or "") != (task.get("resource_id") or "")
+                    or not all(isinstance(t.get("shareurl"), str) and t["shareurl"].strip() for t in (saved, task))):
+                continue
+            task.pop("shareurl_ban", None)
+            task.pop("repair_history", None)
+            if task.get("startfid") == saved.get("startfid"):
+                task.pop("startfid", None)
+            if Config._same_download_location(saved, task):
+                for field, key, record in Config._submitted_downloads(saved):
+                    task.setdefault(field, {})[key] = deepcopy(record)
+
+    def same_download_environment(original, current):
+        if not all(isinstance(c.get("cookie"), (str, list)) and isinstance(c.get("plugins"), dict)
+                   for c in (original, current)):
+            return False
+        cookies = Config.get_cookies(original.get("cookie")) or []
+        other = Config.get_cookies(current.get("cookie")) or []
+        aria2 = original.get("plugins", {}).get("aria2")
+        return bool(cookies and isinstance(cookies[0], str) and cookies[0].strip() and other and cookies[0] == other[0]
+                    and isinstance(aria2, dict) and aria2 and aria2 == current["plugins"].get("aria2"))
+
+    def _merge_late_submissions(target, original, updated):
+        # 任务启动后页面已换季。按整条记录做三方比较，不能拼接不同下载的 GID、路径或断点。
+        tasks = (original, updated, target)
+        if (not all(isinstance(t.get(k), str) and t[k].strip() for t in tasks
+                    for k in ("taskname", "savepath", "shareurl"))
+                or not all((t.get("resource_id") or "") == (original.get("resource_id") or "") for t in tasks)
+                or not Config._same_download_location(*tasks)):
+            return False
+        before, after, live = ({(field, key): row for field, key, row in Config._submitted_downloads(task)}
+                               for task in tasks)
+
+        def related(slot):
+            field, key = slot
+            ids = {("fid", key)} if field in ("aria2_tracking", "aria2_pending") else {("path", key)}
+            for records in (before, after, live):
+                row = records.get(slot, {})
+                ids.update((k, row[k]) for k in ("gid", "fid") if isinstance(row.get(k), str) and row[k])
+            return ids
+
+        # 复核可能把同一 GID 从 tracking 移到完成回执、HTTPS 或重试队列。
+        # 任一端已有并发修改时跳过整个交接，避免复活已取消的任务或丢弃仍在跟踪的文件。
+        blocked = set()
+        for slot in before.keys() | after.keys() | live.keys():
+            field, key = slot
+            if before.get(slot) != target.get(field, {}).get(key):
+                blocked.update(related(slot))
+        changed = False
+        for slot in before.keys() | after.keys():
+            if before.get(slot) == after.get(slot) or not blocked.isdisjoint(related(slot)):
+                continue
+            field, key = slot
+            if slot in after:
+                target.setdefault(field, {})[key] = deepcopy(after[slot])
+            else:
+                del target[field][key]
+                if not target[field]:
+                    del target[field]
+            changed = True
+        return changed
+
+    def merge_task_state(config_data, original, updated, *, run_start=None):
         matches = [task for task in config_data.get("tasklist", []) if all(
             task.get(key) == original.get(key) for key in ("taskname", "shareurl", "savepath")
         )]
+        if not matches and run_start is not None and Config.same_download_environment(run_start, config_data):
+            def same_path(task):
+                return all(task.get(k) == original.get(k) for k in ("taskname", "savepath"))
+
+            targets = [task for task in config_data.get("tasklist", []) if same_path(task)]
+            if (len(targets) == 1 and same_path(updated)
+                    and sum(map(same_path, run_start.get("tasklist", []))) == 1):
+                return Config._merge_late_submissions(targets[0], original, updated)
         if (len(matches) != 1 or updated.get("taskname") != original.get("taskname")
                 or not (matches[0].get("resource_id") == original.get("resource_id") == updated.get("resource_id"))):
             return False
@@ -890,11 +1032,11 @@ class Config:
                 continue
             matches = [other for other in updated.get("tasklist", []) if all(
                 other.get(key) == task.get(key) for key in identity)]
+            def same_path(other):
+                return other.get("taskname") == task.get("taskname") and other.get("savepath") == task.get("savepath")
+
             if not matches:
                 # 复制订阅可能保留相同的 resource_id。只换源时先按三份配置中均唯一的片名和路径配对。
-                def same_path(other):
-                    return other.get("taskname") == task.get("taskname") and other.get("savepath") == task.get("savepath")
-
                 if all(sum(map(same_path, tasks)) == 1 for tasks in groups):
                     matches = [other for other in groups[1] if same_path(other)]
                 elif task.get("resource_id"):
@@ -903,7 +1045,9 @@ class Config:
                     if all(sum(other.get("resource_id") == resource_id for other in tasks) == 1 for tasks in groups):
                         matches = [other for other in groups[1] if other.get("resource_id") == resource_id]
             if len(matches) == 1:
-                Config.merge_task_state(current, task, matches[0])
+                eligible = (sum(map(same_path, groups[1])) == 1
+                            and Config.same_download_environment(original, updated))
+                Config.merge_task_state(current, task, matches[0], run_start=original if eligible else None)
         Config._merge_changes(current, {"plugins": original["plugins"]} if "plugins" in original else {},
                              {"plugins": updated["plugins"]} if "plugins" in updated else {})
         return current
@@ -3277,7 +3421,14 @@ class Quark:
                     if allowed and mr.ambiguous_number(replace, item["file_name"], ambiguous):
                         print(f"集号无法确认，跳过 {item['file_name']}，避免错误命名或覆盖")
                     elif allowed:
-                        eligible.append(dict(item, file_name_re=mr.media_name(pattern, replace, item["file_name"])))
+                        renamed = mr.media_name(pattern, replace, item["file_name"])
+                        # 严格模板解析失败时不能把无片名的发布文件直接转存、下载到公共目录。
+                        if (video and renamed == item["file_name"] and "{TASKNAME}" in replace
+                                and "{EXX}" in replace and re.match(r"^\s*S\d{1,2}E\d+", renamed, re.I)
+                                and not video_name_matches_task(task["taskname"], renamed)):
+                            print(f"重命名未完成：无法可靠识别集号，跳过无片名视频 {renamed}")
+                            continue
+                        eligible.append(dict(item, file_name_re=renamed))
                 if item.get("fid") == task.get("startfid", ""):
                     break
         if skipped_2160p:
@@ -3948,7 +4099,9 @@ def download_followups(config):
                         and not any(entry.get(k) for k in ("cancelled", "confirmed", "stage", "attempt",
                                                          "tls_replacement_attempted"))):
                     retries[fid] = entry
-        if retries or task.get("aria2_tracking") or (has_mount and task.get("aria2_pending_upgrades")):
+        tracking_due = any(not isinstance(row, dict) or row.get("publish_retry_after", 0) <= now
+                           for row in task.get("aria2_tracking", {}).values())
+        if retries or tracking_due or (has_mount and task.get("aria2_pending_upgrades")):
             yield task, retries
 
 
@@ -3999,7 +4152,7 @@ def check_downloads(config_path):
         if task != updated:
             with Config.locked(config_path):
                 current = Config.read_json(config_path)
-                if Config.merge_task_state(current, task, updated):
+                if Config.merge_task_state(current, task, updated, run_start=config):
                     Config.write_json(config_path, current)
 
 
@@ -4102,7 +4255,8 @@ def main():
         print(f"===============转存任务===============")
         # 任务列表
         if tasklist_from_env:
-            Config.restore_transfer_state(tasklist_from_env, CONFIG_DATA.get("tasklist", []))
+            # 临时运行不能凭同名任务接管另一条未保存分享的下载。
+            Config.restore_transfer_state(tasklist_from_env, CONFIG_DATA.get("tasklist", []), allow_source_change=False)
             originals = deepcopy(tasklist_from_env)
             if manual_mode == "original":
                 tasklist_from_env[0].pop("runweek", None)

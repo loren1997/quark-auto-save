@@ -444,7 +444,9 @@ def update():
         if "tasklist" in payload:
             if not isinstance(payload["tasklist"], list) or not all(isinstance(t, dict) for t in payload["tasklist"]):
                 return jsonify(success=False, message="任务列表格式错误"), 400
-            Config.restore_transfer_state(payload["tasklist"], current.get("tasklist", []))
+            # 换季时下载编号和网盘文件只对原下载器、原账号有效。
+            Config.restore_transfer_state(payload["tasklist"], current.get("tasklist", []),
+                                          allow_source_change=Config.same_download_environment(current, {**current, **payload}))
             Config.remember_resources(Config.resource_history_path(CONFIG_PATH), current.get("tasklist", []))
         for key, value in payload.items():
             if key in allowed_keys:

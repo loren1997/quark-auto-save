@@ -574,10 +574,12 @@ class Aria2:
         temp, target = self._publication_temp(folder, record), folder / name
         files = status.get("files") or []
         if (len(files) != 1 or not record.get("size") or size != record["size"]
+                or str(status.get("errorCode", "0")) != "0" or record.get("cancelled")
                 or file_size_bytes(status.get("completedLength")) != size
                 or file_size_bytes(files[0].get("completedLength")) != size
-                or temp.is_symlink() or not temp.is_file() or temp.stat().st_size != size):
+                or os.path.lexists(str(temp) + ".aria2")):
             raise ValueError("完成记录或文件大小不符")
+        self._partial_identity(temp.lstat(), size)
         if self._local_versions(folder, name, publishing=True):
             raise ValueError("目录已有同名视频")
         self._publish_partial(temp, target)
@@ -604,6 +606,9 @@ class Aria2:
                 status = self._poll_download(record, remote_dir, pending, statuses)
                 state = status.get("status")
                 key = posixpath.join(remote_dir, _video_stem(name))
+                if (state in ("complete", "missing") and record.get("partial")
+                        and record.get("publish_retry_after", 0) > time.time()):
+                    continue
                 if self._tls_interrupted(status):
                     receipt = {k: record[k] for k in ("gid", "name", "size", "fid", "partial") if k in record}
                     history = task.get("aria2_video_sizes", {}).get(key)
@@ -638,12 +643,14 @@ class Aria2:
                         if state == "missing":
                             reason = exc.strerror if isinstance(exc, OSError) else str(exc)
                             print(f"Aria2下载: 下载记录已失效，暂存文件未发布（{reason}），保留已有文件 {name}")
-                            tracking.pop(fid)
-                            continue
-                        print(f"Aria2下载: 下载复核未完成（{exc}），保留已有文件 {name}")
-                        if record.get("partial") and not record.get("publish_rechecked"):
-                            # 下载器刚完成时控制文件可能还在，挂载也可能短时不可读。
-                            record["publish_rechecked"] = True
+                        else:
+                            print(f"Aria2下载: 下载复核未完成（{exc}），保留已有文件 {name}")
+                        if record.get("partial"):
+                            # 共享挂载及控制文件可能延迟多轮才就绪。仅复核原 GID，不重复提交下载。
+                            failures = min(record.get("publish_failures", 0) + 1, 7)
+                            record["publish_failures"] = failures
+                            if failures > 1:
+                                record["publish_retry_after"] = time.time() + min(3600, 120 * 2 ** (failures - 2))
                             continue
                     else:
                         task.setdefault("aria2_video_sizes", {})[key] = {
@@ -968,6 +975,14 @@ class Aria2:
             size = self._entry_size(entry)
             key = posixpath.join(remote_dir, stem) if stem else None
             attempt = entry.get("attempt", 0) if isinstance(entry, dict) else 0
+            # 旧队列可能来自不识别发布标签的版本。只挡住尚未提交的裸集号，不干扰已提交的断点。
+            template = task.get("replace") or ""
+            if (stem and not attempt and not (isinstance(entry, dict) and entry.get("stage"))
+                    and "{TASKNAME}" in template and "{EXX}" in template
+                    and re.match(r"^\s*S\d{1,2}E\d+", name, re.I)
+                    and not video_name_matches_task(task.get("taskname", ""), name)):
+                print(f"Aria2下载: 重命名未完成，暂不提交无片名视频 {name}")
+                continue
             stage = None
             recovered_gid = None
             report_progress("download", task=task.get("taskname", ""), source="Aria2", query=os.path.basename(file_path))

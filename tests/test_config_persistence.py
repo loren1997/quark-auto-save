@@ -230,6 +230,188 @@ class ConfigPersistenceTests(unittest.TestCase):
         Config.merge_runtime_state(current, updated, original)
         self.assertNotIn("rename_pending", current["tasklist"][0])
 
+    def test_new_season_keeps_submitted_downloads_but_not_old_jobs_or_injected_state(self):
+        saved = dict(task("异兽魔都 (2020)"), resource_id="bangumi:42", replace="{TASKNAME}.S01E{E}.{EXT}")
+        active = {"gid": "a" * 16, "fid": "video", "name": "S01E01.mkv", "size": 300, "partial": True}
+        previous = {"gid": "b" * 16, "name": "S01E02.mkv", "size": 100}
+        direct = dict(active, gid="c" * 16, fid="direct", name=previous["name"], previous=previous,
+                      host="old.drive.quark.cn", origin="direct", md5="a" * 32, checkpoint={"offset": 100})
+        recovery = dict(active, gid="d" * 16, fid="tls", name="S01E03.mkv", retry_after=100)
+        stage = dict(active, gid="e" * 16, fid="stage", stage=".qas-stage.part")
+        saved.update(aria2_tracking={"video": active, "cancelled": dict(active, cancelled=True)},
+                     aria2_pending_upgrades={"larger": stage},
+                     aria2_video_sizes={"direct": dict(previous, confirmed=True), "stopped": {"cancelled": True},
+                                        "stale": {"gid": "f" * 16}},
+                     aria2_tls_failures={"direct": direct, "recovery": recovery,
+                                         "blocked": dict(active, fid="pending"), "failed": dict(active, failed=True),
+                                         "cancelled": dict(active, cancelled=True)},
+                     aria2_pending={"pending": "/cartoon/old.mkv"}, aria2_pending_dirs={"folder": "old"},
+                     rename_pending={"old": {}}, upgrade_pending={"old": {}}, upgrade_cleanup={"old": "old"},
+                     repair_history=[{"old": True}], shareurl_ban="expired")
+        edited = dict(saved, shareurl="https://pan.quark.cn/s/new", replace="{TASKNAME}.S02E{E}.{EXT}",
+                      aria2_tracking={"forged": {"gid": "client"}}, aria2_tls_failures={"fake": recovery})
+        with patch.dict(os.environ, {"QAS_HTTPS_DIRECT_HOSTS": direct["host"]}):
+            Config.restore_transfer_state([edited], [saved])
+        self.assertEqual(edited["replace"], "{TASKNAME}.S02E{E}.{EXT}")
+        self.assertEqual(edited["aria2_tracking"], {"video": active})
+        self.assertEqual(edited["aria2_pending_upgrades"], {"larger": stage})
+        self.assertEqual(edited["aria2_tls_failures"], {"direct": direct, "recovery": recovery})
+        self.assertEqual(set(edited["aria2_video_sizes"]), {"direct", "stopped"})
+        for key in ("aria2_pending", "aria2_pending_dirs", "rename_pending", "upgrade_pending",
+                    "upgrade_cleanup", "startfid", "repair_history", "shareurl_ban"):
+            self.assertNotIn(key, edited)
+        edited["aria2_tls_failures"]["direct"]["checkpoint"]["offset"] = 200
+        self.assertEqual(direct["checkpoint"]["offset"], 100)
+        # A later execution reads the saved new identity and its still-running previous season.
+        manual = dict(edited, aria2_tracking={})
+        Config.restore_transfer_state([manual], [edited], allow_source_change=False)
+        self.assertEqual(manual["aria2_tracking"], {"video": active})
+
+    def test_new_share_requires_unique_same_task_and_download_location(self):
+        saved = dict(task(), aria2_tracking={"original": {"gid": "real"}})
+        other = dict(saved, shareurl="https://pan.quark.cn/s/other")
+        replacement = dict(saved, shareurl="https://pan.quark.cn/s/new",
+                           aria2_tracking={"forged": {"gid": "client"}}, rename_pending={"forged": {}})
+        for reason in ("old_duplicate", "copy", "other_id", "other_path", "other_name",
+                       "other_download_dir", "empty_share", "temporary"):
+            with self.subTest(reason=reason):
+                old, updated = [saved], [deepcopy(replacement)]
+                if reason == "old_duplicate":
+                    old.append(other)
+                elif reason == "copy":
+                    updated.append(dict(saved))
+                elif reason == "other_id":
+                    updated[0]["resource_id"] = "other"
+                elif reason == "other_name":
+                    updated[0]["taskname"] = "复制任务"
+                elif reason == "other_path":
+                    updated[0]["savepath"] = "/other"
+                elif reason == "other_download_dir":
+                    updated[0]["addition"]["aria2"] = {"save_path": "new"}
+                elif reason == "empty_share":
+                    updated[0]["shareurl"] = ""
+                Config.restore_transfer_state(updated, old, allow_source_change=reason != "temporary")
+                self.assertNotIn("aria2_tracking", updated[0])
+                self.assertNotIn("rename_pending", updated[0])
+                if reason == "copy":
+                    self.assertEqual(updated[1]["aria2_tracking"], saved["aria2_tracking"])
+        edited = dict(replacement, startfid="new-start")
+        Config.restore_transfer_state([edited], [saved])
+        self.assertEqual(edited["aria2_tracking"], saved["aria2_tracking"])
+        self.assertEqual(edited["startfid"], "new-start")
+
+    def test_first_season_submission_finishing_after_second_season_save(self):
+        task1 = dict(task("异兽魔都 (2020)"), replace="{TASKNAME}.S01E{E}.{EXT}",
+                     aria2_tracking={"old": {"gid": "unchanged"}})
+        initial = {"tasklist": [task1], "cookie": "fixture", "download_defaults_version": 1,
+                   "plugins": {"aria2": {"dir": "/downloads", "host_port": "local:6800"}}}
+        Config.write_json(self.path, initial)
+        receipt = {"gid": "a" * 16, "fid": "video", "name": "S01E12.mkv", "size": 300, "partial": True}
+
+        def finish(account, tasks, *, latest):
+            current = Config.read_json(self.path)
+            edited = dict(task1, shareurl="season-two", replace="{TASKNAME}.S02E{E}.{EXT}", runweek=[2])
+            Config.restore_transfer_state([edited], current["tasklist"])
+            current["tasklist"] = [task("其他任务"), edited]
+            edited["aria2_tracking"]["conflict"] = {"gid": "concurrent"}
+            edited["aria2_video_sizes"] = {"cancelled": {"gid": "cancelled", "cancelled": True}}
+            del edited["aria2_tracking"]["old"]
+            Config.write_json(self.path, current)
+            tasks[0].update(shareurl="auto-switched", aria2_pending={"old": "old.mp4"},
+                            aria2_tracking={"old": {"gid": "unchanged"}, "video": receipt,
+                                            "conflict": {"gid": "runtime", "partial": True},
+                                            "cancelled": {"gid": "cancelled"}},
+                            aria2_tls_failures={"tls": dict(receipt, gid="b" * 16, fid="tls")})
+
+        with patch.object(sys, "argv", ["quark_auto_save.py", str(self.path)]), \
+                patch.dict(os.environ, {"TASKLIST": json.dumps([task1]), "QAS_MANUAL_RUN": "1"}, clear=True), \
+                patch.object(runner, "CONFIG_DATA", {}), patch.object(runner, "NOTIFYS", []), \
+                patch.object(runner, "Quark"), patch.object(runner, "verify_account"), \
+                patch.object(runner, "do_save", side_effect=finish), patch("builtins.print"):
+            runner.main()
+        other, saved = Config.read_json(self.path)["tasklist"]
+        self.assertEqual(other, task("其他任务"))
+        self.assertEqual((saved["shareurl"], saved["replace"], saved["runweek"]),
+                         ("season-two", "{TASKNAME}.S02E{E}.{EXT}", [2]))
+        self.assertNotIn("aria2_pending", saved)
+        self.assertEqual(saved["aria2_tracking"], {"video": receipt, "conflict": {"gid": "concurrent"}})
+        self.assertEqual(saved["aria2_tls_failures"]["tls"]["gid"], "b" * 16)
+        self.assertTrue(saved["aria2_video_sizes"]["cancelled"]["cancelled"])
+
+    def test_late_submission_does_not_follow_changed_environment_or_ambiguous_task(self):
+        initial = {"tasklist": [task()], "cookie": "fixture", "plugins": {"aria2": {"dir": "/downloads"}}}
+        updated = deepcopy(initial)
+        updated["tasklist"][0]["aria2_tracking"] = {"video": {"gid": "test"}}
+        for changed in ("account", "aria2", "directory", "duplicate", "resource_id"):
+            with self.subTest(changed=changed):
+                current = deepcopy(initial)
+                edited = current["tasklist"][0]
+                edited["shareurl"] = "season-two"
+                if changed == "account":
+                    current["cookie"] = "other"
+                elif changed == "aria2":
+                    current["plugins"]["aria2"]["dir"] = "/different"
+                elif changed == "directory":
+                    edited["addition"]["aria2"] = {"save_path": "other"}
+                elif changed == "duplicate":
+                    current["tasklist"].append(dict(edited, shareurl="duplicate"))
+                else:
+                    edited["resource_id"] = "other"
+                expected = deepcopy(current)
+                Config.merge_runtime_state(current, initial, updated)
+                self.assertEqual(current, expected)
+
+    def test_new_season_keeps_only_resumable_retry_and_normalizes_default_folder(self):
+        retry = {"path": "/cartoon/S01E01.mkv", "size": 300, "attempt": 1, "retry_after": 12,
+                 "partial": True, "retry_stage": False, "retry_dir": "/downloads/cartoon"}
+        saved = dict(task(), savepath="/cartoon", resource_id=None,
+                     aria2_pending={"retry": retry, "old": retry["path"], "cancelled": dict(retry, cancelled=True),
+                                    "stage": dict(retry, retry_stage=True), "incomplete": dict(retry, partial=False),
+                                    "wrong": dict(retry, retry_dir="")})
+        for path in (None, "", "cartoon", "/cartoon/"):
+            edited = dict(saved, shareurl="season-two", resource_id="", addition={"aria2": {"save_path": path}})
+            Config.restore_transfer_state([edited], [saved])
+            self.assertEqual(edited["aria2_pending"], {"retry": retry})
+        initial = {"cookie": ["fixture"], "plugins": {"aria2": {"dir": "/downloads"}}}
+        for malformed in (12, {}, [12], None, "", [None]):
+            invalid = dict(initial, cookie=malformed)
+            self.assertFalse(Config.same_download_environment(initial, invalid))
+            self.assertFalse(Config.same_download_environment(invalid, invalid))
+
+    def test_followup_handoff_during_season_save_is_atomic(self):
+        active = {"gid": "a" * 16, "fid": "video", "name": "S01E12.mkv", "size": 300, "partial": True}
+        pending = {"path": "/cartoon/S01E12.mkv", "size": 300, "attempt": 1, "retry_after": 12,
+                   "partial": True, "retry_stage": False, "retry_dir": "/downloads/cartoon"}
+        source = dict(task(), savepath="/cartoon", aria2_tracking={"video": active}, replace="season-one")
+        initial = {"tasklist": [source], "cookie": "fixture", "plugins": {"aria2": {"dir": "/downloads"}}}
+
+        def finish(work, **kwargs):
+            edited = dict(source, shareurl="new", replace="season-two")
+            Config.restore_transfer_state([edited], [source])
+            if concurrent:
+                edited["aria2_tracking"]["video"]["publish_failures"] = 1
+            Config.write_json(self.path, dict(initial, tasklist=[edited]))
+            del work["aria2_tracking"]
+            work[field] = {key: receipt}
+
+        for field, key, receipt in (("aria2_video_sizes", "title", dict(active, confirmed=True)),
+                                    ("aria2_tls_failures", "title", active),
+                                    ("aria2_pending", "video", pending)):
+            for concurrent in (True, False):
+                with self.subTest(field=field, concurrent=concurrent), patch("plugins.aria2.Aria2") as aria2, \
+                        patch.object(runner, "Quark"), patch.dict(os.environ, {}, clear=True):
+                    Config.write_json(self.path, initial)
+                    aria2.return_value.run.side_effect = finish
+                    runner.check_downloads(self.path)
+                    saved = Config.read_json(self.path)["tasklist"][0]
+                    self.assertEqual((saved["shareurl"], saved["replace"]), ("new", "season-two"))
+                    if concurrent:
+                        self.assertEqual(saved["aria2_tracking"]["video"]["publish_failures"], 1)
+                        self.assertNotIn(field, saved)
+                    else:
+                        self.assertNotIn("aria2_tracking", saved)
+                        self.assertEqual(saved[field], {key: receipt})
+
     def test_repaired_link_persists_but_conflicting_episode_marker_does_not(self):
         original = {"tasklist": [task()]}
         updated = deepcopy(original)

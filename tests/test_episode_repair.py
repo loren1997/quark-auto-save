@@ -190,6 +190,15 @@ class EpisodeRepairTests(unittest.TestCase):
         files = [video("12.01-04.mp4", "range"), video("12.31-4.mp4", "four")]
         self.assertEqual(qas._episode_repair_files(task, files, {4}), {"four": 4})
 
+    def test_compact_quality_and_yk_labels_keep_episode_and_season_for_gap_checks(self):
+        task = {**self.task, "taskname": "测试剧 (2026)", "replace": "{TASKNAME} S01E{EXX}.{EXT}"}
+        files = [video("S01E01.2026.2160p.YK.HQ.WEB-DL.H265.DV.DTS.mkv", "one"),
+                 video("S01E02 4KHQHDR60FPS-GyWEB.mp4", "two"),
+                 video("S02E03 4KHQHDR60FPS-GyWEB.mp4", "wrong-season"),
+                 video("S01E04-E05 4KHQHDR60FPS-GyWEB.mp4", "range")]
+        self.assertEqual(qas._last_video_episode(task, files), 2)
+        self.assertEqual(qas._episode_repair_files(task, files, {1, 2, 3, 4, 5}), {"one": 1, "two": 2})
+
     def test_candidate_without_missing_episode_does_not_prevent_later_match(self):
         candidates = [self.candidate("without"), self.candidate("with")]
         def detail(share, *_args, **_kwargs):

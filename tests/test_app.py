@@ -962,6 +962,28 @@ class AppIntegrationTests(unittest.TestCase):
         self.assertTrue(response.json["success"])
         self.assertEqual(self.saved_config()["tasklist"], [dict(task, runweek=[5])])
 
+    def test_season_edit_keeps_server_downloads_only_on_same_account_and_downloader(self):
+        self.config["plugins"] = {"aria2": {"dir": "/downloads"}}
+        task = {"taskname": "异兽魔都 (2020)", "shareurl": "https://pan.quark.cn/s/s1", "savepath": "/cartoon",
+                "replace": "{TASKNAME}.S01E{E}.{EXT}"}
+        for change in ({}, {"cookie": ["other"]}, {"plugins": {"aria2": {"dir": "/other"}}}):
+            with self.subTest(change=change):
+                self.config["tasklist"] = [copy.deepcopy(task)]
+                self.write_config()
+                page = self.client.get("/data").json["data"]
+                # 网页打开后才提交的第一季下载也须保留。
+                tracking = {"v": {"gid": "b" * 16, "name": "异兽魔都 (2020).S01E01.mkv"}}
+                self.config["tasklist"][0]["aria2_tracking"] = tracking
+                self.write_config()
+                page.update(change)
+                page["tasklist"][0].update(shareurl="https://pan.quark.cn/s/s2", replace="{TASKNAME}.S02E{E}.{EXT}",
+                                           aria2_tracking={"forged": {"gid": "f" * 16}})
+                self.assertTrue(self.client.post("/update", json=page).json["success"])
+                saved = self.saved_config()["tasklist"][0]
+                self.assertEqual(saved.get("aria2_tracking"), None if change else tracking)
+                self.assertEqual(saved["replace"], "{TASKNAME}.S02E{E}.{EXT}")
+                self.assertEqual(saved["shareurl"], "https://pan.quark.cn/s/s2")
+
     def test_stale_revision_cannot_overwrite_a_repaired_share(self):
         original = {"taskname": "测试", "shareurl": "https://pan.quark.cn/s/old", "savepath": "/测试"}
         self.config["tasklist"] = [original]

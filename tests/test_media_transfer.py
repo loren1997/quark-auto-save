@@ -150,6 +150,25 @@ class MediaTransferTests(unittest.TestCase):
         self.assertEqual({node.data["fid"]: node.data["path"] for node in tree.all_nodes() if not node.is_root()},
                          {fid: f"/cartoon/{name}" for fid, name in expected.items()})
 
+    def test_download_tree_receives_renamed_compact_and_yk_releases(self):
+        self.task.update(taskname="测试剧 (2026)", pattern=qas.MEDIA_PATTERN, replace="{TASKNAME} S01E{EXX}.{EXT}")
+        self.source[""] = [file("1", "S01E01.2026.2160p.YK.HQ.WEB-DL.H265.DV.DTS.mkv"),
+                           file("2", "S01E02 4KHQHDR60FPS-GyWEB.mp4")]
+        tree = self.account.do_save_task(self.task, original_only=True)
+        names = {"测试剧 (2026) S01E01.mkv", "测试剧 (2026) S01E02.mp4"}
+        self.assertEqual({item["file_name"] for item in self.target}, names)
+        self.assertEqual({node.data["path"] for node in tree.all_nodes() if not node.is_root()},
+                         {f"/cartoon/{name}" for name in names})
+
+    def test_unresolved_bare_episode_never_reaches_download_tree_with_strict_template(self):
+        self.task.update(taskname="测试剧 (2026)", pattern=qas.MEDIA_PATTERN, replace="{TASKNAME} S01E{EXX}.{EXT}")
+        self.source[""] = [file("1", "S01E01-E02.4K.mkv"), file("2", "S01E02.未知标签.mkv"),
+                           file("3", "S01E03.2026.2160p.YK.WEB-DL.H.265.DTS5.1.mkv")]
+        tree = self.account.do_save_task(self.task, original_only=True)
+        self.assertEqual([item["file_name"] for item in self.target], ["测试剧 (2026) S01E03.mkv"])
+        self.assertEqual([node.data["path"] for node in tree.all_nodes() if not node.is_root()],
+                         ["/cartoon/测试剧 (2026) S01E03.mkv"])
+
     def test_subtitles_only_are_not_saved_and_trigger_new_resource_lookup(self):
         self.source[""] = [file("s", "01.srt"), file("txt", "说明.txt")]
         with patch.object(self.account, "repair_share", return_value=None) as repair:

@@ -55,6 +55,51 @@ class Aria2MissingPartialTests(unittest.TestCase):
         self.part.write_bytes(self.content)
         return self.task["aria2_tracking"]["file04"]
 
+    def test_edit_share_during_season_one_publishes_original_name_after_delayed_control_release(self):
+        self.task.update(shareurl="https://pan.quark.cn/s/old", replace="{TASKNAME}.S01E{E}.{EXT}")
+        self.submit()
+        edited = dict(self.task, shareurl="https://pan.quark.cn/s/new", replace="{TASKNAME}.S02E{E}.{EXT}")
+        qas.Config.restore_transfer_state([edited], [self.task])
+        edited = json.loads(json.dumps(edited))
+        size = str(len(self.content))
+        status = dict(status="complete", errorCode="0", completedLength=size, totalLength=size,
+                      files=[dict(path="/downloads/cartoon/" + self.part.name, completedLength=size)])
+        self.plugin._make_rpc_request.side_effect = lambda *_: {"result": status}
+        control = Path(str(self.part) + ".aria2")
+        control.touch()
+        season_two = self.folder / self.name.replace("S01", "S02")
+        season_two.write_bytes(b"second season")
+        with patch("plugins.aria2.time.time", return_value=1000):
+            for _ in range(3):
+                self.plugin.run(edited, account=self.account)
+                self.assertFalse(self.target.exists())
+                self.assertIn("file04", edited["aria2_tracking"])
+            self.assertFalse(list(qas.download_followups({"tasklist": [edited]})))
+        control.unlink()
+        with patch("plugins.aria2.time.time", return_value=1600):
+            self.assertTrue(list(qas.download_followups({"tasklist": [edited]})))
+            self.plugin.run(edited, account=self.account)
+        self.assertNotIn("aria2_tracking", edited)
+        self.assertEqual(edited["aria2_video_sizes"][self.key]["gid"], self.gid)
+        self.assertEqual(edited["replace"], "{TASKNAME}.S02E{E}.{EXT}")
+        self.assertEqual(self.target.read_bytes(), self.content)
+        self.assertEqual(season_two.read_bytes(), b"second season")
+        self.assertFalse(self.part.exists())
+        self.plugin.add_uri.assert_called_once()
+
+    def test_missing_gid_after_control_file_gone_rechecks_digest_without_resubmission(self):
+        self.submit()
+        control = Path(str(self.part) + ".aria2")
+        control.touch()
+        self.plugin.run(self.task, account=self.account)
+        self.assertFalse(self.target.exists())
+        self.assertIn("file04", self.task["aria2_tracking"])
+        control.unlink()
+        self.plugin.run(self.task, account=self.account)
+        self.assertEqual(self.target.read_bytes(), self.content)
+        self.assertNotIn("aria2_tracking", self.task)
+        self.plugin.add_uri.assert_called_once()
+
     def test_inflight_rename_publishes_only_completed_original_partial(self):
         record = self.submit()
         record["partial_source"] = "S01E04.2026.2160p.60fps.HQ.WEB-DL.H265.10bit.DTS.5.1.mkv"
@@ -346,6 +391,18 @@ class Aria2TlsRecoveryTests(unittest.TestCase):
         self.tree.create_node("root", "root", data={"is_dir": True})
         self.tree.create_node("108", "share-108", parent="root", data={
             "is_dir": False, "fid": "file108", "path": self.path, "size": 100})
+
+    def test_unrenamed_legacy_queue_is_held_before_direct_or_aria_submission(self):
+        self.prepare_direct()
+        self.task["replace"] = "{TASKNAME} S01E{EXX}.{EXT}"
+        raw = "/cartoon/S01E02 4KHQHDR60FPS-GyWEB.mp4"
+        self.task["aria2_pending"] = {"file108": {"path": raw, "size": 100}}
+        self.plugin.run(self.task, account=self.account)
+        self.account.download.assert_not_called()
+        self.plugin.add_uri.assert_not_called()
+        self.assertNotIn("aria2_tls_failures", self.task)
+        self.assertIn("无片名视频", self.output.getvalue())
+        self.assertEqual(self.task["aria2_pending"]["file108"]["path"], raw)
 
     def test_direct_new_transfer_queues_once_without_aria_or_storing_credentials(self):
         self.prepare_direct()

@@ -82,6 +82,24 @@ class MediaRenameTests(unittest.TestCase):
             with self.subTest(source=source):
                 self.assertEqual(self.rename.media_name(self.pattern, template, source), source)
 
+    def test_compact_quality_and_yk_web_labels_require_an_unambiguous_episode(self):
+        self.rename.set_taskname("测试剧 (2026)")
+        template = "{TASKNAME} S01E{EXX}.{EXT}"
+        for source, expected in (
+            ("S01E02 4KHQHDR60FPS-GyWEB.mp4", "S01E02.mp4"),
+            ("S01E01.2026.2160p.YK.HQ.WEB-DL.H265.DV.DTS.mkv", "S01E01.mkv"),
+            ("S01E3 4KHDR60FPS-GyWEB.mp4", "S01E03.mp4"),
+            ("s01e103.4khqhdr60fps-gyweb.mkv", "S01E103.mkv"),
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(self.rename.media_name(self.pattern, template, source), f"测试剧 (2026) {expected}")
+        for source in ("S01E02-E03 4KHQHDR60FPS-GyWEB.mp4", "S01E02 4KHQHDR60FPS-E03.mp4",
+                       "S01E02 4KHQHDR60FPS-Unknown.mp4", "4KHQHDR60FPS-GyWEB.mp4",
+                       "S01E01-E02.2026.2160p.YK.HQ.WEB-DL.H265.DV.DTS.mkv",
+                       "S01E01.2026.2160p.YK.E02.WEB-DL.H265.DV.DTS.mkv"):
+            with self.subTest(source=source):
+                self.assertEqual(self.rename.media_name(self.pattern, template, source), source)
+
     def test_date_prefix_does_not_replace_episode_with_month_or_a_date_range(self):
         self.rename.set_taskname("第一序列 第二季 (2026)")
         for variable, expected in (("{EXX}", "04"), ("{E}", "4")):
