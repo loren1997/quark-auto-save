@@ -344,6 +344,11 @@ def ambiguous_episodes(files):
 
 def _episode_stem(filename):
     stem = _resource_release_labels(os.path.splitext(filename)[0])
+    # 仅在明确的季集号后剥离整串技术标签。裸数字、第二个集号和未知后缀留给严格判断。
+    stem = re.sub(
+        r"(s\d{1,2}e\d{1,3})(?:[ ._-]+(?:4k|2160p|1080p|720p|hdr(?:10\+?)?|sdr|dv|"
+        r"\d{1,3}(?:\.\d{1,3})?fps|hevc|avc|[hx]\.?26[45]|10bit|8bit)){1,8}$",
+        r"\1", stem, flags=re.I)
     # 有的片源省略 WEB-DL 标签。只剥离紧接明确季集号的编码参数。
     stem = re.sub(
         r"(s\d{1,2}e\d{1,3})[ ._-]+(?:2160p|1080p|720p|4k)[ ._-]+"

@@ -167,6 +167,18 @@ class EpisodeRepairTests(unittest.TestCase):
         missing_file = video("[10月] 与暗黑召唤师秘密恋爱中 02 [完全无修版] .mp4", "second")
         self.assertEqual(qas._episode_repair_files(task, [missing_file], {2}), {"second": 2})
 
+    def test_frame_rate_tags_do_not_hide_a_gap_or_count_as_episodes(self):
+        task = {**self.task, "taskname": "我们生活在南京 (2026)", "replace": "{TASKNAME} S01E{EXX}.{EXT}"}
+        listing = self.files([f"S01E{n:02d}_4K_HDR_60fps.mkv" for n in (1, 3)])
+        with patch.object(self.account, "ls_dir", return_value=listing), \
+                patch.object(self.account, "find_valid_resource", return_value={"success": False, "error": "本次未找到"}) as search:
+            self.account.repair_episode_gaps(task, self.tree())
+        self.assertEqual(search.call_args.kwargs["required_episodes"], {2})
+        candidates = [video("S02E02_4K_HDR_60fps.mkv", "wrong-season"),
+                      video("S01E02_4K_Unknown_60fps.mkv", "unknown"),
+                      video("S01E02_4K_HDR_60fps.mkv", "second")]
+        self.assertEqual(qas._episode_repair_files(task, candidates, {2}), {"second": 2})
+
     def test_candidate_without_missing_episode_does_not_prevent_later_match(self):
         candidates = [self.candidate("without"), self.candidate("with")]
         def detail(share, *_args, **_kwargs):

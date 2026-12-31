@@ -62,11 +62,20 @@ class MediaRenameTests(unittest.TestCase):
                 self.assertEqual(self.rename.media_name(self.pattern, template, source),
                                  f"黑暗召唤师在地下恋爱中 S01E{episode}.{source.rsplit('.', 1)[1]}")
 
+    def test_quality_and_frame_rate_tags_preserve_explicit_episode(self):
+        self.rename.set_taskname("我们生活在南京 (2026)")
+        for source in ("S01E02_4K_HDR_60fps.mkv", "s01e2.4k.hdr.60FPS.mkv",
+                       "S01E02 4K HDR 60fps HEVC.mkv", "S01E02-4K-HEVC-HDR-60fps.mkv"):
+            with self.subTest(source=source):
+                self.assertEqual(self.rename.media_name(self.pattern, "{TASKNAME} S01E{EXX}.{EXT}", source),
+                                 "我们生活在南京 (2026) S01E02.mkv")
+
     def test_missing_ambiguous_or_multiple_episodes_keep_original(self):
         for source in ("[10月] 与暗黑召唤师秘密恋爱中.mp4", "3月的狮子.mp4", "复仇者联盟 2.mp4",
                        "作品 2026.mp4", "1080p.mp4", "2026.mp4", "作品 00.mp4", "01-02.mp4",
                        "作品 01-02.mp4", "S01E01E02.mp4", "S01E01-E02.mp4", "第1集第2集.mp4",
-                       "作品 SP 02.mp4"):
+                       "S01E01-E02_4K_HDR_60fps.mkv", "S01E01-02_4K_HDR_60fps.mkv",
+                       "S01E01_4K_HDR_60.mkv", "S01E01_4K_Unknown_60fps.mkv", "作品 SP 02.mp4"):
             with self.subTest(source=source):
                 self.assertEqual(self.rename.media_name(self.pattern, "{TASKNAME} S01E{EXX}.{EXT}", source), source)
 
