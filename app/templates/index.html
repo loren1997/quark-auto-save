@@ -2383,16 +2383,31 @@
           }
           callback()
         },
+        taskCopy(source) {
+          if (!source || typeof source !== 'object' || Array.isArray(source)) {
+            throw new TypeError('任务参数应为对象');
+          }
+          // 复制和旧剪贴板导入共用白名单，避免把订阅身份、起始文件和运行记录带到另一部作品。
+          const settings = { ...this.newTask };
+          for (const key of ['taskname', 'shareurl', 'savepath', 'pattern', 'replace', 'ignore_extension',
+                             'update_subdir', 'update_subdir_resave_mode', 'auto_repair', 'runweek', 'enddate', 'addition']) {
+            if (Object.prototype.hasOwnProperty.call(source, key)) settings[key] = source[key];
+          }
+          const task = JSON.parse(JSON.stringify(settings));
+          if (task.addition?.aria2?.download_existing) task.addition.aria2.download_existing = false;
+          const emby = task.addition?.emby;
+          if (emby?.media_id && emby.media_id !== '0') emby.media_id = '';
+          return task;
+        },
         copyTaskToClipboard(index) {
-          const task = { ...this.formData.tasklist[index] };
-          delete task.addition;
+          const task = this.taskCopy(this.formData.tasklist[index]);
           const _this = this;
           this.copyText(JSON.stringify(task), function () {
             _this.showToast("任务参数已复制到剪贴板", "success");
           });
         },
         async addTaskForClipboard() {
-          text = null
+          let text;
           try {
             text = await navigator.clipboard.readText();
           } catch (error) {
@@ -2400,8 +2415,7 @@
           }
           if (text) {
             try {
-              let task = JSON.parse(text);
-              task = { ...this.newTask, ...task };
+              const task = this.taskCopy(JSON.parse(text));
               this.formData.tasklist.push(task);
               this.showToast("剪贴板参数已成功导入任务", "success");
               // 滚到最下
