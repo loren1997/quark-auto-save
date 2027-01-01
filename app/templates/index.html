@@ -137,7 +137,10 @@
                 <li v-for="(item, index) in reviewRows" :key="index" class="row no-gutters border-top align-items-center py-3 px-2">
                   <div class="col-12 col-lg-4 pr-lg-3">
                     <strong>{{ item.name || '未命名文件' }}</strong>
-                    <div class="small text-muted">{{ item.task || '未关联任务' }} · {{ item.mode }}</div>
+                    <div class="small text-muted">
+                      {{ item.task || '未关联任务' }} · {{ item.mode }}
+                      <span v-if="item.connections != null" class="text-nowrap">· {{ item.connections }} 个连接<span v-if="item.connection_limit != null">（上限 {{ item.connection_limit }}）</span></span>
+                    </div>
                   </div>
                   <div class="col-12 col-lg-3 pr-lg-3 mt-1 mt-lg-0">
                     <span class="badge p-1" :class="'badge-' + item.status.color">{{ item.status.label }}</span>

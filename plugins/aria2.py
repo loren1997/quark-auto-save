@@ -14,6 +14,8 @@ from media_files import file_size_bytes, is_media_file, is_video_file, media_tit
 from run_progress import report_progress
 from scripts.publish_download import publish_download
 
+SLOW_BYTES_PER_SECOND = 1024 * 1024
+
 
 def _video_stem(name):
     return video_stem(name) if is_video_file({"file_name": name}) else None
@@ -257,6 +259,32 @@ class Aria2:
                     "ssl/tls handshake failure: hostname does not match"))
 
     @staticmethod
+    def _upgrade_prefix(name):
+        if not isinstance(name, str) or re.search(r"[\\/:\x00-\x1f]", name) or not _video_stem(name):
+            raise ValueError("视频文件名无效")
+        raw = name.encode("utf-8")
+        if len(raw) > 255:
+            raise ValueError("目标文件名过长")
+        # 给唯一编号、.part 和 Aria2 控制文件留出空间。长片名保留开头和末尾的集号。
+        if len(raw) <= 192:
+            return name
+        head = raw[:128].decode("utf-8", "ignore")
+        tail = raw[-48:].decode("utf-8", "ignore")
+        return f"{head}-{hashlib.sha256(raw).hexdigest()[:12]}-{tail}"
+
+    @classmethod
+    def _upgrade_stage(cls, name):
+        return f"{cls._upgrade_prefix(name)}.qas-{uuid.uuid4().hex}.part"
+
+    @classmethod
+    def _upgrade_gid(cls, name, stage):
+        # 旧任务没有片名前缀，沿用原路径和断点。新任务的前缀必须与目标文件对应。
+        match = re.fullmatch(r"(.*)\.qas-([a-f0-9]{32})\.part", stage) if isinstance(stage, str) else None
+        if not match or match[1] not in ("", cls._upgrade_prefix(name)):
+            raise ValueError("暂存文件名无效")
+        return match[2][:16]
+
+    @staticmethod
     def _output_name(record):
         # 修复已提交任务的成品名时，Aria2 仍持有原来的暂存文件和断点。
         if "partial_source" in record:
@@ -367,24 +395,38 @@ class Aria2:
         print("该下载节点已配置 HTTPS 直下，进度和校验结果见运行日志，不会在 AriaNG 创建任务")
         return True
 
+    @staticmethod
+    def _stage_checkpoint(temporary, size):
+        control = Path(str(temporary) + ".aria2")
+        if not any(os.path.lexists(p) for p in (temporary, control)):
+            return False
+        # 预分配的文件可能已与成品等大，唯有 Aria2 的配套控制文件能确定已完成的分片。
+        for path in (temporary, control):
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size <= 0:
+                raise ValueError("暂存文件或下载断点不完整")
+        if temporary.stat().st_size > size:
+            raise ValueError("暂存文件超过目标大小")
+        return True
+
     def _retry_download(self, record, pending, temporary=None):
         attempt = record.get("attempt", 0) + 1
         if attempt > self._max_refreshes:
             print(f"Aria2下载: 已达换链重试上限，保留已有文件 {record['name']}")
             return
-        if temporary is not None:
-            for path in (temporary, Path(str(temporary) + ".aria2")):
-                if path.is_symlink():
-                    raise ValueError("暂存路径含符号链接")
-                if path.is_file():
-                    path.unlink()
-        pending[record["fid"]] = {
+        entry = {
             "path": record["path"], "size": record["size"], "attempt": attempt,
             "retry_after": record.get("submitted_at", time.time()) + 30 * attempt,
             "retry_dir": record.get("dir"), "retry_stage": temporary is not None,
         }
+        if temporary is not None and not record.get("size_mismatch"):
+            if self._stage_checkpoint(temporary, record["size"]):
+                # 原 GID 可能仍在停止列表，续传使用新 GID，但必须复用原路径和断点。
+                entry.update(stage=temporary.name, resume_gid=uuid.uuid4().hex[:16])
+                print(f"Aria2下载: 已保留暂存文件和断点，换链后续传 {record['name']}")
         if record.get("partial"):
-            pending[record["fid"]]["partial"] = True
+            entry["partial"] = True
+        pending[record["fid"]] = entry
         print(f"Aria2下载: 待重新获取直链（第 {attempt}/{self._max_refreshes} 次）{record['name']}")
 
     def _download_statuses(self, task, remote_dir, pending):
@@ -398,7 +440,8 @@ class Aria2:
                     records.append(previous)
         gids = list(dict.fromkeys(r["gid"] for r in records
                                   if isinstance(r, dict) and isinstance(r.get("gid"), str) and r["gid"]))
-        fields = ["status", "files", "totalLength", "errorCode", "errorMessage", "completedLength", "downloadSpeed"]
+        fields = ["status", "files", "totalLength", "errorCode", "errorMessage", "completedLength", "downloadSpeed",
+                  "connections"]
         return self.statuses_by_gid(gids, fields)
 
     def statuses_by_gid(self, gids, fields):
@@ -423,7 +466,76 @@ class Aria2:
                     statuses[gid] = {"error": result}
         return statuses
 
-    def _poll_download(self, record, remote_dir, pending, statuses, temporary=None):
+    @staticmethod
+    def _connection_gap(status, path, size, limit):
+        files = status.get("files") or []
+        if (status.get("status") != "active" or len(files) != 1 or files[0].get("path") != path
+                or not size or file_size_bytes(status.get("totalLength")) != size
+                or int(status["downloadSpeed"]) >= SLOW_BYTES_PER_SECOND
+                or not 0 < int(status["completedLength"]) <= size - 32 * 1024 * 1024):
+            return 0
+        uris = files[0].get("uris") or []
+        if not uris or not all(_quark_https_host(u.get("uri")) for u in uris):
+            return 0
+        # 仍可调度的地址留给 Aria2，不能每次复核都往队列追加地址。
+        return max(0, limit - int(status["connections"]) - sum(u.get("status") == "waiting" for u in uris))
+
+    def _recover_connections(self, record, status, account, path):
+        """只给持续低速且丢失连接的活动下载补充同文件地址，不中止原 GID。"""
+        if account is None or "connections" not in status or record.get("cancelled"):
+            return
+        now = time.time()
+        gid, size = record["gid"], self._entry_size(record)
+        try:
+            if not self._connection_gap(status, path, size, record.get("slow_limit", 4)):
+                record.pop("slow_since", None)
+                record.pop("speed_recovery", None)
+                return
+            if record.get("slow_attempts", 0) >= 3:
+                record["speed_recovery"] = "deferred"
+                return
+            if now - record.get("slow_last", 0) < 300:
+                record["speed_recovery"] = "cooldown"
+                return
+            options = self._make_rpc_request("aria2.getOption", [gid]).get("result") or {}
+            limit = min(4, int(options["split"]), int(options["max-connection-per-server"]))
+            record["slow_limit"] = limit
+            if (options.get("out") != posixpath.basename(path) or options.get("dir") != posixpath.dirname(path)
+                    or int(options.get("max-download-limit", 0)) or options.get("check-certificate") != "true"
+                    or not self._connection_gap(status, path, size, limit)):
+                record.pop("slow_since", None)
+                record.pop("speed_recovery", None)
+                return
+            if now - record.setdefault("slow_since", now) < 90:
+                record["speed_recovery"] = "checking"
+                return
+            record["speed_recovery"] = "deferred"
+            record["slow_last"] = now
+            global_options = self._make_rpc_request("aria2.getGlobalOption").get("result")
+            if not global_options or int(global_options["max-overall-download-limit"]):
+                return
+            record["slow_attempts"] = record.get("slow_attempts", 0) + 1
+            item, _ = self._download_info(account, record["fid"], record, record["name"], True)
+            url = item and item.get("download_url")
+            host = _quark_https_host(url)
+            if not host or (record.get("md5") and str(item.get("md5")).lower() != record["md5"]):
+                return
+            fields = ["status", "files", "connections", "totalLength", "downloadSpeed", "completedLength"]
+            fresh = self._make_rpc_request("aria2.tellStatus", [gid, fields]).get("result") or {}
+            gap = self._connection_gap(fresh, path, size, limit)
+            if not gap or not all(_quark_https_host(u["uri"]) == host
+                                  and urlsplit(u["uri"]).path == urlsplit(url).path
+                                  for u in fresh["files"][0]["uris"]):
+                return
+            added = self._make_rpc_request("aria2.changeUri", [gid, 1, [], [url] * gap, 0]).get("result")
+            if isinstance(added, list) and len(added) == 2 and added[0] == 0 and 0 < added[1] <= gap:
+                record["speed_recovery"] = "reconnected"
+                print(f"Aria2下载: 低速，已请求补充 {added[1]} 个连接，保留原下载进度 {record['name']}")
+        except Exception as exc:
+            record["speed_recovery"] = "deferred"
+            print(f"Aria2下载: 暂缓补充连接（{type(exc).__name__}），保持原下载 {record['name']}")
+
+    def _poll_download(self, record, remote_dir, pending, statuses, temporary=None, account=None):
         """只复核本程序提交的 GID。只有明确的临时失败才允许换链。"""
         response = statuses.get(record["gid"], {})
         status = response.get("result")
@@ -449,23 +561,30 @@ class Aria2:
             code = self._error_code(status.get("errorCode"))
             tls_io = self._tls_interrupted(status)
             reason = "，TLS 握手时连接中断，未收到数据" if tls_io else ""
-            if str(status.get("errorMessage", "")).strip().casefold() == "ssl/tls handshake failure: hostname does not match":
+            message = str(status.get("errorMessage", "")).strip().casefold()
+            disconnected = code == "1" and message.rstrip(".") in ("no uri available", "got eof from the server")
+            if disconnected:
+                reason = "，下载连接全部中断"
+            elif message == "ssl/tls handshake failure: hostname does not match":
                 reason = "，TLS 证书域名不匹配，已拒绝连接"
             print(f"Aria2下载: 下载失败（错误码 {code}{reason}）{name}")
             if temporary is not None and not files and (temporary.exists() or Path(str(temporary) + ".aria2").exists()):
                 print(f"Aria2下载: 失败记录缺少文件路径，保留暂存文件 {name}")
             # 普通下载的 TLS 失败由 _finish_downloads 决定走 HTTPS 还是重新取链。
-            elif code in self._retryable_errors or (tls_io and temporary is not None):
+            elif code in self._retryable_errors or (tls_io and temporary is not None) or (disconnected and files):
                 self._retry_download(record, pending, temporary)
                 if tls_io and record["fid"] in pending:
                     pending[record["fid"]]["tls_retry"] = True
         elif state in ("paused", "waiting"):
+            record.pop("slow_since", None)
+            record.pop("speed_recovery", None)
             label = "已暂停" if state == "paused" else "排队中"
             print(f"Aria2下载: {label} {name}")
         elif state == "active":
             speed = file_size_bytes(status.get("downloadSpeed")) or 0
             done = file_size_bytes(status.get("completedLength")) or 0
             print(f"Aria2下载: 下载中，已接收 {done} 字节，当前 {speed} B/s {name}")
+            self._recover_connections(record, status, account, expected)
         return status
 
     @staticmethod
@@ -612,7 +731,7 @@ class Aria2:
                         or not _video_stem(name) or any(c in name for c in "/\\:\x00")):
                     raise ValueError("下载记录与当前视频不符")
                 pending.pop(fid, None)
-                status = self._poll_download(record, remote_dir, pending, statuses)
+                status = self._poll_download(record, remote_dir, pending, statuses, account=account)
                 state = status.get("status")
                 key = posixpath.join(remote_dir, _video_stem(name))
                 if (state in ("complete", "missing") and record.get("partial")
@@ -672,13 +791,13 @@ class Aria2:
         if not tracking:
             task.pop("aria2_tracking", None)
 
-    def _finish_upgrades(self, task, folder, remote_dir, pending, shared, statuses):
+    def _finish_upgrades(self, task, folder, remote_dir, pending, shared, statuses, account=None):
         upgrades = task.get("aria2_pending_upgrades", {})
         for key, record in list(upgrades.items()):
             try:
                 name, stage, size = record["name"], record["stage"], self._entry_size(record)
-                if (not size or name != os.path.basename(record["path"]) or not _video_stem(name)
-                        or any(c in name for c in "/\\:\x00") or not re.fullmatch(r"\.qas-[a-f0-9]{32}\.part", stage)
+                self._upgrade_gid(name, stage)
+                if (not size or name != os.path.basename(record["path"])
                         or key != posixpath.join(remote_dir, _video_stem(name) or "")):
                     raise ValueError("暂存任务与当前下载目录不符")
                 pending.pop(record["fid"], None)
@@ -691,7 +810,7 @@ class Aria2:
                         print("Aria2下载: 较大版本待确认，请挂载共享下载目录后继续")
                     continue
                 temporary, target = folder / stage, folder / name
-                status = self._poll_download(record, remote_dir, pending, statuses, temporary)
+                status = self._poll_download(record, remote_dir, pending, statuses, temporary, account)
                 if status.get("status") in ("error", "removed", "missing"):
                     upgrades.pop(key)
                     continue
@@ -948,7 +1067,7 @@ class Aria2:
                 except (KeyError, OSError, TypeError, ValueError) as exc:
                     print(f"Aria2下载: 最新一集下载核对未完成，跳过补交（{type(exc).__name__}）")
             self._finish_downloads(task, folder, remote_dir, pending, statuses, account)
-            self._finish_upgrades(task, folder, remote_dir, pending, shared, statuses)
+            self._finish_upgrades(task, folder, remote_dir, pending, shared, statuses, account)
         for fid in rename_failed:
             pending.pop(fid, None)
         # 已交给 HTTPS 的文件不能被旧重试队列或同轮转存再次提交。
@@ -1066,9 +1185,7 @@ class Aria2:
                             continue
                         stage = prior_stage
                         if stage:
-                            if not re.fullmatch(r"\.qas-[a-f0-9]{32}\.part", stage):
-                                raise ValueError("暂存文件名无效")
-                            requested_gid = stage[5:21]
+                            requested_gid = self._stage_request_gid(name, stage, entry)
                             response = self._make_rpc_request("aria2.tellStatus", [requested_gid, ["status", "files"]])
                             files = (response.get("result") or {}).get("files") or []
                             if (len(files) == 1 and isinstance(files[0], dict)
@@ -1077,8 +1194,15 @@ class Aria2:
                             elif not self._missing_gid(response):
                                 print(f"Aria2下载: 上次提交结果待确认，保留暂存任务 {name}")
                                 continue
+                            elif entry.get("resume_gid"):
+                                if (not self._missing_gid(response, requested_gid)
+                                        or not self._stage_checkpoint(folder / stage, size)):
+                                    raise ValueError("无法核实原下载断点")
+                                if self._stage_in_use(posixpath.join(remote_dir, stage)):
+                                    print(f"Aria2下载: 暂存路径可能仍在写入，下次复核 {name}")
+                                    continue
                         else:
-                            stage = entry["stage"] = f".qas-{uuid.uuid4().hex}.part"
+                            stage = entry["stage"] = self._upgrade_stage(name)
                     elif folder is None and old_names:
                         print(f"Aria2下载: 将提交较大版本 {name}；远程旧文件的清理需要挂载共享下载目录")
                 if attempt and not recovered_gid:
@@ -1092,7 +1216,8 @@ class Aria2:
                                and (entry.get("partial") if attempt else os.getenv("QAS_ARIA2_STAGE_NEW") == "1"))
                 if not recovered_gid:
                     verify_identity = fid == manual_fid or (
-                        isinstance(entry, dict) and entry.get("tls_replacement_attempted") is True)
+                        isinstance(entry, dict) and (entry.get("tls_replacement_attempted") is True
+                                                     or bool(entry.get("resume_gid"))))
                     item, cookie = self._download_info(account, fid, entry, name, verify_identity)
                     if item:
                         if (partial and os.getenv("QAS_HTTPS_DIRECT_HOSTS")
@@ -1161,6 +1286,27 @@ class Aria2:
                 return None, None
         return items[0], cookie
 
+    def _stage_in_use(self, path):
+        for method, params in (("aria2.tellWaiting", [0, 1000, ["files"]]), ("aria2.tellActive", [["files"]])):
+            rows = self._make_rpc_request(method, params).get("result")
+            if not isinstance(rows, list) or len(rows) >= 1000:
+                return True
+            for row in rows:
+                if not row.get("files") or any(not f.get("path") or posixpath.normpath(f["path"]) == path
+                                               for f in row["files"]):
+                    return True
+        return False
+
+    @classmethod
+    def _stage_request_gid(cls, name, stage, entry):
+        gid = cls._upgrade_gid(name, stage)
+        if "resume_gid" in entry:
+            if (not entry.get("retry_stage") or not entry.get("attempt") or entry.get("stage") != stage
+                    or not re.fullmatch("[a-f0-9]{16}", entry["resume_gid"]) or entry["resume_gid"] == "0" * 16):
+                raise ValueError("续传编号无效")
+            return entry["resume_gid"]
+        return gid
+
     def _submit_file(self, file_url, cookie, user_agent, entry, name, remote_dir, task_config, stage, *, partial):
         options = {
             "header": [f"Cookie: {cookie}", f"User-Agent: {user_agent}"],
@@ -1173,7 +1319,7 @@ class Aria2:
                 "check-certificate": "true",
                 "max-connection-per-server": "4", "split": "4", "connect-timeout": "15",
                 "timeout": "30", "lowest-speed-limit": "1024", "max-tries": "3", "retry-wait": "5",
-                "gid": stage[5:21] if stage else uuid.uuid4().hex[:16],
+                "gid": self._stage_request_gid(name, stage, entry) if stage else uuid.uuid4().hex[:16],
             })
             # 夸克部分节点对超长 Range 响应很慢。按 Aria2 现有分片请求，保留断点布局。
             # 换链重试沿用原下载方式，兼容不支持流水线的节点。

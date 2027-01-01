@@ -272,8 +272,70 @@ class Aria2VideoSizes(unittest.TestCase):
         targets = [call.args[0][1]["out"] for call in self.plugin.add_uri.call_args_list]
         self.assertNotEqual(targets[0], targets[1])
         for target in targets:
-            self.assertRegex(target, r"^\.qas-[0-9a-f]{32}\.part$")
+            self.assertTrue(target.startswith(self.stem + ".mp4.qas-"))
+            self.assertRegex(target, r"\.qas-[0-9a-f]{32}\.part$")
         self.assertEqual(old.read_bytes(), b"old")
+
+    def test_upgrade_rpc_displays_episode_and_uses_nonce_for_gid(self):
+        os.environ["QAS_ARIA2_LOCAL_DIR"] = str(self.root)
+        self.task["taskname"] = "我们生活在南京 (2026)"
+        self.stem = self.task["taskname"] + ".S01E02"
+        (self.dir / (self.stem + ".mkv")).write_bytes(b"old")
+        self.submit(("new", "mp4", 10))
+        options = self.plugin.add_uri.call_args.args[0][1]
+        self.assertTrue(options["out"].startswith(self.stem + ".mp4.qas-"))
+        nonce = options["out"].rsplit(".qas-", 1)[1].removesuffix(".part")
+        self.assertEqual(options["gid"], nonce[:16])
+        self.assertEqual(options["allow-overwrite"], "false")
+        self.assertEqual(options["auto-file-renaming"], "false")
+
+    def test_legacy_stage_recovers_existing_gid_and_finishes_without_resubmitting(self):
+        os.environ["QAS_ARIA2_LOCAL_DIR"] = str(self.root)
+        name = self.stem + ".mkv"
+        target = self.dir / name
+        target.write_bytes(b"old")
+        nonce = "f1" * 16
+        stage = self.dir / (".qas-" + nonce + ".part")
+        stage.write_bytes(b"large")
+        control = self.dir / (stage.name + ".aria2")
+        control.write_bytes(b"state")
+        self.task["aria2_pending"] = {"new": {"path": "/cartoon/" + name, "size": 5, "stage": stage.name}}
+        status = {"status": "active", "files": [{"path": "/downloads/cartoon/" + stage.name}]}
+        self.plugin._make_rpc_request.return_value = {"result": status}
+        self.submit()
+        record = next(iter(self.task["aria2_pending_upgrades"].values()))
+        self.assertEqual((record["gid"], record["stage"]), (nonce[:16], stage.name))
+        self.assertEqual(target.read_bytes(), b"old")
+        self.assertEqual(control.read_bytes(), b"state")
+        status.update(status="complete", totalLength="5")
+        self.submit()
+        self.assertEqual(target.read_bytes(), b"old")
+        control.unlink()
+        self.submit()
+        self.assertEqual(target.read_bytes(), b"large")
+        self.assertNotIn("aria2_pending_upgrades", self.task)
+        self.plugin.add_uri.assert_not_called()
+
+    def test_long_upgrade_stage_keeps_episode_and_reserves_control_filename_bytes(self):
+        name = "南" * 42 + "京" * 33 + ".S01E03.mp4"
+        stage = Aria2._upgrade_stage(name)
+        self.assertTrue(stage.startswith("南"))
+        self.assertIn(".S01E03.mp4.qas-", stage)
+        self.assertLessEqual(len((stage + ".aria2__temp").encode("utf-8")), 255)
+        self.assertEqual(Aria2._upgrade_gid(name, stage), stage.rsplit(".qas-", 1)[1][:16])
+        with self.assertRaises(ValueError):
+            Aria2._upgrade_gid(name[:50] + "别" + name[51:], stage)
+        for bad in ("长" * 90 + ".mkv", "../x.mp4", "x\\y.mp4", "x:y.mp4", "x\x00.mkv", "x\n.mkv"):
+            with self.subTest(name=bad), self.assertRaises(ValueError):
+                Aria2._upgrade_stage(bad)
+
+    def test_upgrade_stage_rejects_mismatched_names_and_paths(self):
+        name = self.stem + ".mkv"
+        valid = Aria2._upgrade_stage(name)
+        for bad in ("../" + valid, "other" + valid, valid.replace(".mkv", ".mp4"),
+                    valid + ".aria2", ".qas-" + "0" * 31 + ".part", None):
+            with self.subTest(stage=bad), self.assertRaises(ValueError):
+                Aria2._upgrade_gid(name, bad)
 
     def test_lost_rpc_and_evicted_gid_have_different_retry_behaviour(self):
         os.environ["QAS_ARIA2_LOCAL_DIR"] = str(self.root)

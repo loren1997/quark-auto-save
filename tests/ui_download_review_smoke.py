@@ -60,9 +60,12 @@ def check_review(browser):
                     run_id=run["id"], note="连续 5 分钟无进展")
     items[1].update(task="海边", name="Seaside.2026.S01E05.mp4", transport="direct",
                     done=1024 * mib, total=1536 * mib, speed=12 * mib, updated=1794148801)
-    items[2].update(done=0, speed=0)
+    items[2].update(done=0, speed=0, connections=0)
     items[4].update(name="LongTitle" * 18 + ".mkv", note="暂时无法读取进度")
     items[7].update(transport="https")
+    items.append(dict(items[2], state="active", done=256 * mib, total=2048 * mib, speed=268 * 1024,
+                      name="样片.S01E02.mp4", connections=1, connection_limit=4,
+                      note="低速且连接数不足，已请求补充连接"))
     items.extend(dict(items[10], name=f"其他 S02E{i:02}.mkv") for i in range(18))
     data = {"items": items, "checked_at": 1794148802, "warning": ""}
     requests, pending = [], []
@@ -99,6 +102,10 @@ def check_review(browser):
     assert "HTTPS 直下" in rows.nth(1).inner_text() and "12 MiB/s" in rows.nth(1).inner_text()
     assert "66.6%" in rows.nth(1).inner_text() and "1 GiB / 1.5 GiB" in rows.nth(1).inner_text()
     assert "暂时无速度" in rows.nth(2).inner_text() and "0 B / —" in rows.nth(2).inner_text()
+    assert "0 个连接" in rows.nth(2).inner_text() and "上限" not in rows.nth(2).inner_text()
+    assert "个连接" not in rows.nth(1).inner_text() and "个连接" not in rows.nth(4).inner_text()
+    assert "1 个连接（上限 4）" in rows.nth(13).inner_text()
+    assert "已请求补充连接" in rows.nth(13).inner_text() and "268 KiB/s" in rows.nth(13).inner_text()
     assert "状态未知" in rows.nth(4).inner_text() and "HTTPS 恢复" in rows.nth(7).inner_text()
     assert "待确认" in rows.nth(8).inner_text() and "100%" in rows.nth(10).inner_text()
     assert "NaN" not in view.inner_text() and "Invalid Date" not in view.inner_text()
@@ -121,7 +128,7 @@ def check_review(browser):
     search.fill("不存在")
     assert "没有符合筛选条件" in view.inner_text()
     search.clear()
-    for label, count in (("需关注", 4), ("处理中", 6), ("已完成", 20), ("已取消", 1), ("全部", 25)):
+    for label, count in (("需关注", 4), ("处理中", 7), ("已完成", 20), ("已取消", 1), ("全部", 25)):
         view.get_by_role("button", name=label).click()
         assert rows.count() == count
     rows.first.get_by_role("button", name="查看日志").click()

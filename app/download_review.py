@@ -6,7 +6,7 @@ from datetime import datetime
 
 from app.run_manager import redact
 from media_files import file_size_bytes, is_media_file, video_name_matches_task
-from plugins.aria2 import Aria2
+from plugins.aria2 import Aria2, SLOW_BYTES_PER_SECOND
 
 
 # 一个历史速度快照不能证明现在仍在下载。跨过较长观测间隔时重新计时。
@@ -14,7 +14,7 @@ STALL_SECONDS = 180
 MAX_GAP = 35
 _samples = {}
 _lock = threading.Lock()
-_fields = ["status", "completedLength", "totalLength", "downloadSpeed", "errorCode"]
+_fields = ["status", "completedLength", "totalLength", "downloadSpeed", "connections", "errorCode", "errorMessage"]
 _order = ("stalled", "active", "idle", "recovering", "verifying", "waiting", "pending",
           "paused", "unknown", "failed", "confirmed", "recovered", "cancelled")
 
@@ -42,7 +42,7 @@ def _name(value):
 def _item(task, name, state, note="", transport="aria2", **values):
     return {"task": redact(task), "name": redact(name), "state": state, "note": note,
             "transport": transport, "done": None, "total": None, "speed": None,
-            "updated": None, "run_id": "", **values}
+            "connections": None, "connection_limit": None, "updated": None, "run_id": "", **values}
 
 
 def _query(settings, gids):
@@ -60,6 +60,33 @@ def _query(settings, gids):
             break
         result.update(client.statuses_by_gid(gids[start:start + 32], _fields))
     return result
+
+
+def _connection_status(row, data, record, checked_at):
+    """只显示本次 RPC 的连接数。上一次后台复核的处理结果可能已过时。"""
+    count = _bytes(data.get("connections"))
+    if count is None:
+        return
+    limit = file_size_bytes(record.get("slow_limit"))
+    row.update(connections=count, connection_limit=limit)
+    if row["speed"] is None or row["speed"] >= SLOW_BYTES_PER_SECOND:
+        return
+    if row["total"] and row["done"] == row["total"]:
+        return
+    since = _timestamp(record.get("slow_since"))
+    if limit and count < limit and since and since <= checked_at:
+        state = record.get("speed_recovery")
+        # 只输出固定文案，不能把配置、下载地址或原始 RPC 错误带到页面。
+        action = {
+            "checking": "正在观察",
+            "reconnected": "已请求补充连接",
+            "cooldown": "冷却中，稍后复核",
+            "deferred": "暂缓补充连接",
+        }.get(state) if isinstance(state, str) else None
+        reason = "低速且连接数不足" if count else "暂无活动连接"
+        row["note"] = "，".join(filter(None, (reason, action)))
+    elif count == 0 and row["speed"] == 0:
+        row["note"] = "暂无活动连接"
 
 
 def _live(rows, settings, checked_at):
@@ -80,13 +107,16 @@ def _live(rows, settings, checked_at):
             data = reply.get("result") or {}
             status = data.get("status") if isinstance(data, dict) else None
             previous = _samples.pop(gid, None)
-            if len(items) != 1 or status not in ("active", "paused", "waiting", "complete", "removed", "error"):
-                if len(items) == 1 and Aria2._missing_gid(reply):
-                    items[0]["note"] = "Aria2 记录已失效，等待复核"
+            if len(items) != 1:
+                uncertain = True
+                continue
+            row, record = items[0]
+            if status not in ("active", "paused", "waiting", "complete", "removed", "error"):
+                if Aria2._missing_gid(reply):
+                    row["note"] = "Aria2 记录已失效，等待复核"
                 else:
                     uncertain = True
                 continue
-            row = items[0]
             done = _bytes(data.get("completedLength"))
             speed = _bytes(data.get("downloadSpeed")) if status == "active" else None
             row.update(done=done, total=file_size_bytes(data.get("totalLength")) or row["total"],
@@ -98,14 +128,22 @@ def _live(rows, settings, checked_at):
             elif status == "error":
                 code = _bytes(data.get("errorCode"))
                 row.update(state="failed", note=f"Aria2 错误码 {code}" if code else "Aria2 返回错误")
-            elif status == "active" and speed == 0 and done is not None and done != row["total"]:
+                if code == 1 and str(data.get("errorMessage", "")).strip().casefold() == "no uri available.":
+                    row["note"] += "，下载连接全部中断，需要重新获取直链"
+                elif code == 5:
+                    row["note"] += "，下载速度低于下限"
+            elif status == "active":
+                _connection_status(row, data, record, checked_at)
+                if speed != 0 or done is None or done == row["total"]:
+                    continue
                 since = previous[0] if previous and previous[2] == done else now
                 _samples[gid] = (since, now, done)
                 elapsed = int(now - since)
                 if elapsed >= STALL_SECONDS:
-                    row.update(state="stalled", note=f"已连续 {elapsed // 60} 分钟零速且接收量未增加")
+                    row.update(state="stalled", note="。".join(filter(None, (
+                        f"已连续 {elapsed // 60} 分钟零速且接收量未增加", row["note"]))))
                 else:
-                    row.update(state="idle", note="正在观察接收量变化")
+                    row.update(state="idle", note=row["note"] or "正在观察接收量变化")
     return "部分下载状态暂时无法从 Aria2 核实，请稍后刷新。" if uncertain else ""
 
 
@@ -151,6 +189,8 @@ def _history(runs):
                 state, note = "confirmed", "复核日志已确认完成"
             elif label.startswith("已取消"):
                 state, note = "cancelled", ""
+            elif label == "下载失败（错误码 1，下载连接全部中断）":
+                state, note = "failed", "下载连接全部中断，需要重新获取直链"
             elif label.startswith(("下载失败", "下载复核未完成")):
                 state, note = "failed", "最近一次复核未通过，请查看日志"
             elif "已失效" in label:
@@ -223,12 +263,13 @@ def download_review(config, runs, https_state):
                         item.update(note="未安排自动恢复")
                     item["updated"] = _timestamp(record.get("attempted_at"))
                 elif field == "aria2_pending":
-                    item.update(state="pending", note="等待提交下载")
+                    retry = file_size_bytes(record.get("attempt"))
+                    item.update(state="pending", note="等待重新获取直链" if retry else "等待提交下载")
                 else:
                     item.update(note="等待确认下载状态", updated=_timestamp(record.get("submitted_at")))
                     gid = record.get("gid")
                     if isinstance(gid, str) and re.fullmatch(r"[a-fA-F0-9]{16}", gid):
-                        tracked.setdefault(gid, []).append(item)
+                        tracked.setdefault(gid, []).append((item, record))
                 snapshot = history.get((name, "aria2" if item["transport"] == "aria2" else "https"))
                 if snapshot and (snapshot["updated"] or 0) >= (item["updated"] or 0) - 1:
                     item.update(run_id=snapshot["run_id"], updated=snapshot["updated"])

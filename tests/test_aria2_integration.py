@@ -94,6 +94,12 @@ class Aria2IntegrationTests(unittest.TestCase):
         return self.wait_status(gid, lambda row: row["status"] in ("error", "complete"))
 
     def test_quark_pipelining_resumes_from_control_file_after_link_refresh(self):
+        self._resume_after_link_refresh(upgrade=False)
+
+    def test_quark_upgrade_keeps_stage_and_old_video_after_link_refresh(self):
+        self._resume_after_link_refresh(upgrade=True)
+
+    def _resume_after_link_refresh(self, *, upgrade):
         os.environ.update(QAS_ARIA2_STAGE_NEW="1", QAS_HTTPS_DIRECT_HOSTS="")
         rpc = self.plugin._make_rpc_request
         # 只缩小测试进程的最小拆分阈值，插件应沿用下载器的分片配置。
@@ -154,14 +160,25 @@ class Aria2IntegrationTests(unittest.TestCase):
         ]
         task = {"savepath": "/cartoon", "addition": {"aria2": {"pause": True}},
                 "aria2_pending": {"clip": {"path": "/cartoon/clip.mp4", "size": len(data)}}}
+        folder = self.root / "downloads" / "cartoon"
+        old = folder / "clip.mkv"
+        key = (folder / "clip").as_posix()
+        if upgrade:
+            folder.mkdir()
+            old.write_bytes(self.sample)
+            task["taskname"] = "clip"
         self.plugin.run(task, account=account)
-        first = task["aria2_tracking"]["clip"]
+        first = task["aria2_pending_upgrades"][key] if upgrade else task["aria2_tracking"]["clip"]
         gid = first["gid"]
+        stage = first["stage"] if upgrade else "clip.mp4.qas.part"
+        if upgrade:
+            self.assertRegex(stage, r"^clip\.mp4\.qas-[0-9a-f]{32}\.part$")
+            self.assertEqual(old.read_bytes(), self.sample)
         options = rpc("aria2.getOption", [gid])["result"]
         self.assertEqual(options["enable-http-pipelining"], "true")
         self.assertEqual((options["split"], options["max-connection-per-server"]), ("4", "4"))
-        for key in ("piece-length", "min-split-size"):
-            self.assertEqual(options[key], defaults[key])
+        for option in ("piece-length", "min-split-size"):
+            self.assertEqual(options[option], defaults[option])
         rpc("aria2.unpause", [gid])
         self.wait_status(gid, lambda row: int(row["completedLength"]) >= piece)
         rpc("aria2.forcePause", [gid])
@@ -170,25 +187,47 @@ class Aria2IntegrationTests(unittest.TestCase):
         expired.set()
         rpc("aria2.unpause", [gid])
         self.assertEqual(self.terminal_status(gid)["errorCode"], "22")
-        folder = self.root / "downloads" / "cartoon"
-        control = folder / "clip.mp4.qas.part.aria2"
+        control = folder / (stage + ".aria2")
         self.assertTrue(control.is_file())
+        if upgrade:
+            checkpoint = control.read_bytes()
+            self.assertTrue(checkpoint)
+            self.assertEqual(old.read_bytes(), self.sample)
+            self.assertEqual((folder / stage).read_bytes()[:piece], data[:piece])
 
         first["submitted_at"] -= 60
         self.plugin.run(task, account=account)
-        retry = task["aria2_tracking"]["clip"]["gid"]
+        second = task["aria2_pending_upgrades"][key] if upgrade else task["aria2_tracking"]["clip"]
+        retry = second["gid"]
         self.assertNotEqual(retry, gid)
         options = rpc("aria2.getOption", [retry])["result"]
-        self.assertEqual(options["enable-http-pipelining"], defaults["enable-http-pipelining"])
+        if upgrade:
+            self.assertEqual(second["stage"], stage)
+            self.assertEqual(control.read_bytes(), checkpoint)
+            self.assertEqual(old.read_bytes(), self.sample)
+            self.assertFalse((folder / "clip.mp4").exists())
+        else:
+            self.assertEqual(options["enable-http-pipelining"], defaults["enable-http-pipelining"])
         self.assertEqual(options["piece-length"], str(piece))
         rpc("aria2.unpause", [retry])
         self.assertEqual(self.terminal_status(retry)["status"], "complete")
         self.assertGreater(len(set(resumed)), 1, resumed)
         self.assertEqual(min(resumed), piece)
         self.assertFalse(control.exists())
+        if upgrade:
+            self.assertEqual(old.read_bytes(), self.sample)
+            self.assertEqual((folder / stage).read_bytes(), data)
+            self.assertFalse((folder / "clip.mp4").exists())
         self.plugin.run(task, account=account)
         self.assertEqual((folder / "clip.mp4").read_bytes(), data)
         self.assertNotIn("aria2_tracking", task)
+        if upgrade:
+            self.assertEqual(task["aria2_video_sizes"][key]["gid"], retry)
+            self.assertTrue(task["aria2_video_sizes"][key]["confirmed"])
+            self.assertNotIn("aria2_pending_upgrades", task)
+            self.assertNotIn("aria2_pending", task)
+            self.assertEqual([p.name for p in folder.iterdir()], ["clip.mp4"])
+            self.assertEqual(account.download.call_count, 2)
 
     def test_tls_receipt_and_cleared_history_with_real_aria2(self):
         from scripts import recover_aria2_tls as tls

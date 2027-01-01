@@ -44,7 +44,8 @@ class DownloadReviewTests(unittest.TestCase):
 
     def test_read_only_no_downloader_secrets(self):
         status = {"status": "active", "completedLength": "301", "totalLength": "500",
-                  "downloadSpeed": "17", "errorMessage": "https://example.invalid/?token=private"}
+                  "downloadSpeed": "17", "connections": "2",
+                  "errorMessage": "https://example.invalid/?token=private"}
         with web.app.test_client() as client, patch.object(web, "is_login", return_value=True), \
                 patch.object(web.Config, "read_json", return_value=self.config), \
                 patch.object(web, "get_run_manager") as manager, \
@@ -55,9 +56,82 @@ class DownloadReviewTests(unittest.TestCase):
             self.assertEqual(result.headers["Cache-Control"], "no-store")
             row, = result.get_json()["data"]["items"]
             self.assertEqual((row["state"], row["speed"], row["done"], row["total"]), ("active", 17, 301, 500))
+            self.assertEqual(row["connections"], 2)
+            self.assertIsNone(row["connection_limit"])
+            self.assertIn("connections", review._fields)
             self.assertNotRegex(json.dumps(row), "private|https://|abababab")
             request.assert_called_once_with("aria2.tellStatus", [self.record["gid"], review._fields])
             manager.return_value.start.assert_not_called()
+
+    def test_slow_upgrade_reports_only_live_connection_shortage(self):
+        self.task["aria2_pending_upgrades"] = self.task.pop("aria2_tracking")
+        self.record.update(slow_since=500.5, slow_limit=3, stage=".qas-" + "a" * 32 + ".part")
+        data = {"status": "active", "connections": "1", "downloadSpeed": "275000", "completedLength": "300"}
+        with patch.object(review, "_query", return_value={self.record["gid"]: {"result": data}}), \
+                patch.object(review.time, "time", return_value=600):
+            for action, expected in (("checking", "观察"), ("reconnected", "已请求补充连接"),
+                                     ("cooldown", "冷却"), ("deferred", "暂缓")):
+                self.record["speed_recovery"] = action
+                row, = self.report()["items"]
+                self.assertEqual((row["state"], row["connections"], row["connection_limit"]), ("active", 1, 3))
+                self.assertEqual(row["name"], self.record["name"])
+                self.assertIn("低速且连接数不足", row["note"])
+                self.assertIn(expected, row["note"])
+            self.record["speed_recovery"] = "https://example.invalid/?token=private"
+            self.assertNotRegex(json.dumps(self.report()), "private|https://|[a]{32}")
+            self.record["speed_recovery"] = "cooldown"
+            for change in ({"connections": "3"}, {"downloadSpeed": str(1024 * 1024)},
+                           {"completedLength": "500"}, {"downloadSpeed": None}):
+                with patch.dict(data, change):
+                    self.assertEqual(self.report()["items"][0]["note"], "")
+
+    def test_missing_connections_are_not_zero_or_historical_evidence(self):
+        self.record.update(slow_since=1, slow_limit=4, speed_recovery="checking")
+        data = {"status": "active", "downloadSpeed": "0", "completedLength": "32"}
+        with patch.object(review, "_query", return_value={self.record["gid"]: {"result": data}}):
+            for count in (None, False, -1, "https://example.invalid/?token=private"):
+                data["connections"] = count
+                row, = self.report()["items"]
+                self.assertIsNone(row["connections"])
+                self.assertIsNone(row["connection_limit"])
+                self.assertNotIn("连接", row["note"])
+            data["connections"] = "0"
+            row, = self.report()["items"]
+            self.assertEqual((row["state"], row["connections"]), ("idle", 0))
+            self.assertIn("暂无活动连接", row["note"])
+            for status in ("paused", "complete", "removed", "waiting", "error"):
+                data.update(status=status, errorCode="5")
+                row, = self.report()["items"]
+                self.assertIsNone(row["connections"])
+                self.assertIsNone(row["connection_limit"])
+            self.assertIn("下载速度低于下限", row["note"])
+            self.task.pop("aria2_tracking")
+            self.log("Aria2下载: 下载中，已接收 32 字节，当前 17 B/s " + self.record["name"])
+            row, = self.report()["items"]
+            self.assertIsNone(row["connections"])
+            self.assertEqual(row["state"], "unknown")
+
+    def test_no_uri_diagnostic_requires_exact_reason_without_returning_rpc_text(self):
+        data = {"status": "error", "errorCode": "1", "errorMessage": "No URI available."}
+        with patch.object(review, "_query", return_value={self.record["gid"]: {"result": data}}):
+            self.assertIn("errorMessage", review._fields)
+            row, = self.report()["items"]
+            self.assertIn("下载连接全部中断", row["note"])
+            self.assertNotIn("No URI", row["note"])
+            data["errorCode"] = "2"
+            self.assertNotIn("中断", self.report()["items"][0]["note"])
+            data.update(errorCode="1", errorMessage="No URI available. https://example.invalid/?token=private")
+            row, = self.report()["items"]
+            self.assertNotRegex(row["note"], "中断|private|https://")
+        self.task.pop("aria2_tracking")
+        self.log("Aria2下载: 下载失败（错误码 1，下载连接全部中断）" + self.record["name"])
+        self.assertIn("下载连接全部中断", self.report()["items"][0]["note"])
+        self.task["aria2_pending"] = {"f": self.record}
+        row, = self.report()["items"]
+        self.assertEqual((row["state"], row["note"]), ("pending", "等待提交下载"))
+        self.task["aria2_pending"]["f"] = {"path": "/cartoon/" + self.record["name"], "attempt": 1}
+        row, = self.report()["items"]
+        self.assertEqual((row["state"], row["note"]), ("pending", "等待重新获取直链"))
 
     def test_stalled_only_after_continuous_observation_and_resets(self):
         data = {"status": "active", "downloadSpeed": "0", "completedLength": "0"}
