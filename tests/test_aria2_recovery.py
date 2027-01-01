@@ -57,6 +57,27 @@ class Aria2RecoveryTests(unittest.TestCase):
         self.assertNotIn("slow_since", self.record)
         self.assertNotIn("speed_recovery", self.record)
 
+    def test_global_certificate_setting_when_aria2_136_omits_task_option(self):
+        self.options.pop("check-certificate")
+        self.responses["aria2.getGlobalOption"]["check-certificate"] = "true"
+        self.record["slow_since"] = 500
+        self.poll()
+        self.rpc.assert_called_with("aria2.changeUri", [self.gid, 1, [], [self.url] * 3, 0])
+
+    def test_explicit_disabled_or_unknown_certificate_setting_blocks_refresh(self):
+        for local, default in (("false", "true"), (None, "false"), (None, None)):
+            with self.subTest(local=local, default=default):
+                self.options.pop("check-certificate", None)
+                if local is not None:
+                    self.options["check-certificate"] = local
+                self.responses["aria2.getGlobalOption"] = {"max-overall-download-limit": "0"}
+                if default is not None:
+                    self.responses["aria2.getGlobalOption"]["check-certificate"] = default
+                self.record.update(slow_last=0, slow_since=500)
+                self.poll()
+                self.account.download.assert_not_called()
+                self.assertEqual(self.record["speed_recovery"], "deferred")
+
     def test_never_touches_paused_full_nearly_finished_or_limited(self):
         for values in ({"connections": "4"}, {"status": "paused"}, {"completedLength": "6786731469"},
                        {"totalLength": "45000000"}, {"downloadSpeed": "1111111"}):

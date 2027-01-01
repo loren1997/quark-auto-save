@@ -501,7 +501,7 @@ class Aria2:
             limit = min(4, int(options["split"]), int(options["max-connection-per-server"]))
             record["slow_limit"] = limit
             if (options.get("out") != posixpath.basename(path) or options.get("dir") != posixpath.dirname(path)
-                    or int(options.get("max-download-limit", 0)) or options.get("check-certificate") != "true"
+                    or int(options.get("max-download-limit", 0))
                     or not self._connection_gap(status, path, size, limit)):
                 record.pop("slow_since", None)
                 record.pop("speed_recovery", None)
@@ -512,7 +512,9 @@ class Aria2:
             record["speed_recovery"] = "deferred"
             record["slow_last"] = now
             global_options = self._make_rpc_request("aria2.getGlobalOption").get("result")
-            if not global_options or int(global_options["max-overall-download-limit"]):
+            # Aria2 1.36 的 getOption 可能省略证书设置。只在该字段缺失时读取全局值。
+            if (not global_options or int(global_options["max-overall-download-limit"])
+                    or options.get("check-certificate", global_options.get("check-certificate")) != "true"):
                 return
             record["slow_attempts"] = record.get("slow_attempts", 0) + 1
             item, _ = self._download_info(account, record["fid"], record, record["name"], True)
